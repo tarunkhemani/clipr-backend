@@ -1,0 +1,316 @@
+"""Decoded positions, aspect, safety and persistence for initial framing modes."""
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw
+from pydantic import ValidationError
+import pytest
+
+from app.core.settings import get_settings, initialize_storage
+from app.domain.base import Rational, new_id
+from app.domain.export import ExportSpec
+from app.domain.timeline import CropKeyframe, Interval, Sequence, SequenceItem
+from app.media.assets import AssetStore
+from app.media.errors import MediaError
+from app.media.export import render_sequence, render_source
+from app.media.probe import binary, probe_media
+from app.media.process import run_process
+
+
+@pytest.fixture
+def environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLIPR_ENV_FILE", "")
+    monkeypatch.setenv("CLIPR_DATA_DIR", str(tmp_path / "data"))
+    for name in ("GEMINI_API_KEY", "GROQ_API_KEY", "PEXELS_API_KEY", "PIXABAY_API_KEY"):
+        monkeypatch.setenv(name, "")
+    get_settings.cache_clear()
+    settings = get_settings()
+    initialize_storage(settings)
+    yield settings
+    get_settings.cache_clear()
+
+
+@pytest.fixture(scope="module")
+def media(tmp_path_factory):
+    from tools.generate_proxy_fixtures import generate
+    folder = generate(tmp_path_factory.mktemp("framing-sources"))
+    pixels = np.zeros((180, 320, 3), dtype=np.uint8)
+    pixels[:, :, 0] = np.arange(320) * 240 // 319
+    pixels[:, :, 1] = np.arange(180)[:, None] * 240 // 179
+    pixels[:, :, 2] = 48
+    Image.fromarray(pixels).save(folder / "coordinates.png")
+    circle = Image.new("RGB", (320, 180), "black")
+    ImageDraw.Draw(circle).ellipse((130, 60, 190, 120), fill="white")
+    circle.save(folder / "circle.png")
+    for name in ("coordinates", "circle"):
+        run_process([binary("ffmpeg"), "-v", "error", "-loop", "1", "-framerate", "30", "-i",
+                     str(folder / f"{name}.png"), "-t", "3", "-c:v", "libx264", "-crf", "10", "-bf", "0",
+                     "-pix_fmt", "yuv420p", "-threads", "1", str(folder / f"{name}.mp4")])
+    return folder
+
+
+def rgb(path):
+    metadata = probe_media(path)
+    with AssetStore().attempt() as attempt:
+        raw = attempt.path(".rgb")
+        run_process([binary("ffmpeg"), "-v", "error", "-threads", "1", "-i", str(path), "-map", "0:v:0",
+                     "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-threads", "1", raw])
+        return np.fromfile(raw, dtype=np.uint8).reshape(-1, metadata.video.height, metadata.video.width, 3)
+
+
+def output(environment, name="framed.mp4"):
+    return str(environment.directory("clips") / name)
+
+
+@pytest.mark.parametrize("source", ["source.mp4", "narrow.mp4", "sar.mp4", "rotated90.mp4", "rotated180.mp4",
+                                    "rotated270.mp4", "rotated_sar.mp4"])
+@pytest.mark.parametrize("mode", ["fit", "fill"])
+def test_decoded_fit_and_fill_preserve_geometry_and_source(environment, media, source, mode):
+    path = media / source
+    original = path.read_bytes()
+    spec = ExportSpec(width=96, height=160, duration_us=200000, preset="ultrafast")
+    target = output(environment)
+    render_source(str(path), target, spec, framing=mode)
+    frames = rgb(target)
+    assert frames.shape == (6, 160, 96, 3)
+    assert probe_media(target).video.sample_aspect_ratio == 1
+    assert path.read_bytes() == original
+    if mode == "fill":
+        assert frames[0, 5, 5].max() > 150 and frames[0, -6, -6].max() > 150
+    else:
+        # Fit contains all four coloured source corners, with intentional bars.
+        colors = np.array([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)])
+        for color in colors:
+            assert np.any(np.max(np.abs(frames[0].astype(int) - color), axis=2) < 25)
+        assert frames[0, 2, 2].max() < 15
+    assert not list(environment.directory("tmp").iterdir())
+
+
+@pytest.mark.parametrize("source", ["source.mp4", "sar.mp4", "rotated90.mp4", "rotated180.mp4", "rotated270.mp4",
+                                    "rotated_sar.mp4", "narrow.mp4"])
+def test_manual_rectangles_use_displayed_coordinates(environment, media, source):
+    target = output(environment)
+    crop = [CropKeyframe(time_us=100000, x=0, y=0, width=.5, height=.5)]
+    spec = ExportSpec(width=96, height=160, duration_us=200000, preset="ultrafast")
+    render_source(str(media / source), target, spec, crop=crop)
+    frame = rgb(target)[0]
+    expected = {"rotated90.mp4": (0, 255, 0), "rotated_sar.mp4": (0, 255, 0),
+                "rotated180.mp4": (255, 255, 0), "rotated270.mp4": (0, 0, 255)}.get(source, (255, 0, 0))
+    assert np.max(np.abs(frame[80, 48].astype(int) - expected)) < 25
+    colored = frame.max(axis=2) > 80
+    y, x = np.where(colored)
+    assert x.min() >= 0 and x.max() < 96 and y.min() >= 0 and y.max() < 160
+
+
+def test_manual_pan_holds_first_and_last_and_interpolates_both_axes(environment, media):
+    target = output(environment)
+    crop = [CropKeyframe(time_us=1000000, x=.1, y=.1, width=.2, height=.4),
+            CropKeyframe(time_us=2000000, x=.7, y=.5, width=.2, height=.4)]
+    spec = ExportSpec(width=96, height=160, duration_us=3000000, preset="ultrafast")
+    render_source(str(media / "coordinates.mp4"), target, spec, framing="manual", crop=crop)
+    frames = rgb(target)
+    assert np.max(np.abs(frames[0].astype(int) - frames[29].astype(int))) < 10
+    for index, center in [(0, (.2, .3)), (30, (.2, .3)), (45, (.5, .5)), (60, (.8, .7)), (89, (.8, .7))]:
+        expected = np.array(center) * 240
+        assert np.max(np.abs(frames[index, 80, 48, :2].astype(int) - expected)) < 9
+
+
+def test_manual_zoom_and_changing_rectangular_aspect_keep_position_and_square_pixels(environment, media):
+    crop = [CropKeyframe(time_us=700000, x=.1, y=.1, width=.2, height=.4),
+            CropKeyframe(time_us=1700000, x=.4, y=.3, width=.5, height=.6)]
+    spec = ExportSpec(width=96, height=160, duration_us=3000000, preset="ultrafast")
+    target = output(environment)
+    render_source(str(media / "coordinates.mp4"), target, spec, framing="manual", crop=crop)
+    frames = rgb(target)
+    assert frames.shape[0] == 90
+    for index, center in [(0, (.2, .3)), (21, (.2, .3)), (36, (.425, .45)), (51, (.65, .6)), (89, (.65, .6))]:
+        assert np.max(np.abs(frames[index, 80, 48, :2].astype(int) - np.array(center) * 240)) < 9
+    # A circle stays circular even as the selected rectangle changes aspect.
+    centered = [CropKeyframe(time_us=0, x=.25, y=.25, width=.5, height=.5),
+                CropKeyframe(time_us=2000000, x=0, y=.1, width=1, height=.8)]
+    circle_target = output(environment, "circle.mp4")
+    render_source(str(media / "circle.mp4"), circle_target, spec, crop=centered)
+    for frame in rgb(circle_target)[[0, 30, 60, 89]]:
+        y, x = np.where(frame.min(axis=2) > 200)
+        assert abs((x.max() - x.min()) - (y.max() - y.min())) <= 3
+
+
+def test_manual_keyframe_clock_includes_fractional_first_frame_after_ntsc_cut(environment, media):
+    aid = new_id()
+    rate = Rational(numerator=30000, denominator=1001)
+    cuts = (0, 111111, 900007)
+    crop = [CropKeyframe(time_us=0, x=0, y=.1, width=.4, height=.5),
+            CropKeyframe(time_us=500000, x=.5, y=.1, width=.4, height=.5)]
+    sequence = Sequence(id=new_id(), width=96, height=160, frame_rate=rate, duration_us=cuts[-1], items=[
+        SequenceItem(id=new_id(), intentional_black=True, timeline=Interval(start_us=0, end_us=cuts[1])),
+        SequenceItem(id=new_id(), asset_id=aid, source=Interval(start_us=1000000, end_us=1000000 + cuts[-1] - cuts[1]),
+                     timeline=Interval(start_us=cuts[1], end_us=cuts[-1]), framing="manual", crop=crop)])
+    spec = ExportSpec.from_sequence(sequence, preset="ultrafast")
+    target = output(environment)
+    render_sequence(sequence, {aid: str(media / "coordinates.mp4")}, target, spec=spec)
+    frames = rgb(target)
+    first = spec.frame_boundary(cuts[1])
+    assert frames[:first].max() < 15
+    for index in range(first, len(frames)):
+        local = Fraction(index, 1) / rate.fraction() - Fraction(cuts[1], 1000000)
+        expected_x = (.2 + min(.5, float(local))) * 240
+        assert abs(int(frames[index, 80, 48, 0]) - expected_x) < 9
+
+
+def test_legacy_dynamic_crop_holds_opening_position_until_first_detection(environment, media):
+    from face_crop import build_dynamic_crop_expression
+    from app.media.normalization import geometry_for
+    from types import SimpleNamespace
+    spec = ExportSpec(width=96, height=160, duration_us=3000000, preset="ultrafast")
+    geometry = geometry_for(probe_media(media / "coordinates.mp4").video,
+                            SimpleNamespace(width=96, height=160, fit="cover"))
+    expression = build_dynamic_crop_expression([
+        {"time": 1.0, "cx_fraction": .15}, {"time": 2.0, "cx_fraction": .85},
+        {"time": 2.9, "cx_fraction": .75}], geometry.scaled_width, 96)
+    target = output(environment)
+    render_source(str(media / "coordinates.mp4"), target, spec, fit="fill", crop_x=expression)
+    frames = rgb(target)
+    assert np.max(np.abs(frames[0].astype(int) - frames[30].astype(int))) < 10
+    assert frames[0, 80, 48, 0] < 65 and frames[60, 80, 48, 0] > 170
+
+
+@pytest.mark.parametrize("data", [{"mode": "fit", "detection_rate": 0},
+                                 {"mode": "center", "detection_rate": .2},
+                                 {"mode": "static", "detection_rate": .1, "median_cx": .8},
+                                 {"mode": "static", "detection_rate": .9, "median_cx": float("nan")}])
+def test_uncertain_face_analysis_preserves_all_source_corners(environment, media, monkeypatch, data):
+    import face_crop
+    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args: data)
+    target = output(environment)
+    face_crop.smart_crop_to_vertical(str(media / "source.mp4"), target, 0, .2,
+                                    spec=ExportSpec(width=96, height=160, duration_us=200000, preset="ultrafast"))
+    frame = rgb(target)[0]
+    for color in np.array([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]):
+        assert np.any(np.max(np.abs(frame.astype(int) - color), axis=2) < 30)
+
+
+@pytest.mark.parametrize("faces", [[], [{"kind": "body", "cx_fraction": .5, "size_fraction": .1}],
+                                    [{"cx_fraction": .2, "size_fraction": .1}, {"cx_fraction": .8, "size_fraction": .1}]])
+def test_face_analysis_uses_whole_frame_for_missing_body_only_and_multiple_subjects(environment, monkeypatch, faces):
+    import face_crop
+    monkeypatch.setattr(face_crop, "extract_frame", lambda *args: True)
+    monkeypatch.setattr(face_crop, "detect_all_faces", lambda *args: faces)
+    result = face_crop.analyze_face_positions("unused.mp4", 6)
+    assert result["mode"] == "fit" and result["reason"]
+
+
+def test_explicit_framing_bypasses_face_analysis(environment, media, monkeypatch):
+    import face_crop
+    def unexpected(*args, **kwargs):
+        pytest.fail("An explicit framing edit must not run automatic face analysis")
+    monkeypatch.setattr(face_crop, "analyze_face_positions", unexpected)
+    face_crop.smart_crop_to_vertical(str(media / "narrow.mp4"), output(environment), 0, .2, framing="fill",
+                                    spec=ExportSpec(width=96, height=160, duration_us=200000, preset="ultrafast"))
+
+
+def test_narrow_auto_source_is_preserved_without_vertical_tracking(environment, media, monkeypatch):
+    import face_crop
+    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args: {
+        "mode": "static", "median_cx": .5, "detection_rate": 1})
+    target = output(environment)
+    face_crop.smart_crop_to_vertical(str(media / "narrow.mp4"), target, 0, .2,
+                                    spec=ExportSpec(width=96, height=160, duration_us=200000, preset="ultrafast"))
+    frame = rgb(target)[0]
+    assert frame[2, 2].max() < 15
+    for color in np.array([(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]):
+        assert np.any(np.max(np.abs(frame.astype(int) - color), axis=2) < 30)
+
+
+def test_caption_occurrences_coarse_phrases_and_protected_area_survive_manual_render(environment, media):
+    from app.domain.captions import ProtectedArea
+    from app.domain.timeline import CaptionStyle
+    from app.media.captions import track_from_entries
+    track = track_from_entries([
+        {"id": "1" * 32, "word": "Go,", "start_us": 100003, "end_us": 200001},
+        {"id": "2" * 32, "word": "go!", "start_us": 400007, "end_us": 550023},
+        {"id": "3" * 32, "text": "Keep it whole.", "start_us": 700003, "end_us": 900007},
+    ], 1000000, style=CaptionStyle(position="bottom", margin_bottom=30),
+       protected_areas=[ProtectedArea(x=0, y=.72, width=1, height=.28)])
+    before = track.model_dump()
+    spec = ExportSpec(width=216, height=384, duration_us=1000000, preset="ultrafast")
+    target = output(environment)
+    render_source(str(media / "source.mp4"), target, spec, captions=track,
+                  crop=[CropKeyframe(time_us=100003, x=0, y=.5, width=.5, height=.5)])
+    frames = rgb(target)
+    assert track.model_dump() == before
+    assert [w.id for g in track.groups for w in g.words] == ["1" * 32, "2" * 32]
+    assert not track.groups[-1].words and track.groups[-1].text == "Keep it whole."
+    assert frames[:, 277:].max() < 15
+    centers = []
+    for index in (4, 13):
+        frame = frames[index]
+        yellow = (frame[:, :, 0] > 170) & (frame[:, :, 1] > 150) & (frame[:, :, 2] < 80)
+        assert yellow.sum() >= 5
+        centers.append(np.nonzero(yellow)[1].mean())
+    assert centers[0] < centers[1]  # Same spelling, distinct occurrence positions.
+    for index in (0, 10, 23):
+        frame = frames[index]
+        yellow = (frame[:, :, 0] > 170) & (frame[:, :, 1] > 150) & (frame[:, :, 2] < 80)
+        assert not yellow.any()  # Leading silence, pause and explicit coarse phrase.
+
+
+@pytest.mark.parametrize("resize", [False, True])
+def test_supported_keyframe_limit_renders_on_the_actual_frame_grid(environment, media, resize):
+    crop = [CropKeyframe(time_us=index * 40000, x=.1 + .3 * index / 63, y=.1 + .2 * index / 63,
+                         width=.2 + (.3 * index / 63 if resize else 0),
+                         height=.4 + (.2 * index / 63 if resize else 0)) for index in range(64)]
+    target = output(environment)
+    render_source(str(media / "coordinates.mp4"), target,
+                  ExportSpec(width=96, height=160, duration_us=3000000, preset="ultrafast"), crop=crop)
+    frames = rgb(target)
+    assert len(frames) == 90
+    expected = np.array((.65, .6) if resize else (.5, .5)) * 240
+    assert np.max(np.abs(frames[-1, 80, 48, :2].astype(int) - expected)) < 9
+
+
+def test_legacy_larger_crop_track_loads_but_render_limit_is_explicit(environment, media):
+    # Schema-v1 revisions predating framing had no keyframe-count restriction.
+    # Keep the project readable even when this renderer cannot export its track.
+    aid = new_id()
+    legacy = {"id": new_id(), "asset_id": aid, "source": {"start_us": 0, "end_us": 200000},
+              "timeline": {"start_us": 0, "end_us": 200000}, "crop": [
+                  {"time_us": i * 1000, "x": 0, "y": 0, "width": 1, "height": 1} for i in range(65)]}
+    item = SequenceItem.model_validate(legacy)
+    assert item.framing is None and len(item.crop) == 65
+    sequence = Sequence(id=new_id(), width=96, height=160, duration_us=200000, items=[item])
+    target = output(environment)
+    with pytest.raises(MediaError) as error:
+        render_sequence(sequence, {aid: str(media / "source.mp4")}, target)
+    assert error.value.code == "crop_keyframe_limit" and not Path(target).exists()
+    assert not list(environment.directory("tmp").iterdir())
+
+
+@pytest.mark.parametrize("change", [
+    {"framing": "invented"}, {"framing": "manual"},
+    {"framing": "fit", "crop": [{"time_us": 0, "x": 0, "y": 0, "width": 1, "height": 1}]},
+    {"crop": [{"time_us": 1000000, "x": 0, "y": 0, "width": 1, "height": 1}]},
+    {"crop": [{"time_us": 0, "x": .8, "y": 0, "width": .5, "height": 1}]},
+    {"crop": [{"time_us": 0, "x": float("nan"), "y": 0, "width": .5, "height": 1}]},
+])
+def test_invalid_framing_is_rejected_before_render(change):
+    with pytest.raises(ValidationError):
+        SequenceItem(id=new_id(), asset_id=new_id(), source=Interval(start_us=0, end_us=1000000),
+                     timeline=Interval(start_us=0, end_us=1000000), **change)
+
+
+def test_subpixel_crop_fails_without_publishing(environment, media):
+    target = output(environment)
+    with pytest.raises(MediaError) as error:
+        render_source(str(media / "source.mp4"), target, ExportSpec(width=96, height=160, duration_us=200000),
+                      crop=[CropKeyframe(time_us=0, x=0, y=0, width=.001, height=1)])
+    assert error.value.code == "crop_too_small" and not Path(target).exists()
+    assert not list(environment.directory("tmp").iterdir())
+
+
+def test_duplicate_legacy_detection_times_are_explicit(environment):
+    from face_crop import build_dynamic_crop_expression
+    with pytest.raises(MediaError) as error:
+        build_dynamic_crop_expression([{"time": 1, "cx_fraction": .2}, {"time": 1, "cx_fraction": .8}], 320, 96)
+    assert error.value.code == "invalid_crop_keyframes"
+    assert build_dynamic_crop_expression([], 90, 96) == "0"

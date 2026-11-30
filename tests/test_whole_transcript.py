@@ -1,0 +1,295 @@
+"""One-call choices, quota drafts and incomplete request coverage."""
+from contextlib import closing
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from app.core.settings import get_settings
+from app.domain.base import new_id
+from app.domain.dialogue import (
+    DialogueOptions, LEGACY_TRANSCRIPT_PROMPT_VERSION, TRANSCRIPT_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION,
+    dialogue_boundaries,
+)
+from app.domain.dialogue_discovery import wire
+from app.domain.speech import CoverageGap, SpeechCoverage
+from app.domain.timeline import Interval
+from app.media.errors import MediaError
+from app.media.probe import validate_media
+from app.storage.asset_service import AssetService
+from app.storage.database import Database
+from app.storage.repository import Repository
+from app.worker.runtime import Worker
+from app.worker.whole_transcript import (
+    EXCERPT_PROMPT, MAX_EXCERPTS, MAX_INPUT_BYTES, RESPONSE_TOKENS, TRANSCRIPT_PROMPT,
+    exchange_drafts, prepare_request, resolve_choices,
+)
+from test_dialogue import URL, span, transcript_fixture
+from test_dialogue_discovery import EARLY, LONG_ANSWER, QUALIFICATION, QUESTION, long_payload, long_source, wired
+from test_dialogue_ranking import BRIEF, saved_job
+from test_worker import finish, repo
+
+
+DETAILS = {"title": "The warm room", "why_viral": "Visitors named the room for its warmth.",
+           "viral_score": 8, "content_type": "fact"}
+
+
+def segment_analysis(lines, *, duration=40):
+    texts = [text for text, _, _ in lines]
+    analysis = transcript_fixture(timing="segment", text=" ".join(texts), segment_texts=texts,
+                                  segments=[span(start * 1_000_000, end * 1_000_000) for _, start, end in lines])
+    analysis.source_interval = span(0, duration * 1_000_000)
+    return analysis
+
+
+@pytest.mark.parametrize("mode", ["nominal", "legacy_prompt", "repair", "abstain", "quota"])
+def test_whole_transcript_through_the_saved_worker(repo, wired, monkeypatch, tmp_path, mode):
+    import main
+
+    client, source, speech = wired
+    lines = [(95, 99, "The pilot began in January."), (111, 118, QUESTION), (120, 145, LONG_ANSWER),
+             (147, 153, QUALIFICATION), (164, 169, "What else did visitors tell you?")]
+    count = 2 if mode == "nominal" else 1
+    if count == 2:
+        lines.append((207, 241, "The second library put the returns bin outside the door, which let visitors bring books back after closing time."))
+    payload = long_payload(lines)
+    if mode == "nominal":
+        # A fresh URL job receives the same empty point marker observed on long Groq recordings.
+        payload["segments"].insert(0, {"start": 15.94, "end": 15.94, "text": ""})
+    speech.body = wire(payload).encode()
+    monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr(main, "settings", get_settings())
+    if mode == "legacy_prompt":
+        from app.worker.versions import workflow_versions
+        monkeypatch.setattr("app.storage.job_service.workflow_versions",
+                            lambda *args: workflow_versions(*args, transcript_payoffs=False))
+    calls = []
+
+    def generate(contents, *, max_tokens, **kwargs):
+        calls.append(contents)
+        assert max_tokens == RESPONSE_TOKENS
+        if mode == "quota":
+            raise MediaError("provider_rate_limited", "Account quota reached.", stage="model")
+        selection = {**DETAILS, "setup": "L2", "anchor": "L3", "payoff": "L4"}
+        if contents.startswith(TRANSCRIPT_PROMPT):
+            payload = json.loads(contents[len(TRANSCRIPT_PROMPT):])
+            assert payload["audience"] == BRIEF and payload["duration_us"] == [30_000_000, 50_000_000]
+            assert payload["max_choices"] == count
+            assert payload["lines"][1][-1] == QUESTION and payload["lines"][3][-1] == QUALIFICATION
+            if mode == "legacy_prompt":
+                assert "allowed_payoffs_by_setup" not in payload
+            else:
+                assert "L4" in payload["allowed_payoffs_by_setup"]["L2"]
+            if mode == "repair":
+                selection["payoff"] = "L99"
+        else:
+            assert mode == "repair" and "Use numbered lines in source order" in contents
+        choices = [selection]
+        if count == 2:
+            choices.append({**DETAILS, "title": "After-hours returns", "setup": "L6", "anchor": "L6", "payoff": "L6"})
+        return SimpleNamespace(text=wire([] if mode == "abstain" else choices))
+
+    monkeypatch.setattr("app.worker.dialogue_selection.generate_text", generate)
+    if mode == "repair":
+        response = client.post("/process", json={"youtube_url": URL, "audience": BRIEF, "min_duration_seconds": 30,
+                                                  "max_duration_seconds": 50, "max_clips": 1})
+        assert response.status_code == 200
+        job_id = response.json()["job_id"]
+    else:
+        job_id = saved_job(client, audience=BRIEF, min_duration_seconds=30, max_duration_seconds=50, max_clips=count)["id"]
+
+    monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "false")
+    get_settings.cache_clear()
+    worker = Worker(repo)
+    plan = worker.queue.plan_for(job_id)
+    assert plan.versions["clip_selector"] == TRANSCRIPT_SELECTOR_VERSION
+    assert plan.versions["clip_prompt"] == (LEGACY_TRANSCRIPT_PROMPT_VERSION if mode == "legacy_prompt"
+                                            else TRANSCRIPT_PROMPT_VERSION)
+    job = finish(worker, job_id)
+    assert job.state == ("partial" if mode == "quota" else "completed")
+    assert len(calls) == (2 if mode == "repair" else 1)
+    selection = worker.queue.results(job_id)["selection"].data
+    assert selection["selection_source"]["source_asset_id"] == source.id
+    assert selection["one_call"]["mode"] == "whole_transcript"
+    assert selection["one_call"]["input_bytes"] <= MAX_INPUT_BYTES
+    status = client.get(f"/status/{job_id}").json()
+    review_path = f"/api/v1/jobs/{job_id}/clip-review"
+    payload = {"revision": job.revision, "expected_revision": job.revision}
+    evidence = {"job_id": job.id, "project_id": job.project_id, "revision": job.revision, "source_asset_id": source.id,
+                "clips": status["clips"]}
+    if mode == "abstain":
+        assert job.outcome == "no_candidates" and not status["clips"]
+        assert status["source_asset_id"] == source.id and job.transcription_ids
+        review = client.get(review_path, params={"revision": job.revision}).json()
+        assert review["analysis_id"] == job.transcription_ids[0] and review["selection_method"] == "manual"
+        request = {**payload, "choice": "manual", "interval": {"start_us": 111_000_000, "end_us": 500_000_000}}
+        assert client.post(review_path, json=request).status_code == 422
+        request["interval"]["end_us"] = 153_000_000
+        saved = client.post(review_path, json=request)
+        assert saved.status_code == 200 and saved.json()["decision"]["source"] == request["interval"]
+        assert client.post(review_path, json=request).json()["current_revision"] == job.revision + 1
+        (tmp_path / "clip-review-evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+        return
+    assert len(selection["candidates"]) == len(status["clips"]) == count
+    candidate, clip = selection["candidates"][0], status["clips"][0]
+    assert candidate["start_us"] == 111_000_000 and candidate["end_us"] == 153_000_000
+    assert len(candidate["cut_id"]) == 32 and candidate["text"].endswith(QUALIFICATION)
+    assert clip["selection_method"] == ("transcript_draft" if mode == "quota" else "model_transcript")
+    assert client.get(clip["download_url"]).status_code == 200
+    manifest = client.get(f"/api/v1/jobs/{job_id}/outputs/{clip['asset_id']}/playback?revision={job.revision}").json()
+    assert manifest["sequence"]["items"][0]["source"] == {"start_us": 111_000_000, "end_us": 153_000_000}
+    params = {"revision": job.revision, "output_asset_id": clip["asset_id"]}
+    response = client.get(review_path, params=params)
+    assert response.status_code == 200, response.json()
+    view = response.json()
+    assert view["cut_id"] == candidate["cut_id"] and view["selection_method"] == clip["selection_method"]
+    assert view["before"]["text"] == lines[0][-1] and view["after"]["text"] == lines[4][-1]
+    assert client.get(review_path, params={**params, "revision": job.revision + 1}).status_code == 409
+    assert client.get(review_path, params={**params, "output_asset_id": source.id}).status_code == 409
+    kept = client.post(review_path, json={**payload, **params, "choice": "kept"})
+    assert kept.status_code == 200 and kept.json()["decision"]["choice"] == "kept"
+    assert client.post(review_path, json={**payload, **params, "choice": "kept"}).json() == kept.json()
+    assert client.post(review_path, json={**payload, **params, "choice": "skipped"}).status_code == 409
+    (tmp_path / "clip-review-evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+
+    if mode == "nominal":
+        sibling = status["clips"][1]
+        original = client.get(clip["download_url"]).content
+        sibling_bytes = client.get(sibling["download_url"]).content
+        frame_path = f"/api/v1/jobs/{job.id}/outputs/{clip['asset_id']}/framing"
+        framing = client.get(frame_path, params={"revision": job.revision, "cut_id": view["cut_id"]})
+        assert framing.status_code == 200, framing.json()
+        frame = framing.json()
+        assert frame["sequence"]["items"][0]["source"] == view["proposed"]
+        edit = client.post(frame_path, json={"revision": job.revision, "expected_revision": frame["current_revision"],
+            "recipe_hash": frame["recipe_hash"], "cut_id": frame["cut_id"], "item_id": frame["sequence"]["items"][0]["id"],
+            "override": {"mode": "fill"}, "save_id": new_id()})
+        assert edit.status_code == 200, edit.json()
+        with closing(Database(repo.store.root)) as database:
+            reopened = Repository(database)
+            saved = client.get(frame_path, params={"revision": job.revision, "cut_id": view["cut_id"]}).json()
+            assert saved["sequence"]["items"][0]["framing"] == "fill" and saved["edit_revision"] == edit.json()["edit_revision"]
+            export = client.post(f"/api/v1/projects/{job.project_id}/exports", json={"revision": saved["edit_revision"],
+                "sequence_id": saved["sequence"]["id"], "idempotency_key": "whole-transcript-correction"})
+            assert export.status_code == 202, export.json()
+            completed = finish(Worker(reopened), export.json()["id"])
+            assert completed.state == "completed", completed.errors
+            record = reopened.get_export(completed.export_ids[0])
+            _, path = AssetService(reopened).resolve(record.asset_id)
+            assert abs(validate_media(path, required=("video", "audio")).duration - 42) < .1
+            assert client.get(f"/api/v1/exports/{record.id}/content").content == path.read_bytes()
+            assert client.get(clip["download_url"]).content == original
+            assert client.get(sibling["download_url"]).content == sibling_bytes
+            assert client.get(review_path, params=params).json()["decision"] == kept.json()["decision"]
+
+    if mode == "quota":
+        # Submitting again gets a separate selection job and reuses the retained analysis.
+        render = job.stages[-1]
+        assert render.state == render.attempts[-1].state == "completed" and render.checkpoint_hash
+        assert job.errors[0].code == "provider_rate_limited" and not status["can_retry"]
+        def available(contents, **kwargs):
+            calls.append(contents)
+            return SimpleNamespace(text=wire([{**DETAILS, "setup": "L2", "anchor": "L3", "payoff": "L4"}]))
+        def unexpected_download(*args, **kwargs):
+            pytest.fail("Re-selection must use the retained source")
+        monkeypatch.setattr("app.worker.dialogue_selection.generate_text", available)
+        monkeypatch.setattr(AssetService, "import_youtube", unexpected_download)
+        monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
+        get_settings.cache_clear()
+        rerun = client.post(f"/api/v1/projects/{job.project_id}/creations", json={
+            "expected_revision": kept.json()["current_revision"], "idempotency_key": "after-quota", "source_job_id": job.id})
+        assert rerun.status_code == 202
+        next_job = Worker(repo)
+        assert finish(next_job, rerun.json()["id"]).state == "completed"
+        assert rerun.json()["id"] != job.id
+        assert next_job.queue.results(rerun.json()["id"])["transcription"].data["analysis_id"] == job.transcription_ids[0]
+        assert len(calls) == 2 and len(speech.calls) == 1 and client.get(clip["download_url"]).status_code == 200
+        assert client.get(review_path, params=params).json()["decision"] == kept.json()["decision"]
+
+
+def test_saved_video_retries_failed_transcription_without_downloading_or_reusing_failure(repo, wired, monkeypatch):
+    client, source, speech = wired
+    good_body = speech.body
+    speech.body = b"{}"
+    first = saved_job(client)
+    worker = Worker(repo)
+    failed = finish(worker, first["id"])
+    assert failed.state == "failed" and failed.stages[1].state == "failed"
+    assert client.get(f"/status/{failed.id}").json()["source_asset_id"] == source.id
+    path = f"/api/v1/projects/{failed.project_id}/creations"
+    retry = {"expected_revision": failed.revision, "idempotency_key": "retry-saved-source", "source_job_id": failed.id}
+    monkeypatch.setattr(AssetService, "import_youtube", lambda *args: pytest.fail("Repeated download"))
+    speech.body = good_body
+    receipt = client.post(path, json=retry)
+    assert receipt.status_code == 202, receipt.json()
+    job_id = receipt.json()["id"]
+    assert job_id != failed.id and client.post(path, json=retry).json()["id"] == job_id
+    assert worker.run_once() and worker.run_once()
+    recovered = repo.get_job(job_id)
+    assert [stage.state for stage in recovered.stages[:2]] == ["completed", "completed"]
+    assert recovered.transcription_ids and recovered.transcription_ids != failed.transcription_ids
+    assert worker.queue.results(job_id)["import"].data["source_asset_id"] == source.id
+    assert len(speech.calls) == 2
+    assert repo.get_job(failed.id) == failed
+
+
+def test_line_refs_resolve_only_inside_duration_and_coverage(monkeypatch):
+    analysis = segment_analysis([("A quiet opening.", 2, 4), ("An explanation.", 6, 8), ("Another reply.", 10, 12)])
+    analysis.coverage = SpeechCoverage(
+        covered_intervals=[Interval(start_us=0, end_us=5_000_000), Interval(start_us=6_000_000, end_us=40_000_000)],
+        gaps=[CoverageGap(interval=Interval(start_us=5_000_000, end_us=6_000_000), reason="boundary_conflict")])
+    dialogue = dialogue_boundaries(analysis)
+    options = DialogueOptions(min_duration_us=1_000_000, max_duration_us=6_000_000, max_choices=1)
+    request = prepare_request(dialogue, options, 40_000_000, {"audience": BRIEF}, "fixture")
+    guided = prepare_request(dialogue, options, 40_000_000, {"audience": BRIEF}, "fixture", include_payoffs=True)
+    assert json.loads(guided.prompt[len(TRANSCRIPT_PROMPT):])["allowed_payoffs_by_setup"] == {
+        "L1": ["L1"], "L2": ["L2", "L3"], "L3": ["L3"]}
+    assert guided.coverage["allowed_edge_pairs"] == 4
+    assert guided.coverage["input_bytes"] == len(guided.prompt.encode("utf-8"))
+    # A transcript that fits by itself keeps every line when the extra guidance would overflow.
+    monkeypatch.setattr("app.worker.whole_transcript.MAX_INPUT_BYTES", len(request.prompt.encode("utf-8")))
+    bounded = prepare_request(dialogue, options, 40_000_000, {"audience": BRIEF}, "fixture", include_payoffs=True)
+    assert bounded.prompt == request.prompt and bounded.aliases == guided.aliases
+    for refs in (("L1", "L1", "L2"), ("L2", "L1", "L3"), ("L2", "L3", "L99"), ("L3", "L3", "L2")):
+        choice = {**DETAILS, **dict(zip(("setup", "anchor", "payoff"), refs))}
+        with pytest.raises(ValueError):
+            resolve_choices(wire([choice]), request, dialogue, options, 40_000_000, "fixture")
+    valid = {**DETAILS, "setup": "L2", "anchor": "L3", "payoff": "L3"}
+    _, cuts = resolve_choices(wire([valid]), request, dialogue, options, 40_000_000, "fixture")
+    assert (cuts[0]["start_us"], cuts[0]["end_us"]) == (6_000_000, 12_000_000)
+    with pytest.raises(ValueError, match="number of clips"):
+        resolve_choices(wire([valid, valid]), request, dialogue, options, 40_000_000, "fixture")
+
+
+def test_an_oversized_transcript_offers_bounded_complete_excerpts_across_the_source():
+    lines = [((f"Exchange {i}. " + ("Distinct evidence from this source. " * 28)).strip(), i * 5, i * 5 + 2)
+             for i in range(32)]
+    analysis = segment_analysis(lines, duration=160)
+    dialogue = dialogue_boundaries(analysis)
+    options = DialogueOptions(min_duration_us=1_000_000, max_duration_us=6_000_000, max_choices=2)
+    request = prepare_request(dialogue, options, 160_000_000, {"audience": BRIEF}, "fixture")
+    payload = json.loads(request.prompt[len(EXCERPT_PROMPT):])
+    excerpts = payload["excerpts"]
+    assert request.coverage["mode"] == "excerpts" and 3 <= len(excerpts) <= MAX_EXCERPTS
+    assert request.coverage["transcript_input_bytes"] > MAX_INPUT_BYTES >= request.coverage["input_bytes"]
+    assert excerpts[0]["source_us"][0] == 0 and excerpts[-1]["source_us"][0] == 155_000_000
+    assert any(40_000_000 < item["source_us"][0] < 120_000_000 for item in excerpts)
+    assert all(item["text"] in {line[0] for line in lines} for item in excerpts)
+    choice = {**DETAILS, "cut_id": excerpts[-1]["cut_id"]}
+    _, cuts = resolve_choices(wire([choice]), request, dialogue, options, 160_000_000, "fixture")
+    assert cuts[0]["start_us"] == 155_000_000 and cuts[0]["selection_method"] == "model_shortlist"
+
+
+def test_local_drafts_keep_quiet_conclusion_omit_repeats_and_abstain_on_filler():
+    analysis = segment_analysis([
+        ("What did you learn?", 1, 3), ("We heard the quiet answer.", 3, 8), ("But the result only held in winter.", 9, 12),
+        ("What was the other result?", 13, 15), (EARLY, 15, 20),
+        ("Can you tell the story again?", 25, 27), (EARLY, 27, 32),
+    ])
+    options = DialogueOptions(min_duration_us=2_000_000, max_duration_us=14_000_000)
+    drafts = exchange_drafts(dialogue_boundaries(analysis), options, 40_000_000, "fixture")
+    assert [(cut["start_us"], cut["end_us"]) for cut in drafts] == [(1_000_000, 12_000_000), (13_000_000, 20_000_000)]
+    assert drafts[0]["text"].endswith("only held in winter.")
+    assert not exchange_drafts(dialogue_boundaries(segment_analysis([("Um.", 1, 3), ("Okay.", 3, 8)])),
+                               options, 40_000_000, "fixture")

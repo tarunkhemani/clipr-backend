@@ -1,0 +1,143 @@
+"""One synchronous stage at a time, with an independently renewed execution lease."""
+import threading
+import time
+
+from app.domain.base import new_id
+from app.core.observability import log_event, trace_scope
+from app.media.errors import JobCancelled
+from app.media.process import process_scope
+from app.providers.usage import usage_scope
+from app.storage.resource_service import current_execution, operation
+from app.storage.retention_service import RetentionService
+from app.worker.queue import JobQueue, LeaseLost
+
+class StageContext:
+    def __init__(self, queue, claim, lost):
+        self.queue, self.claim, self.lost = queue, claim, lost
+        self.repository = queue.repository
+
+    def assert_lease(self, *, connection=None):
+        if self.lost.is_set():
+            raise LeaseLost()
+        self.queue.assert_active(self.claim, connection=connection)
+
+    def check(self):
+        self.assert_lease()
+        execution = current_execution()
+        if execution is not None:
+            execution.check(check_owner=False)
+
+    def result(self, name):
+        return self.claim.results[name]
+
+    def report_progress(self, fraction):
+        self.queue.report_progress(self.claim, fraction)
+
+    def record_export(self, export, *, artifact=None, sidecar_artifacts=()):
+        self.check()
+        return self.queue.record_export(self.claim, export, artifact=artifact, sidecar_artifacts=sidecar_artifacts)
+
+    def provider_started(self, provider, model, requested_input_units=0, input_unit="requests"):
+        self.check()
+        return self.queue.provider_started(self.claim, provider, model, requested_input_units, input_unit)
+
+    def provider_finished(self, call_id, outcome, usage=None, error_code=None):
+        return self.queue.provider_finished(self.claim, call_id, outcome, usage, error_code)
+
+    def reserve_model_repair(self):
+        self.check()
+        return self.queue.reserve_model_repair(self.claim)
+
+
+class Worker:
+    def __init__(self, repository, *, settings=None, handler=None, worker_id=None):
+        self.queue = JobQueue(repository, settings=settings)
+        self.worker_id = worker_id or new_id()
+        self.retention = RetentionService(repository, self.queue.settings, lambda: self.queue.clock())
+        self.last_retention = None
+        if handler is None:
+            from app.worker.workflows import execute
+            handler = execute
+        self.handler = handler
+
+    def run_once(self):
+        self.queue.touch_worker(self.worker_id)
+        claim = self.queue.claim(self.worker_id)
+        if claim is None:
+            now = time.monotonic()
+            if self.last_retention is None or now - self.last_retention >= self.queue.settings.retention_interval_seconds:
+                self.last_retention = now
+                self.retention.sweep(self.worker_id)
+            return False
+        stage = next(s for s in claim.job.stages if s.name == claim.stage)
+        with trace_scope(stage.attempts[-1].trace_id or claim.attempt_id, job_id=claim.job.id,
+                project_id=claim.job.project_id, revision=claim.job.revision, stage=claim.stage,
+                attempt_id=claim.attempt_id, worker_id=claim.worker_id):
+            return self._run_claim(claim)
+
+    def _run_claim(self, claim):
+        finished, lost = threading.Event(), threading.Event()
+
+        def renew():
+            while not finished.wait(self.queue.settings.worker_heartbeat_seconds):
+                try:
+                    self.queue.heartbeat(claim)
+                except Exception as error:
+                    # Fail closed: the main stage cannot publish after losing
+                    # proof of ownership, including an unavailable database.
+                    lost.set()
+                    stage = next(s for s in claim.job.stages if s.name == claim.stage)
+                    log_event("worker_heartbeat_lost", job_id=claim.job.id, attempt_id=claim.attempt_id,
+                              trace_id=stage.attempts[-1].trace_id or claim.attempt_id, cause=type(error).__name__, outcome="stale")
+                    return
+
+        heartbeat = threading.Thread(target=renew, name="clipr-stage-heartbeat", daemon=True)
+        heartbeat.start()
+        context = StageContext(self.queue, claim, lost)
+        cancelled = False
+        try:
+            with process_scope(lost), usage_scope(context), operation(self.queue.repository, claim.plan.workflow,
+                    settings=self.queue.settings, job_id=claim.job.id, owner_id=claim.attempt_id,
+                    owner_check=context.assert_lease, on_wait=lambda resource: self.queue.waiting(claim, resource),
+                    clock=self.queue.clock, check_on_exit=False):
+                self.queue.validate_results(claim)
+                context.check()
+                output = self.handler(context)
+                context.check()
+                self.queue.complete(claim, output)
+        except JobCancelled:
+            cancelled = True
+        except LeaseLost:
+            log_event("worker_result_discarded", outcome="stale", code="worker_lease_lost")
+        except Exception as error:
+            if lost.is_set():
+                log_event("worker_result_discarded", outcome="stale", code="worker_lease_lost")
+                return True
+            try:
+                failed = self.queue.fail(claim, error)
+                detail = next(s for s in failed.stages if s.name == claim.stage).attempts[-1].error
+                log_event("worker_stage_failed", outcome=failed.state, trace_id=detail.trace_id,
+                          code=detail.code, cause=type(error).__name__)
+            except JobCancelled:
+                cancelled = True
+            except LeaseLost:
+                log_event("worker_failure_discarded", outcome="stale", code="worker_lease_lost")
+        finally:
+            finished.set()
+            heartbeat.join(timeout=self.queue.settings.worker_heartbeat_seconds + 1)
+            if cancelled:
+                try:
+                    self.queue.finish_cancelled(claim)
+                    log_event("worker_cancelled", outcome="cancelled")
+                except LeaseLost:
+                    log_event("worker_cancellation_discarded", outcome="stale", code="worker_lease_lost")
+        return True
+
+    def run(self, stop=None):
+        stop = stop or threading.Event()
+        try:
+            while not stop.is_set():
+                if not self.run_once():
+                    stop.wait(self.queue.settings.worker_poll_ms / 1000)
+        finally:
+            self.queue.forget_worker(self.worker_id)

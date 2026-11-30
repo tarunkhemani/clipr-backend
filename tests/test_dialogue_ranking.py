@@ -1,0 +1,392 @@
+"""Captured audience preferences and ranked cuts through the real API and worker."""
+from copy import deepcopy
+import json
+import re
+from types import SimpleNamespace
+
+import pytest
+
+import clipper
+from app.core.settings import DEFAULT_OPENROUTER_MODEL, get_settings
+from app.domain.base import new_id
+from app.domain.dialogue import DialogueOptions
+from app.domain.dialogue_discovery import RANK_VERSION, wire
+from app.media.errors import MediaError
+from app.media.probe import validate_media
+from app.storage.asset_service import AssetService
+from app.storage.database import Database
+from app.storage.repository import Repository
+from app.worker import dialogue_selection as selection
+from app.worker.dialogue_review import AUDIENCE, FIDELITY, VIEWER
+from app.worker.runtime import Worker
+from test_dialogue import URL
+from test_dialogue_discovery import long_payload, long_source, wired
+from test_dialogue_review import CLAIM, NEIGHBOR, REPAIRED, SOURCE, reviewed_model
+from test_worker import Clock, finish, media, repo
+
+BRIEF = "Library operators looking for specific service changes"
+SETTINGS = {"audience": BRIEF, "min_duration_seconds": 2, "max_duration_seconds": 8, "max_clips": 2}
+
+
+def saved_job(client, **options):
+    project = client.post("/api/v1/projects", json={"name": "Ranked dialogue", "kind": "clips"}).json()
+    path = f"/api/v1/projects/{project['id']}"
+    draft = {"kind": "clips", "url": URL, **options}
+    response = client.put(f"{path}/draft", json={"expected_revision": 1, "save_id": new_id(),
+        "name": project["name"], "draft": draft})
+    assert response.status_code == 200 and response.json()["draft"] == draft
+    assert client.get(f"{path}/draft").json()["draft"] == draft
+    receipt = client.post(f"{path}/creations", json={"expected_revision": 2, "idempotency_key": "ranked-fixture"})
+    assert receipt.status_code == 202
+    return receipt.json()
+
+
+def ranked_model(calls, *, audience=BRIEF, timeout_at_second_pick=False, invalid_evidence=False, abstain=False):
+    legacy = reviewed_model([])()
+
+    def generate_content(*, model, contents, config):
+        kind, prefix = next((kind, prompt) for kind, prompt in (
+            ("scan", selection.AUDIENCE_DISCOVERY), ("viewer", VIEWER), ("fidelity", FIDELITY),
+            ("shortlist", selection.AUDIENCE_SHORTLIST), ("rank", selection.COMPARE)) if contents.startswith(prompt))
+        payload = json.loads(contents[len(prefix):])
+        calls.append({"kind": kind, "payload": payload})
+        assert payload["audience"] == audience
+        if kind == "rank":
+            if timeout_at_second_pick and payload["already_selected"] and sum(
+                    call["kind"] == "rank" and bool(call["payload"]["already_selected"]) for call in calls) == 1:
+                raise TimeoutError("ranking comparison interrupted")
+            wanted = NEIGHBOR if audience == BRIEF else REPAIRED
+            cut = next((cut for cut in payload["contenders"] if cut["text"] == wanted), payload["contenders"][0])
+            result = ({"cut_id": None, "reason": "The cuts add no useful information for this audience.",
+                       "evidence_quote": None} if abstain else
+                      {"cut_id": cut["cut_id"], "reason": f"Next for {audience}: {cut['text']}",
+                       "evidence_quote": "Words from another cut." if invalid_evidence else cut["text"]})
+            return SimpleNamespace(text=wire(result), usage_metadata=None)
+        if kind == "shortlist":
+            result = [{"cut_id": cut["cut_id"], "title": "Outdoor returns" if cut["text"] == NEIGHBOR else "Weekend wait times",
+                       "why_viral": "Preliminary assessment", "viral_score": 8 if cut["text"] == NEIGHBOR else 9,
+                       "content_type": "fact"} for cut in payload["cuts"]]
+            return SimpleNamespace(text=wire(result), usage_metadata=None)
+        old_prompt = {"viewer": VIEWER, "fidelity": FIDELITY, "scan": selection.DISCOVER}[kind]
+        payload.pop("audience")
+        if kind == "viewer":
+            payload["audience"] = AUDIENCE
+        return legacy.models.generate_content(model=model, contents=old_prompt + wire(payload), config=config)
+
+    return lambda: SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+
+
+def collect(client, worker, job_id):
+    status = client.get(f"/status/{job_id}").json()
+    report = worker.queue.results(job_id)["selection"].data
+    playback = []
+    for candidate, clip in zip(report["candidates"], status["clips"], strict=True):
+        number = candidate["clip_number"]
+        assert clip["clip_number"] == number
+        assert clip["recommendation"] == candidate["recommendation"]
+        assert clip["download_url"] == f"/download/clip/{job_id}/{number}"
+        assert worker.queue.repository.resolve_alias("clip", job_id, number) == clip["asset_id"]
+        asset, path = AssetService(worker.queue.repository).resolve(clip["asset_id"])
+        media = validate_media(path, required=("video", "audio"))
+        assert abs(media.duration - candidate["duration"]) < .1
+        download = client.get(clip["download_url"])
+        assert download.status_code == 200 and download.content == path.read_bytes()
+        recipe = client.get(f"/api/v1/jobs/{job_id}/outputs/{asset.id}/playback?revision={status['revision']}").json()
+        assert recipe["sequence"]["items"][0]["source"] == candidate["recommendation"]["source"]
+        playback.append({"title": clip["title"], "validated_duration_seconds": media.duration,
+                         "output_sha256": asset.sha256, "download_url": clip["download_url"]})
+    return {"job_id": job_id, "project_id": status["project_id"], "revision": status["revision"],
+            "report": report, "playback": playback}
+
+
+def test_ranked_form_options_and_sparse_retry_keep_published_clip(repo, wired, tmp_path, monkeypatch):
+    client, source, speech = wired
+    speech.body = wire(long_payload(SOURCE)).encode()
+    calls, rendered = [], []
+    monkeypatch.setattr("app.providers.text_generation.get_genai_client", ranked_model(calls, timeout_at_second_pick=True))
+    extract = clipper.extract_clip
+
+    def interrupted_render(path, start, end, output, **kwargs):
+        rendered.append((start, end))
+        if (start, end) == (8, 15) and rendered.count((8, 15)) == 1:
+            raise MediaError("fixture_render_timeout", "The second clip did not finish rendering.",
+                             stage="clip_render", retryable=True)
+        return extract(path, start, end, output, **kwargs)
+
+    monkeypatch.setattr(clipper, "extract_clip", interrupted_render)
+    saved = saved_job(client, **SETTINGS)
+    job_id, project = saved["id"], saved["project_id"]
+    draft = client.put(f"/api/v1/projects/{project}/draft", json={"expected_revision": saved["revision"],
+        "save_id": new_id(), "name": "Changed after submission",
+        "draft": {"kind": "clips", "url": URL, "audience": "Another audience", "max_clips": 1}})
+    assert draft.status_code == 200
+    worker = Worker(repo)
+    clock = Clock()
+    worker.queue.clock = clock
+    plan = worker.queue.plan_for(job_id)
+    assert plan.versions["clip_selector"] == RANK_VERSION
+    assert plan.parameters["clip_profile"] == "dialogue" and plan.parameters["clip_audience"] == BRIEF
+    assert plan.parameters["dialogue_options"] == {"min_duration_us": 2_000_000, "max_duration_us": 8_000_000, "max_choices": 2}
+    for _ in range(3):
+        assert worker.run_once()
+    interrupted = worker.queue.results(job_id)["selection"]
+    assert interrupted.errors[0].code == "provider_timeout"
+    assert not interrupted.no_candidates and not interrupted.data["discovery"]["complete"]
+    assert [part["status"] for part in interrupted.data["discovery"]["ranking"]] == ["completed", "failed"]
+    clock.advance(5)
+    with_reopened = Database(repo.store.root)
+    try:
+        worker = Worker(Repository(with_reopened))
+        worker.queue.clock = clock
+        assert finish(worker, job_id).state == "partial"
+        assert rendered == [(15.5, 19), (8, 15)]
+        partial = client.get(f"/status/{job_id}").json()
+        assert partial["can_retry"] and [clip["clip_number"] for clip in partial["clips"]] == [1]
+        assert [failure["clip_number"] for failure in partial["failures"]] == [2]
+        first = partial["clips"][0]
+        original = client.get(first["download_url"]).content
+        report = worker.queue.results(job_id)["selection"].data
+        assert report["discovery"]["ranking"][0]["reused"]
+        assert partial["failures"][0]["recommendation"] == report["candidates"][1]["recommendation"]
+        assert [item["text"] for item in report["candidates"]] == [NEIGHBOR, REPAIRED]
+        assert len([call for call in calls if call["kind"] == "rank" and not call["payload"]["already_selected"]]) == 1
+        assert any(call["kind"] == "fidelity" and call["payload"]["viewer"]["takeaway"] == CLAIM for call in calls)
+        assert client.get(f"/download/clip/{job_id}/2").status_code == 404
+        response = client.post(f"/retry/{job_id}", json={"expected_attempt_id": partial["retry_attempt_id"]})
+        assert response.status_code == 202 and response.json()["status"] == "pending"
+        clock.now = max(clock.now, repo.get_job(job_id).stages[-1].retry_at)
+    finally:
+        with_reopened.close()
+
+    reopened = Database(repo.store.root)
+    try:
+        worker = Worker(Repository(reopened))
+        worker.queue.clock = clock
+        assert finish(worker, job_id).state == "completed"
+        assert rendered == [(15.5, 19), (8, 15), (8, 15)]
+        final = client.get(f"/status/{job_id}").json()
+        assert final["clips"][0] == first and client.get(first["download_url"]).content == original
+        assert not final["failures"] and len(final["clips"]) == 2
+        assert len(speech.calls) == 1
+        reports = [collect(client, worker, job_id)]
+
+        calls_default = []
+        monkeypatch.setattr("app.providers.text_generation.get_genai_client", ranked_model(calls_default, audience=AUDIENCE))
+        request = client.post("/process", json={"youtube_url": URL})
+        assert request.status_code == 200
+        compatible = request.json()["job_id"]
+        assert finish(worker, compatible).state == "completed"
+        reports.append(collect(client, worker, compatible))
+        assert [candidate["text"] for candidate in reports[-1]["report"]["candidates"]] == [REPAIRED, NEIGHBOR]
+        assert report["selection_source"]["input_hash"] == reports[-1]["report"]["selection_source"]["input_hash"]
+        assert report["selection_input_hash"] != reports[-1]["report"]["selection_input_hash"]
+        assert {candidate["cut_id"] for candidate in report["candidates"]} == {
+            candidate["cut_id"] for candidate in reports[-1]["report"]["candidates"]}
+        assert len(speech.calls) == 1
+        (tmp_path / "ranking-evidence.json").write_text(json.dumps({"jobs": reports, "calls": calls,
+            "default_calls": calls_default, "partial": partial, "rendered": rendered},
+            indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    finally:
+        reopened.close()
+
+    changed = deepcopy(report)
+    changed["candidates"][0]["recommendation"]["evidence_quote"] = CLAIM
+    with pytest.raises(MediaError, match="recommendation does not match"):
+        selection.reviewed_render_candidates(changed, source, DialogueOptions(min_duration_us=2_000_000,
+            max_duration_us=8_000_000, max_choices=2), ranking_settings={"audience": BRIEF, "profile": "dialogue"})
+
+
+def test_compatibility_options_reopen_and_count_is_an_upper_bound(repo, wired, monkeypatch):
+    client, _, speech = wired
+    speech.body = wire(long_payload(SOURCE)).encode()
+    calls = []
+    monkeypatch.setattr("app.providers.text_generation.get_genai_client", ranked_model(calls))
+    headers = {"Idempotency-Key": "explicit-options"}
+    body = {"youtube_url": URL, **SETTINGS, "max_clips": 1}
+    accepted = client.post("/process", json=body, headers=headers)
+    assert accepted.status_code == 200
+    job_id, project_id = (accepted.json()[key] for key in ("job_id", "project_id"))
+    assert client.post("/process", json=body, headers=headers).json()["job_id"] == job_id
+    assert client.post("/process", json={**body, "max_clips": 2}, headers=headers).status_code == 409
+    invalid = client.post("/process", json={**body, "min_duration_seconds": 9})
+    assert invalid.status_code == 422 and invalid.json()["error"]["code"] == "invalid_clip_preferences"
+    for changes in ({"max_clips": 6}, {"max_duration_seconds": True}, {"audience": "a" * 501}):
+        assert client.post("/process", json={**body, **changes}).status_code == 422
+    draft = client.get(f"/api/v1/projects/{project_id}/draft").json()["draft"]
+    assert draft == {"kind": "clips", "url": URL, **SETTINGS, "max_clips": 1}
+    worker = Worker(repo)
+    assert finish(worker, job_id).state == "completed"
+    report = collect(client, worker, job_id)["report"]
+    assert [item["text"] for item in report["candidates"]] == [NEIGHBOR]
+
+
+@pytest.mark.parametrize("limited", [False, True])
+def test_single_pass_uses_captured_preferences_and_delivers_a_clip(repo, wired, monkeypatch, limited):
+    import main
+    client, _, speech = wired
+    speech.body = wire(long_payload(SOURCE)).encode()
+    monkeypatch.setenv("CLIPR_SINGLE_PASS_CLIPS", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr(main, "settings", get_settings())
+    calls = []
+
+    def generate(contents, **kwargs):
+        calls.append(contents)
+        assert BRIEF in contents and "Choose up to 1 distinct clips" in contents
+        if limited:
+            raise MediaError("provider_rate_limited", "Account quota reached.", stage="model")
+        times = re.search(r"Time: ([\d.]+)s [^\d]+ ([\d.]+)s", contents)
+        return SimpleNamespace(text=wire([{"clip_number": 1, "start_time": float(times[1]), "end_time": float(times[2]),
+            "title": "Shortlist pick", "hook": "First line", "why_viral": "A specific change", "viral_score": 8, "content_type": "fact"}]))
+
+    monkeypatch.setattr("analyzer.generate_text", generate)
+    saved = saved_job(client, **{**SETTINGS, "max_clips": 1})
+    # A restarted worker still uses the selection mode captured at submission.
+    monkeypatch.setenv("CLIPR_SINGLE_PASS_CLIPS", "false")
+    get_settings.cache_clear()
+    worker = Worker(repo)
+    plan = worker.queue.plan_for(saved["id"])
+    assert plan.parameters["single_pass_clips"] and plan.parameters["dialogue_options"]["max_choices"] == 1
+    assert finish(worker, saved["id"]).state == ("partial" if limited else "completed")
+    clips = client.get(f"/status/{saved['id']}").json()["clips"]
+    assert len(calls) == len(clips) == 1
+    assert clips[0]["selection_method"] == ("transcript_draft" if limited else "model_shortlist")
+    assert client.get(clips[0]["download_url"]).status_code == 200
+    review = client.get(f"/api/v1/jobs/{saved['id']}/clip-review",
+        params={"revision": saved["revision"], "output_asset_id": clips[0]["asset_id"]})
+    assert review.status_code == 200, review.json()
+    assert review.json()["selection_method"] == clips[0]["selection_method"] and len(review.json()["cut_id"]) == 32
+
+
+def test_openrouter_free_model_selects_and_renders_a_clip(repo, wired, monkeypatch):
+    import main
+    client, _, speech = wired
+    speech.body = wire(long_payload(SOURCE)).encode()
+    monkeypatch.setenv("CLIPR_TEXT_PROVIDER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test-key")
+    get_settings.cache_clear()
+    monkeypatch.setattr(main, "settings", get_settings())
+    calls = []
+    fixture = ranked_model(calls)().models
+
+    def post(url, *, headers, json, timeout, allow_redirects):
+        assert url == "https://openrouter.ai/api/v1/chat/completions"
+        assert headers["Authorization"] == "Bearer offline-test-key"
+        assert json["model"] == DEFAULT_OPENROUTER_MODEL
+        assert json["reasoning"] == {"enabled": False}
+        assert "response_format" not in json and not allow_redirects and 0 < timeout <= 120
+        messages = json["messages"]
+        assert [msg["role"] for msg in messages] == ["system", "user"]
+        contents = messages[1]["content"]
+        if contents.startswith(selection.AUDIENCE_DISCOVERY):
+            payload = contents.split("\n{", 1)[1]
+            assert '"ref":"F' in payload
+            contents = selection.AUDIENCE_DISCOVERY + "{" + payload
+        elif contents.startswith(FIDELITY):
+            assert '"cut_id":"clip"' in contents and '"ref":"C1"' in contents
+        elif contents.startswith((selection.AUDIENCE_SHORTLIST, selection.COMPARE)):
+            assert '"cut_id":"K1"' in contents
+        result = fixture.generate_content(model=json["model"], contents=contents,
+                                          config=SimpleNamespace(max_output_tokens=json["max_tokens"]))
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
+            "choices": [{"message": {"content": result.text}}], "usage": {"prompt_tokens": 14, "completion_tokens": 7}})
+
+    monkeypatch.setattr("app.providers.text_generation.requests.post", post)
+    saved = saved_job(client, **{**SETTINGS, "max_clips": 1})
+    worker = Worker(repo)
+    plan = worker.queue.plan_for(saved["id"])
+    assert (plan.parameters["text_provider"], plan.parameters["text_model"]) == ("openrouter", DEFAULT_OPENROUTER_MODEL)
+    assert finish(worker, saved["id"]).state == "completed"
+    assert len(collect(client, worker, saved["id"])["playback"]) == 1
+    observed = [call for call in worker.queue.usage(saved["id"]).calls if call.provider == "openrouter"]
+    assert len(observed) == len(calls) > 1
+    assert all(call.model == DEFAULT_OPENROUTER_MODEL and call.usage.output_units == 7 for call in observed)
+
+
+def test_url_only_saved_draft_can_abstain_and_keep_the_input(repo, wired, monkeypatch):
+    client, _, speech = wired
+    speech.body = wire(long_payload(SOURCE)).encode()
+    monkeypatch.setattr("app.providers.text_generation.get_genai_client", ranked_model([], audience=AUDIENCE, abstain=True))
+    saved = saved_job(client)
+    worker = Worker(repo)
+    job = finish(worker, saved["id"])
+    assert job.state == "completed" and job.outcome == "no_candidates"
+    status = client.get(f"/status/{job.id}").json()
+    assert status["clips"] == [] and status["outcome"] == "no_candidates"
+    assert client.get(f"/api/v1/projects/{job.project_id}/draft").json()["draft"] == {"kind": "clips", "url": URL}
+    plan = worker.queue.plan_for(job.id)
+    assert plan.parameters["clip_audience"] == AUDIENCE
+    assert plan.parameters["dialogue_options"] == {"min_duration_us": 1_000_000, "max_duration_us": 88_000_000, "max_choices": 5}
+
+
+@pytest.mark.parametrize("retryable", [False, True], ids=["account-quota", "transient-limit"])
+def test_rate_limited_selection_delivers_unranked_download_after_retries(repo, wired, monkeypatch, retryable):
+    client, _, speech = wired
+    speech.body = wire(long_payload(SOURCE)).encode()
+    def limited(*args, **kwargs):
+        raise MediaError("provider_rate_limited", "Rate limited.", stage="model", retryable=retryable)
+    monkeypatch.setattr(selection, "generate_text", limited)
+    job_id = saved_job(client, min_duration_seconds=2, max_duration_seconds=8, max_clips=2)["id"]
+    worker = Worker(repo)
+    worker.queue.clock = Clock()
+    for _ in range(5 if retryable else 3):  # Import, transcribe, then selection attempts.
+        assert worker.run_once()
+        worker.queue.clock.advance(5)
+    assert finish(worker, job_id).state == "partial"
+    status = client.get(f"/status/{job_id}").json()
+    assert status["error_detail"]["code"] == "provider_rate_limited"
+    assert not status["can_retry"] and len(status["clips"]) == 2
+    for clip in status["clips"]:
+        assert clip["selection_method"] == "transcript_draft" and "recommendation" not in clip
+        assert 2 <= clip["duration"] <= 8 and client.get(clip["download_url"]).status_code == 200
+
+
+def test_short_source_cannot_meet_minimum_duration(repo, wired, media, monkeypatch):
+    client, _, speech = wired
+    source = AssetService(repo).import_source_path(media / "landscape_audio.mp4")
+    monkeypatch.setattr(AssetService, "import_youtube", lambda self, url: source)
+    speech.body = wire(long_payload([(0.2, 1, CLAIM)])).encode()
+    calls = []
+
+    def generate_content(**kwargs):
+        contents = kwargs["contents"]
+        assert contents.startswith(selection.AUDIENCE_DISCOVERY)
+        payload = json.loads(contents[len(selection.AUDIENCE_DISCOVERY):])
+        calls.append(payload)
+        ref = payload["lines"][0]["ref"]
+        return SimpleNamespace(text=wire([{"setup": ref, "anchor": ref, "payoff": ref, "summary": CLAIM}]),
+                               usage_metadata=None)
+
+    monkeypatch.setattr("app.providers.text_generation.get_genai_client",
+                        lambda: SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    request = client.post("/process", json={"youtube_url": URL, "audience": BRIEF, "min_duration_seconds": 10})
+    assert request.status_code == 200 and source.metadata.duration_us < 10_000_000
+    worker = Worker(repo)
+    job = finish(worker, request.json()["job_id"])
+    assert job.state == "completed" and job.outcome == "no_candidates"
+    assert len(calls) == 1 and calls[0]["duration_us"][0] == 10_000_000
+
+
+def test_missing_ranking_evidence_is_a_failure(repo, wired, monkeypatch):
+    client, _, speech = wired
+    speech.body = wire(long_payload(SOURCE)).encode()
+    client_factory = ranked_model([], invalid_evidence=True)
+    prompts = []
+
+    def responses(**kwargs):
+        contents = kwargs["contents"]
+        prompts.append(contents)
+        if contents.startswith("Return a corrected response"):
+            return SimpleNamespace(text=wire({"cut_id": new_id(), "reason": "Unverified", "evidence_quote": CLAIM}),
+                                   usage_metadata=None)
+        return client_factory().models.generate_content(**kwargs)
+
+    monkeypatch.setattr("app.providers.text_generation.get_genai_client", lambda: SimpleNamespace(models=SimpleNamespace(generate_content=responses)))
+    worker = Worker(repo)
+    job = finish(worker, saved_job(client, **SETTINGS)["id"])
+    assert job.state == "failed" and job.errors[0].code == "invalid_model_output"
+    result = worker.queue.results(job.id)["selection"]
+    assert not result.no_candidates and not result.data["discovery"]["complete"]
+    assert result.data["discovery"]["ranking"][-1]["status"] == "failed"
+    assert result.data["candidates"] == [] and job.artifact_ids == []
+    assert any(prompt.startswith("Return a corrected response") for prompt in prompts)

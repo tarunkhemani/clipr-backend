@@ -1,21 +1,190 @@
-import subprocess
-import os
-import wave
-import struct
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
 import math
+import struct
+import wave
+
+import numpy as np
+
+from app.core.observability import log_event
+from app.domain.speech import SpeechCoverage, text_key
+from app.domain.timeline import Interval, Transcript
+from app.media.assets import AssetStore
+from app.media.errors import MediaError, public_error
+from app.media.import_limits import ImportLimits
+from app.media.probe import binary as media_binary, probe_media
+from app.media.process import run_process
+from app.media.render import render_media
+from app.media.speech_audio import measured_audio_origin
+from app.storage.resource_service import check_execution
 
 
+AUDIO_EVIDENCE_VERSION = "dialogue-audio-v1"
+SECOND_US = 1_000_000
+SURROUNDING_US = 10 * SECOND_US
+PCM_RATE = 16_000
+
+
+@dataclass(frozen=True)
+class EnergyWindow:
+    start_us: int
+    end_us: int
+    mean_square: float  # Relative to full-scale PCM.
+
+
+@dataclass(frozen=True)
+class SourceEnergy:
+    windows: tuple[EnergyWindow, ...] = ()
+    unavailable_reason: str | None = None
+
+    def summary(self) -> dict:
+        if not self.windows:
+            return {"state": "unavailable", "reason": self.unavailable_reason}
+        return {"state": "available", "start_us": self.windows[0].start_us, "end_us": self.windows[-1].end_us}
+
+
+def read_energy_windows(wav_path, start_us: int, end_us: int) -> tuple[EnergyWindow, ...]:
+    """Read one-second audio windows and retain the fractional last window."""
+    windows = []
+    with wave.open(str(wav_path), "rb") as wav:
+        rate = wav.getframerate()
+        if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or rate != PCM_RATE:
+            raise wave.Error("Expected mono 16 kHz signed 16-bit PCM")
+        remaining = wav.getnframes()
+        while remaining:
+            if len(windows) % 30 == 0:
+                check_execution()
+            count = min(remaining, rate)
+            samples = np.frombuffer(wav.readframes(count), dtype="<i2").astype(np.float64)
+            if samples.size != count:
+                raise wave.Error("Audio samples ended before the declared WAV duration")
+            window_start = start_us + len(windows) * SECOND_US
+            window_end = min(end_us, window_start + round(count * SECOND_US / rate))
+            if window_end <= window_start:
+                break
+            mean_square = float(np.sum(samples * samples)) / (count * 32768**2)
+            windows.append(EnergyWindow(window_start, window_end, mean_square))
+            remaining -= count
+    return tuple(windows)
+
+
+def measure_source_energy(path, store: AssetStore) -> SourceEnergy:
+    """Measure the first audio stream on the same source clock as transcription."""
+    limits = ImportLimits.configured()
+    try:
+        source = probe_media(path, required=("audio",))
+        limits.check_duration(source.duration_us)
+        origin = measured_audio_origin(path, source)
+        stream = source.audio
+        start_us = max(0, (stream.start_us if stream.start_us is not None else origin) - origin)
+        duration_us = source.duration_us - start_us
+        if duration_us <= 0:
+            return SourceEnergy(unavailable_reason="no_audio_samples")
+        with store.attempt() as attempt:
+            limits.check_disk(attempt.directory)
+            wav_path = attempt.path(".wav")
+            # Align discontinuities to the source clock. Decoding ends with
+            # the audio stream, even when the video continues.
+            filters = (f"asetpts=PTS-({origin + start_us})/1000000/TB,"
+                       f"aresample={PCM_RATE}:async=1:first_pts=0,"
+                       f"atrim=end={duration_us / SECOND_US:.6f}")
+            run_process([media_binary("ffmpeg"), "-v", "error", "-xerror", "-nostdin", "-threads", "2",
+                         "-copyts", "-i", str(path), "-map", f"0:{stream.index}", "-vn", "-filter_threads", "2",
+                         "-af", filters, "-ac", "1", "-c:a", "pcm_s16le", wav_path], timeout=limits.timeout_seconds)
+            windows = read_energy_windows(wav_path, start_us, source.duration_us)
+        if windows:
+            return SourceEnergy(windows)
+        return SourceEnergy(unavailable_reason="no_audio_samples")
+    except (wave.Error, EOFError, OSError) as error:
+        log_event("audio_energy_failed", cause=type(error).__name__, outcome="failed")
+        return SourceEnergy(unavailable_reason="audio_read_failed")
+    except MediaError as error:
+        if error.code not in {"no_audio", "media_missing", "ffprobe_unavailable", "ffmpeg_unavailable",
+                             "invalid_media", "invalid_media_metadata", "missing_time_origin", "binary_unavailable",
+                             "process_start_failed", "process_failed", "process_timeout"}:
+            raise
+        log_event("audio_energy_failed", code=error.code, outcome="failed")
+        return SourceEnergy(unavailable_reason=error.code)
+
+
+def energy_for_intervals(windows: tuple[EnergyWindow, ...], intervals: tuple[tuple[int, int], ...]) -> dict:
+    covered_us = 0
+    weighted_power = 0.0
+    for start_us, end_us in intervals:
+        first = bisect_right(windows, start_us, key=lambda w: w.end_us)
+        for index in range(first, len(windows)):
+            window = windows[index]
+            if window.start_us >= end_us:
+                break
+            overlap_us = min(end_us, window.end_us) - max(start_us, window.start_us)
+            covered_us += overlap_us
+            weighted_power += window.mean_square * overlap_us
+    if not covered_us:
+        return {"state": "unavailable", "covered_us": 0, "rms": None}
+    rms = math.sqrt(weighted_power / covered_us)
+    return {"state": "measured" if rms else "silence", "covered_us": covered_us, "rms": rms}
+
+
+def speech_pace(transcript: Transcript, coverage: SpeechCoverage, interval: Interval) -> dict:
+    covered = [(max(interval.start_us, part.start_us), min(interval.end_us, part.end_us))
+               for part in coverage.covered_intervals if part.start_us < interval.end_us and interval.start_us < part.end_us]
+    covered_us = sum(end - start for start, end in covered)
+    if not covered_us:
+        return {"timing": "unavailable", "covered_us": 0, "word_count": None, "words_per_second": None}
+
+    if transcript.timing_granularity == "word" and transcript.words:
+        timing = "word_onsets"
+        words = transcript.words
+        count = 0
+        for start, end in covered:
+            first = bisect_left(words, start, key=lambda word: word.source.start_us)
+            past_last = bisect_left(words, end, key=lambda word: word.source.start_us)
+            count += sum(bool(text_key(word.text)) for word in words[first:past_last])
+    elif transcript.timing_granularity == "segment" and transcript.segment_texts:
+        timing = "segment_estimate"
+        count = 0.0
+        for segment, text in zip(transcript.segments, transcript.segment_texts):
+            if segment.start_us >= interval.end_us:
+                break
+            overlap_us = sum(max(0, min(end, segment.end_us) - max(start, segment.start_us)) for start, end in covered)
+            if overlap_us:
+                word_count = sum(bool(text_key(token)) for token in text.split())
+                count += word_count * overlap_us / (segment.end_us - segment.start_us)
+    else:
+        return {"timing": "unavailable", "covered_us": 0, "word_count": None, "words_per_second": None}
+    return {"timing": timing, "covered_us": covered_us, "word_count": count,
+            "words_per_second": count * SECOND_US / covered_us}
+
+
+@dataclass(frozen=True)
+class DialogueAudioEvidence:
+    source: SourceEnergy
+    transcript: Transcript
+    coverage: SpeechCoverage
+
+    def for_interval(self, interval: Interval) -> dict:
+        start, end = interval.start_us, interval.end_us
+        mixed = energy_for_intervals(self.source.windows, ((start, end),))
+        surrounding = energy_for_intervals(self.source.windows, ((max(0, start - SURROUNDING_US), start),
+                                                                  (end, end + SURROUNDING_US)))
+        relative_db = 20 * math.log10(mixed["rms"] / surrounding["rms"]) if mixed["rms"] and surrounding["rms"] else None
+        return {"mix": mixed, "surroundings": surrounding, "relative_db": relative_db,
+                "speech_pace": speech_pace(self.transcript, self.coverage, interval)}
+
+
+# The following audio measurements support selector versions captured before P07.2.
 def extract_audio_wav(video_path: str, output_path: str) -> str:
     """Extract audio as 16kHz mono WAV for analysis."""
     command = [
-        "ffmpeg", "-i", video_path,
+        media_binary('ffmpeg'), "-i", video_path,
         "-vn",
         "-acodec", "pcm_s16le",
         "-ar", "16000",
         "-ac", "1",
         "-y", output_path
     ]
-    subprocess.run(command, capture_output=True, timeout=120)
+    probe_media(video_path, required=("audio",))
+    render_media(command[1:-2], output_path, inputs=(video_path,), required=("audio",), timeout=120)
     return output_path
 
 
@@ -57,7 +226,7 @@ def compute_energy_timeline(wav_path: str) -> list:
         return energy_per_second
 
     except Exception as ex:
-        print(f"Energy timeline error: {ex}")
+        log_event("audio_energy_failed", cause=type(ex).__name__, outcome="failed")
         return []
 
 
@@ -231,19 +400,15 @@ def analyze_audio(video_path: str, segments: list) -> dict:
     Full audio analysis pipeline.
     Returns energy timeline, speech rate windows, and pauses.
     """
-    audio_path = video_path.replace(".mp4", "_analysis.wav")
-
     try:
-        extract_audio_wav(video_path, audio_path)
-
-        if not os.path.exists(audio_path) or os.path.getsize(audio_path) < 100:
-            return {"energy_timeline": [], "speech_windows": [], "pauses": [], "available": False}
-
-        energy_timeline  = compute_energy_timeline(audio_path)
+        with AssetStore().attempt() as attempt:
+            audio_path = attempt.path(".wav")
+            extract_audio_wav(video_path, audio_path)
+            energy_timeline = compute_energy_timeline(audio_path)
         speech_windows   = compute_speech_rate_windows(segments, window_size=10)
         pauses           = detect_pauses(segments)
 
-        print(f"Audio analysis: {len(energy_timeline)}s analyzed, {len(pauses)} pauses detected")
+        log_event("audio_features_completed", sample_count=len(energy_timeline), pause_count=len(pauses))
 
         return {
             "energy_timeline": energy_timeline,
@@ -253,12 +418,4 @@ def analyze_audio(video_path: str, segments: list) -> dict:
         }
 
     except Exception as e:
-        print(f"Audio analysis failed: {e}")
-        return {"energy_timeline": [], "speech_windows": [], "pauses": [], "available": False}
-
-    finally:
-        if os.path.exists(audio_path):
-            try:
-                os.remove(audio_path)
-            except Exception:
-                pass
+        return {"energy_timeline": [], "speech_windows": [], "pauses": [], "available": False, "error": public_error(e, "audio_analysis")}

@@ -1,0 +1,421 @@
+"""Worker-only expiry based on immutable references and persisted file ownership.
+
+The irreversible decision and a checked file manifest commit before any unlink.
+Recovery rechecks ownership, references, leases and remaining file identities.
+Unjournaled files, originals and referenced history are never cleanup candidates.
+"""
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
+import os
+import re
+import stat
+
+import sqlalchemy as sa
+
+from app.core.observability import log_event
+from app.core.settings import get_settings
+from app.domain.base import new_id, utc_now
+from app.domain.records import Asset
+from app.domain.retention import AssetLifecycle, RetentionStatus
+from app.media.errors import MediaError
+from app.storage import tables as t
+from app.storage.repository import StoreError
+from app.storage.resource_service import ResourceService, time_us
+
+TERMINAL = {"completed", "partial", "failed", "cancelled", "interrupted"}
+MEDIA = {"uploads", "downloads", "clips", "shorts", "tmp"}
+MAX_MANIFEST_FILES = 10_000
+UNLINK_BATCH = 128
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def from_us(value):
+    return EPOCH + timedelta(microseconds=value) if value is not None else None
+
+
+def lifecycle(repository, connection, asset_id):
+    # Deliberate pre-migration fixtures keep their original read/import contract.
+    if not getattr(repository.database, "retention_ready", False):
+        return None
+    return connection.execute(sa.select(t.retention_objects).where(
+        t.retention_objects.c.asset_id == asset_id)).mappings().one_or_none()
+
+
+def assert_available(repository, connection, asset_id):
+    entry = lifecycle(repository, connection, asset_id)
+    if entry is not None and entry["state"] in {"deleting", "expired"}:
+        raise StoreError("asset_expired", "This file has expired under the local retention policy. Reimport the media to use it again.", 410)
+    return entry
+
+
+class RetentionService:
+    def __init__(self, repository, settings=None, clock=utc_now):
+        self.repository, self.engine, self.store = repository, repository.engine, repository.store
+        self.settings, self.clock = settings or get_settings(), clock
+
+    @contextmanager
+    def transaction(self):
+        with self.engine.connect() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                yield connection
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    def _path(self, key, directory=False):
+        parsed = PurePosixPath(key)
+        if (not key or "\\" in key or ":" in key or parsed.is_absolute()
+                or any(part in {"", ".", ".."} for part in key.split("/"))
+                or len(parsed.parts) < 2 or parsed.parts[0] not in MEDIA):
+            raise StoreError("unsafe_retention_path", "Cleanup refused an invalid owned-media path.", 503)
+        if directory and (len(parsed.parts) != 2 or parsed.parts[0] != "tmp"
+                or not re.fullmatch(r"[0-9a-f]{32}", parsed.parts[1])):
+            raise StoreError("unsafe_retention_path", "Cleanup can only remove a generated temporary directory.", 503)
+        return self.store.check(self.store.root.joinpath(*parsed.parts))
+
+    def _graph(self, connection):
+        now = time_us(self.clock())
+        assets = {row["id"]: (Asset.model_validate(row["record"]), row["storage_key"])
+            for row in connection.execute(sa.select(t.assets)).mappings()}
+        keys = {key: aid for aid, (_, key) in assets.items()}
+        protected = {aid for aid, (asset, _) in assets.items()
+            if asset.retain_original or asset.provenance.origin != "derived" or asset.metadata.kind == "data"}
+
+        def references(value):
+            if isinstance(value, str):
+                if value in assets:
+                    protected.add(value)
+            elif isinstance(value, dict):
+                for child in value.values():
+                    references(child)
+            elif isinstance(value, list):
+                for child in value:
+                    references(child)
+
+        protected.update(connection.execute(sa.select(t.revision_assets.c.asset_id)).scalars())
+        protected.update(connection.execute(sa.select(t.aliases.c.asset_id)).scalars())
+        jobs = {row["id"]: row["record"] for row in connection.execute(sa.select(t.jobs)).mappings()}
+        for value in jobs.values():
+            references(value)  # Terminal failures/checkpoints remain part of history.
+        for table in (t.analysis_proxies, t.speech_analyses, t.narrations, t.scene_assets, t.exports):
+            for value in connection.execute(sa.select(table.c.record)).scalars():
+                references(value)
+        for row in connection.execute(sa.select(t.job_queue.c.payload, t.job_queue.c.results)):
+            references(row.payload)
+            references(row.results)
+        protected.update(connection.execute(sa.select(t.artifact_cache_assets.c.asset_id).where(
+            ~sa.exists(sa.select(t.artifact_cache_rejections.c.cache_id).where(
+                t.artifact_cache_rejections.c.cache_id == t.artifact_cache_assets.c.cache_id)))).scalars())
+        pending = list(protected)
+        while pending:
+            aid = pending.pop()
+            if aid not in assets:
+                continue
+            asset = assets[aid][0]
+            parents = [*asset.provenance.parent_asset_ids,
+                asset.metadata.normalized_asset_id, asset.metadata.frame_timestamps_asset_id]
+            for parent in parents:
+                if parent and parent not in protected:
+                    protected.add(parent)
+                    pending.append(parent)
+        executions = {row["id"]: row for row in connection.execute(sa.select(t.executions)).mappings()}
+        paths = list(connection.execute(sa.select(t.execution_paths)).mappings())
+        busy = (connection.execute(sa.select(t.executions.c.id).where(t.executions.c.lease_expires_us > now).limit(1)).first()
+            or connection.execute(sa.select(t.resource_leases.c.id).where(t.resource_leases.c.lease_expires_us > now).limit(1)).first()
+            or connection.execute(sa.select(t.worker_slots.c.name).where(t.worker_slots.c.lease_expires_us > now).limit(1)).first())
+        downloads = set(connection.execute(sa.select(t.download_leases.c.asset_id).where(
+            t.download_leases.c.lease_expires_us > now)).scalars())
+        return dict(assets=assets, keys=keys, protected=protected, jobs=jobs,
+            executions=executions, paths=paths, busy=bool(busy), downloads=downloads)
+
+    def _terminal_at(self, graph, execution_id):
+        execution = graph["executions"].get(execution_id)
+        if execution is None:
+            return None
+        if execution["job_id"]:
+            job = graph["jobs"].get(execution["job_id"])
+            if job is None or job["state"] not in TERMINAL:
+                return None
+            timestamp = job["updated_at"]
+        else:
+            if execution["state"] not in TERMINAL:
+                return None
+            timestamp = execution["record"].get("finished_at")
+        # Never invent completion time for a damaged/old execution journal.
+        if not isinstance(timestamp, str):
+            return None
+        try:
+            finished = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return time_us(finished) if finished.tzinfo is not None else None
+
+    def _event(self, connection, object_id, kind, code=None):
+        connection.execute(t.retention_events.insert().values(object_id=object_id,
+            kind=kind, created_us=time_us(self.clock()), code=code))
+
+    def _schedule(self, connection, key, *, asset_id=None, execution_id=None, directory=False, eligible_us=None):
+        row = connection.execute(sa.select(t.retention_objects).where(
+            t.retention_objects.c.storage_key == key)).mappings().one_or_none()
+        if row is not None and row["state"] != "retained":
+            return
+        eligible_us = eligible_us if eligible_us is not None else time_us(self.clock())
+        values = dict(asset_id=asset_id, execution_id=execution_id, directory=directory,
+            state="scheduled", eligible_us=eligible_us,
+            expires_us=eligible_us + self.settings.retention_grace_seconds * 1_000_000,
+            error_code=None, owner_id=None, lease_expires_us=None)
+        if row is None:
+            object_id = new_id()
+            connection.execute(t.retention_objects.insert().values(id=object_id, storage_key=key, **values))
+        else:
+            object_id = row["id"]
+            connection.execute(t.retention_objects.update().where(t.retention_objects.c.id == object_id).values(**values))
+        self._event(connection, object_id, "scheduled")
+
+    def _eligible(self, entry, graph):
+        aid = entry["asset_id"]
+        if aid is not None:
+            if aid in graph["downloads"]:
+                return "active_download"
+            if aid not in graph["assets"] or graph["assets"][aid][1] != entry["storage_key"]:
+                return "ownership_changed"
+            if aid in graph["protected"]:
+                return "referenced_asset"
+            if graph["busy"]:
+                return "active_work"
+            return None
+        key = entry["storage_key"]
+        if any(known == key or (entry["directory"] and known.startswith(key + "/")) for known in graph["keys"]):
+            return "registered_asset"
+        if self._terminal_at(graph, entry["execution_id"]) is None:
+            return "unfinished_execution"
+        if not any(row["execution_id"] == entry["execution_id"] and row["directory"] == entry["directory"]
+                and row["path"] == key for row in graph["paths"]):
+            return "ownership_changed"
+        if graph["busy"]:
+            return "active_work"
+        return None
+
+    def _discover(self):
+        with self.transaction() as connection:
+            # Expired synchronous executions retain uncertain request facts, just
+            # as resource acquisition does. Job recovery remains the queue's job.
+            ResourceService(self.repository, self.settings, self.clock)._reconcile(connection)
+            connection.execute(t.download_leases.delete().where(t.download_leases.c.lease_expires_us <= time_us(self.clock())))
+            graph = self._graph(connection)
+            for aid, (asset, key) in graph["assets"].items():
+                if aid not in graph["protected"]:
+                    self._schedule(connection, key, asset_id=aid)
+            for row in graph["paths"]:
+                terminal_at = self._terminal_at(graph, row["execution_id"])
+                if terminal_at is None or row["path"] in graph["keys"]:
+                    continue
+                try:
+                    path = self._path(row["path"], row["directory"])
+                    if not path.exists():
+                        continue
+                    self._schedule(connection, row["path"], execution_id=row["execution_id"],
+                        directory=row["directory"], eligible_us=terminal_at)
+                except (MediaError, OSError) as error:
+                    log_event("retention_path_refused", code=getattr(error, "code", "retention_io_error"),
+                        execution_id=row["execution_id"], cause=type(error).__name__)
+            for entry in connection.execute(sa.select(t.retention_objects).where(
+                    t.retention_objects.c.state == "scheduled")).mappings().all():
+                reason = self._eligible(entry, graph)
+                if reason and reason not in {"active_work", "active_download"}:
+                    connection.execute(t.retention_objects.update().where(t.retention_objects.c.id == entry["id"]).values(
+                        state="retained", expires_us=None, error_code=None))
+                    self._event(connection, entry["id"], "protected", reason)
+
+    def _identity(self, path, directory=False):
+        path = self.store.check(path)
+        info = path.lstat()
+        if directory:
+            if not stat.S_ISDIR(info.st_mode):
+                raise StoreError("retention_path_changed", "An owned cleanup directory changed type.", 503)
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise StoreError("unsafe_retention_path", "Cleanup refuses linked or nonregular media.", 503)
+        identity = {"device": str(info.st_dev), "inode": str(info.st_ino)}
+        if not directory:
+            identity.update(size=info.st_size, modified_ns=info.st_mtime_ns)
+        return identity
+
+    def _manifest(self, entry):
+        path = self._path(entry["storage_key"], entry["directory"])
+        if not path.exists():
+            return {"files": {}, "directories": {}}
+        if not entry["directory"]:
+            return {"files": {entry["storage_key"]: self._identity(path)}, "directories": {}}
+        files, directories, pending = {}, {}, [path]
+        while pending:
+            parent = pending.pop()
+            key = parent.relative_to(self.store.root).as_posix()
+            directories[key] = self._identity(parent, True)
+            with os.scandir(parent) as children:
+                for child in children:
+                    checked = self.store.check(child.path)
+                    child_key = checked.relative_to(self.store.root).as_posix()
+                    if child.is_dir(follow_symlinks=False):
+                        pending.append(checked)
+                    else:
+                        files[child_key] = self._identity(checked)
+                    if len(files) + len(directories) + len(pending) > MAX_MANIFEST_FILES:
+                        raise StoreError("retention_manifest_limit", "Owned cleanup exceeds the bounded manifest size.", 503)
+        return {"files": files, "directories": directories}
+
+    def _failure(self, object_id, error):
+        code = getattr(error, "code", "retention_io_error")
+        with self.transaction() as connection:
+            row = connection.execute(sa.select(t.retention_objects.c.state, t.retention_objects.c.error_code).where(
+                t.retention_objects.c.id == object_id)).one()
+            if row.state != "expired" and row.error_code != code:
+                connection.execute(t.retention_objects.update().where(t.retention_objects.c.id == object_id).values(error_code=code))
+                self._event(connection, object_id, "failed", code)
+        log_event("retention_blocked", code=code, cause=type(error).__name__, outcome="retained")
+
+    def prepare(self, object_id, owner_id):
+        """Commit an irreversible plan, or adopt its expired cleaner lease."""
+        try:
+            with self.transaction() as connection:
+                entry = connection.execute(sa.select(t.retention_objects).where(
+                    t.retention_objects.c.id == object_id)).mappings().one()
+                now = time_us(self.clock())
+                if entry["state"] not in {"scheduled", "deleting"}:
+                    return False
+                if entry["state"] == "scheduled" and entry["expires_us"] > now:
+                    return False
+                if entry["state"] == "deleting" and entry["owner_id"] != owner_id and (entry["lease_expires_us"] or 0) > now:
+                    return False
+                if self._eligible(entry, self._graph(connection)):
+                    return False
+                values = dict(owner_id=owner_id,
+                    lease_expires_us=now + self.settings.worker_lease_seconds * 1_000_000, error_code=None)
+                if entry["state"] == "scheduled":
+                    manifest = self._manifest(entry)
+                    if entry["asset_id"] and manifest["files"]:
+                        from app.storage.asset_service import sha256_file
+                        asset, _ = self.repository._asset(connection, entry["asset_id"])
+                        path = self._path(entry["storage_key"])
+                        if path.stat().st_size != asset.size_bytes or sha256_file(path) != asset.sha256:
+                            raise StoreError("retention_asset_changed", "Cleanup refuses an asset whose validated bytes changed.", 503)
+                    values.update(state="deleting", manifest=manifest, prepared_us=now)
+                    self._event(connection, object_id, "deleting")
+                elif entry["owner_id"] != owner_id:
+                    self._event(connection, object_id, "recovered")
+                connection.execute(t.retention_objects.update().where(t.retention_objects.c.id == object_id).values(**values))
+            return True
+        except (MediaError, OSError) as error:
+            self._failure(object_id, error)
+            return False
+
+    def remove(self, object_id, owner_id):
+        """Unlink a bounded part of the committed manifest, then finish expiry."""
+        try:
+            with self.transaction() as connection:
+                entry = connection.execute(sa.select(t.retention_objects).where(
+                    t.retention_objects.c.id == object_id)).mappings().one()
+                if (entry["state"] != "deleting" or entry["owner_id"] != owner_id
+                        or (entry["lease_expires_us"] or 0) <= time_us(self.clock())):
+                    return False
+                if self._eligible(entry, self._graph(connection)):
+                    return False
+                expected, current = entry["manifest"], self._manifest(entry)
+                if (not isinstance(expected, dict) or set(expected) != {"files", "directories"}
+                        or any(not isinstance(expected[kind], dict) for kind in ("files", "directories"))):
+                    raise StoreError("unsafe_retention_manifest", "Cleanup refused a damaged deletion manifest.", 503)
+                for kind in ("files", "directories"):
+                    for key, identity in current[kind].items():
+                        if expected[kind].get(key) != identity:
+                            raise StoreError("retention_path_changed", "An owned file changed after cleanup was prepared; it was preserved.", 503)
+                if entry["asset_id"] and current["files"]:
+                    from app.storage.asset_service import sha256_file
+                    asset, _ = self.repository._asset(connection, entry["asset_id"])
+                    if sha256_file(self._path(entry["storage_key"])) != asset.sha256:
+                        raise StoreError("retention_path_changed", "Validated bytes changed after cleanup was prepared; the file was preserved.", 503)
+                for key in list(current["files"])[:UNLINK_BATCH]:
+                    path = self._path(key)
+                    if self._identity(path) != expected["files"][key]:
+                        raise StoreError("retention_path_changed", "A cleanup file identity changed; it was preserved.", 503)
+                    path.unlink()
+                if len(current["files"]) > UNLINK_BATCH:
+                    return False  # Missing manifest files are safe on the next visit.
+                for key in sorted(current["directories"], key=lambda k: len(PurePosixPath(k).parts), reverse=True):
+                    path = self.store.check(self.store.root.joinpath(*PurePosixPath(key).parts))
+                    if self._identity(path, True) != expected["directories"][key]:
+                        raise StoreError("retention_path_changed", "A cleanup directory identity changed; it was preserved.", 503)
+                    path.rmdir()  # Only empty, checked directories; no recursive delete.
+                connection.execute(t.retention_objects.update().where(t.retention_objects.c.id == object_id).values(
+                    state="expired", expired_us=time_us(self.clock()), owner_id=None, lease_expires_us=None, error_code=None))
+                self._event(connection, object_id, "expired")
+            log_event("retention_expired", outcome="expired")
+            return True
+        except (MediaError, OSError) as error:
+            self._failure(object_id, error)
+            return False
+
+    def sweep(self, owner_id=None):
+        if not self.settings.retention_enabled:
+            return self.status()
+        owner_id = owner_id or new_id()
+        self._discover()
+        with self.engine.connect() as connection:
+            ready = connection.execute(sa.select(t.retention_objects.c.id).where(sa.or_(
+                t.retention_objects.c.state == "deleting",
+                sa.and_(t.retention_objects.c.state == "scheduled", t.retention_objects.c.expires_us <= time_us(self.clock()))))
+                .order_by(t.retention_objects.c.state, t.retention_objects.c.expires_us, t.retention_objects.c.id)
+                .limit(self.settings.retention_batch_size)).scalars().all()
+        for object_id in ready:
+            if self.prepare(object_id, owner_id):
+                self.remove(object_id, owner_id)
+        return self.status()
+
+    def acquire_download(self, asset_id):
+        with self.transaction() as connection:
+            self.repository._asset(connection, asset_id)
+            assert_available(self.repository, connection, asset_id)
+            lease_id, now = new_id(), time_us(self.clock())
+            connection.execute(t.download_leases.insert().values(id=lease_id, asset_id=asset_id,
+                created_us=now, lease_expires_us=now + self.settings.worker_lease_seconds * 1_000_000))
+        return lease_id
+
+    def renew_download(self, lease_id):
+        with self.transaction() as connection:
+            now = time_us(self.clock())
+            row = connection.execute(sa.select(t.download_leases).where(t.download_leases.c.id == lease_id)).mappings().one_or_none()
+            if row is None or row["lease_expires_us"] <= now:
+                raise StoreError("download_lease_lost", "The file transfer lost its storage lease. Retry the download.", 503, retryable=True)
+            assert_available(self.repository, connection, row["asset_id"])
+            connection.execute(t.download_leases.update().where(t.download_leases.c.id == lease_id).values(
+                lease_expires_us=now + self.settings.worker_lease_seconds * 1_000_000))
+
+    def release_download(self, lease_id):
+        with self.engine.begin() as connection:
+            connection.execute(t.download_leases.delete().where(t.download_leases.c.id == lease_id))
+
+    def asset_lifecycle(self, asset_id):
+        asset = self.repository.get_asset(asset_id)
+        with self.engine.connect() as connection:
+            entry = lifecycle(self.repository, connection, asset_id)
+        availability = asset.availability
+        if entry and entry["state"] in {"deleting", "expired"}:
+            availability = "expiring" if entry["state"] == "deleting" else "expired"
+        return AssetLifecycle(asset_id=asset_id, availability=availability,
+            state=entry["state"] if entry else "retained",
+            expires_at=from_us(entry["expires_us"]) if entry else None,
+            expired_at=from_us(entry["expired_us"]) if entry else None)
+
+    def status(self):
+        with self.engine.connect() as connection:
+            counts = dict(connection.execute(sa.select(t.retention_objects.c.state, sa.func.count()).group_by(t.retention_objects.c.state)).all())
+            blocked = connection.execute(sa.select(sa.func.count()).select_from(t.retention_objects).where(t.retention_objects.c.error_code.is_not(None))).scalar_one()
+            downloads = connection.execute(sa.select(sa.func.count()).select_from(t.download_leases).where(
+                t.download_leases.c.lease_expires_us > time_us(self.clock()))).scalar_one()
+            last = connection.execute(sa.select(sa.func.max(t.retention_events.c.created_us))).scalar_one()
+        return RetentionStatus(enabled=self.settings.retention_enabled,
+            grace_seconds=self.settings.retention_grace_seconds, interval_seconds=self.settings.retention_interval_seconds,
+            batch_size=self.settings.retention_batch_size, scheduled_objects=counts.get("scheduled", 0),
+            deleting_objects=counts.get("deleting", 0), expired_objects=counts.get("expired", 0),
+            blocked_objects=blocked, active_downloads=downloads, last_activity_at=from_us(last))

@@ -1,0 +1,822 @@
+"""SQLite transactions arbitrate a single local execution slot across processes."""
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
+import json
+
+import sqlalchemy as sa
+
+from app.core.settings import get_settings
+from app.core.observability import committed_logs, current_trace_id, log_event
+from app.domain.base import new_id, utc_now
+from app.domain.hashing import digest
+from app.domain.records import Attempt, ErrorDetail, Job, JobEvent, JobRequest, Stage
+from app.domain.retry import JobRetryRequest, RetryPolicy
+from app.domain.submissions import ProviderCall
+from app.domain.execution import ExecutionCall
+from app.media.errors import JobCancelled, MediaError
+from app.providers.retry import automatic, delay_us
+from app.storage import tables as t
+from app.storage.asset_service import AssetService
+from app.storage.admission_service import AdmissionService
+from app.storage.repository import StoreError
+from app.storage.resource_service import ResourceService, current_execution, storage_transaction
+from app.worker.contracts import Claim, StageOutput, WorkPlan, WORKFLOW_VERSION
+
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+SLOT = "local-processing"
+CHECKPOINT_VERSION = "validated-stage-v1"
+SELECTION_PARTS = "_selection_parts"
+
+
+def stage_results(values):
+    return {name: StageOutput.model_validate(value) for name, value in values.items() if name != SELECTION_PARTS}
+
+
+def time_us(value):
+    delta = value - EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def retry_error(job, stage):
+    if job.state == "partial" and job.kind == "clip_extraction" and stage.name == "render":
+        return max((detail for detail in job.errors if detail.retryable),
+                   key=lambda detail: detail.retry_after_us or 0, default=None)
+    if job.state == "failed":
+        detail = job.errors[0] if job.errors else stage.attempts[-1].error if stage.attempts else None
+        return detail if detail and detail.retryable else None
+    return None
+
+
+class LeaseLost(MediaError):
+    def __init__(self):
+        super().__init__("worker_lease_lost", "This processing attempt no longer owns the stage.", stage="worker", retryable=True)
+
+
+class JobQueue:
+    def __init__(self, repository, *, settings=None, clock=utc_now):
+        self.repository, self.engine = repository, repository.engine
+        self.settings, self.clock = settings or get_settings(), clock
+        self.admission = AdmissionService(repository, self.settings)
+        self.resources = ResourceService(repository, self.settings, lambda: self.clock())
+
+    @contextmanager
+    def transaction(self):
+        # Acquire SQLite's writer reservation before reading mutable job state.
+        # This works between independently started API/worker processes, too.
+        with committed_logs(), self.engine.connect() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                with storage_transaction(connection):
+                    yield connection
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    def _job(self, connection, job_id):
+        row = connection.execute(sa.select(t.jobs.c.record).where(t.jobs.c.id == job_id)).scalar_one_or_none()
+        if row is None:
+            raise StoreError("job_missing", "Job not found.", 404)
+        return Job.model_validate(row)
+
+    def _save(self, connection, job):
+        if job.state != "running":
+            job.waiting_for = None
+        job = Job.model_validate(job.model_dump(mode="json"))
+        connection.execute(t.jobs.update().where(t.jobs.c.id == job.id).values(record=job.model_dump(mode="json")))
+        return job
+
+    def _event(self, connection, job_id, kind, message, *, stage=None, attempt_id=None, error=None):
+        record = {"schema_version": 1, "job_id": job_id, "stage": stage, "attempt_id": attempt_id,
+                  "kind": kind, "created_at": self.clock().isoformat(), "message": message,
+                  "error": error.model_dump(mode="json") if error else None}
+        connection.execute(t.job_events.insert().values(job_id=job_id, record=record))
+        job = self._job(connection, job_id)
+        current = next((s for s in job.stages if s.name == stage), None)
+        attempt = next((a for a in current.attempts if a.id == attempt_id), None) if current else None
+        now = self.clock()
+        queued = connection.execute(sa.select(t.job_queue.c.enqueued_us).where(t.job_queue.c.job_id == job_id)).scalar_one_or_none()
+        log_event("job_" + kind, job_id=job.id, project_id=job.project_id, revision=job.revision,
+            stage=stage, attempt_id=attempt_id, worker_id=attempt.worker_id if attempt else None,
+            trace_id=error.trace_id if error else (attempt.trace_id or attempt.id) if attempt else None,
+            request_trace_id=current_trace_id(),
+            outcome=job.state, code=error.code if error else None,
+            queue_age_us=max(0, time_us(now) - queued) if queued is not None and kind == "claimed" else None,
+            stage_duration_us=max(0, time_us(attempt.finished_at) - time_us(attempt.started_at)) if attempt and attempt.finished_at else None,
+            retry_count=attempt.number - 1 if attempt else None,
+            retry_delay_us=max(0, time_us(current.retry_at) - time_us(now)) if current and current.retry_at else None,
+            input_hash=current.input_hash if current else job.input_hash,
+            checkpoint_hash=current.checkpoint_hash if current else None, resource=job.waiting_for)
+
+    def find_submission(self, client_id, scope, key, *, request_hash=None, connection=None):
+        with (self.engine.connect() if connection is None else nullcontext(connection)) as connection:
+            row = connection.execute(sa.select(t.submissions).where(t.submissions.c.client_id == client_id,
+                t.submissions.c.scope == scope, t.submissions.c.key == key)).mappings().one_or_none()
+            if row is None:
+                return None
+            if request_hash is not None and row["request_hash"] != request_hash:
+                raise StoreError("idempotency_conflict", "This submission key already identifies different inputs. Recover that job or use a new key for a new request.", 409)
+            return self._job(connection, row["job_id"])
+
+    def submit(self, request, plan, *, request_hash=None, scope=None, estimate=None, connection=None, admission_checked=False):
+        request = JobRequest.model_validate(request.model_dump(mode="json"))
+        plan = WorkPlan.model_validate(plan.model_dump(mode="json"))
+        if plan.workflow != request.kind or len(set(plan.stages)) != len(plan.stages):
+            raise ValueError("A job requires matching workflow and distinct stages")
+        # Enforce JSON's finite-number contract even for private provider payloads.
+        json.dumps(plan.model_dump(mode="json"), allow_nan=False)
+        scope = scope or request.project_id
+        request_hash = request_hash or digest({"request": request.model_dump(mode="json"), "plan": plan.model_dump(mode="json")})
+        if not request.idempotency_key.strip() or any(ord(c) < 32 or ord(c) == 127 for c in request.idempotency_key):
+            raise StoreError("invalid_submission_key", "Use a nonempty submission key without control characters.")
+        with (self.transaction() if connection is None else nullcontext(connection)) as connection:
+            recovered = self.find_submission(request.client_id, scope, request.idempotency_key,
+                request_hash=request_hash, connection=connection)
+            if recovered:
+                return recovered
+            revision = self.repository._revision(connection, request.project_id, request.revision)
+            inputs = self.repository.hashes(request.project_id, request.revision, connection=connection)
+            input_hash = digest({"request": request.model_dump(mode="json"), "plan": plan.model_dump(mode="json"),
+                "revision": revision.content_hash, "dependencies": inputs, "worker": WORKFLOW_VERSION})
+            # The legacy jobs uniqueness column stays compatible with old DBs;
+            # new client scopes use an internal digest, never a user path/key.
+            storage_key = digest({"client": request.client_id, "key": request.idempotency_key})
+            prior = connection.execute(sa.select(t.jobs.c.record).where(t.jobs.c.project_id == request.project_id,
+                t.jobs.c.idempotency_key == storage_key)).scalar_one_or_none()
+            if prior:
+                job = Job.model_validate(prior)
+                if job.input_hash != input_hash:
+                    raise StoreError("idempotency_conflict", "This submission key already identifies different inputs.", 409)
+                return job
+            now = self.clock()
+            estimate = estimate or self.admission.estimate(plan.workflow)
+            if not admission_checked:
+                self.admission.check(connection, estimate, now)
+            stages, previous = [], input_hash
+            for name in plan.stages:
+                previous = digest({"stage": name, "workflow": WORKFLOW_VERSION, "inputs": previous})
+                stages.append(Stage(name=name, input_hash=previous))
+            job = Job(**request.model_dump(), id=new_id(), input_hash=input_hash, stages=stages,
+                      created_at=now, updated_at=now, retry_policy=RetryPolicy.configured(self.settings))
+            connection.execute(t.jobs.insert().values(id=job.id, project_id=job.project_id, revision=job.revision,
+                idempotency_key=storage_key, record=job.model_dump(mode="json")))
+            connection.execute(t.job_queue.insert().values(job_id=job.id, workflow=plan.workflow,
+                payload=plan.model_dump(mode="json"), results={}, state="queued", enqueued_us=time_us(now)))
+            self._event(connection, job.id, "queued", "Processing queued.")
+            connection.execute(t.submissions.insert().values(client_id=request.client_id, scope=scope, key=request.idempotency_key,
+                request_hash=request_hash, job_id=job.id))
+            self.admission.reserve(connection, job, estimate, time_us(now))
+            log_event("admission_reserved", job_id=job.id, estimated_cost_microunits=estimate.provider_cost_microunits,
+                      currency=estimate.currency)
+            return job
+
+    def _clear_lease(self, connection, job_id, state):
+        connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == job_id).values(
+            state=state, worker_id=None, attempt_id=None, lease_expires_us=None))
+        connection.execute(t.worker_slots.delete().where(t.worker_slots.c.job_id == job_id))
+        if state in {"completed", "partial", "failed", "cancelled"}:
+            self._unknown_calls(connection, job_id)
+            self.admission.release(connection, job_id, self.clock())
+            self.resources.finish_job(connection, job_id, state)
+
+    def usage(self, job_id):
+        with self.engine.connect() as connection:
+            self._job(connection, job_id)
+            return self.admission.usage(connection, job_id)
+
+    def get_job(self, job_id):
+        job = self.repository.get_job(job_id)
+        if job.state == "queued" and any(stage.state == "waiting_retry" for stage in job.stages):
+            with self.transaction() as connection:
+                self._reconcile(connection, self.clock())
+                return self._job(connection, job_id)
+        if job.state == "running" and job.cancel_requested_at is not None:
+            with self.engine.connect() as connection:
+                expires = connection.execute(sa.select(t.job_queue.c.lease_expires_us).where(
+                    t.job_queue.c.job_id == job_id, t.job_queue.c.state == "running")).scalar_one_or_none()
+            if expires is not None and expires <= time_us(self.clock()):
+                # Polling can confirm a durable stop after a worker disappears;
+                # it never claims another attempt or resets an execution budget.
+                return self.cancel(job_id)
+        return job
+
+    def _cancelled(self, connection, job, *, message="Processing cancelled; completed earlier work retained."):
+        now = self.clock()
+        active = next((stage for stage in job.stages if stage.state == "running"), None)
+        attempt_id = active.attempts[-1].id if active and active.attempts else None
+        for stage in job.stages:
+            if stage.state in {"pending", "running", "waiting_retry"}:
+                stage.state = "cancelled"
+                stage.retry_at = None
+                for attempt in stage.attempts:
+                    if attempt.state == "running":
+                        attempt.state, attempt.finished_at, attempt.error = "cancelled", now, None
+        job.state, job.updated_at, job.waiting_for = "cancelled", now, None
+        job.errors, job.artifact_ids, job.outcome = [], [], None
+        saved = self._save(connection, job)
+        self._clear_lease(connection, job.id, "cancelled")
+        self._event(connection, job.id, "cancelled", message, stage=active.name if active else None, attempt_id=attempt_id)
+        return saved
+
+    def cancel(self, job_id):
+        with self.transaction() as connection:
+            job = self._job(connection, job_id)
+            if job.state in {"completed", "partial", "failed", "cancelled"}:
+                return job
+            row = connection.execute(sa.select(t.job_queue).where(t.job_queue.c.job_id == job.id)).mappings().one_or_none()
+            if row is None and job.state == "running":
+                raise StoreError("job_not_managed", "This stored job has no managed worker attempt to cancel.", 409)
+            now = self.clock()
+            if job.cancel_requested_at is not None:
+                if row["lease_expires_us"] <= time_us(now):
+                    return self._cancelled(connection, job, message="Processing cancelled after the interrupted worker lease expired; completed earlier work retained.")
+                return job
+            job.cancel_requested_at, job.updated_at, job.waiting_for = now, now, None
+            active = next((stage for stage in job.stages if stage.state == "running"), None)
+            self._event(connection, job.id, "cancel_requested",
+                "Cancellation requested. Local processing will stop; an in-flight provider outcome or price may remain unknown.",
+                stage=active.name if active else None, attempt_id=active.attempts[-1].id if active and active.attempts else None)
+            self._unknown_calls(connection, job.id)
+            if job.state == "queued" or row["lease_expires_us"] <= time_us(now):
+                return self._cancelled(connection, job)
+            # Retain the running stage, admission and resource leases until the
+            # worker has joined transports/scene threads and reaped subprocesses.
+            return self._save(connection, job)
+
+    def finish_cancelled(self, claim):
+        with self.transaction() as connection:
+            job, _, _ = self._active(connection, claim, allow_cancel=True)
+            if job.cancel_requested_at is None:
+                raise StoreError("cancellation_missing", "The job has no accepted cancellation request.", 409)
+            return self._cancelled(connection, job)
+
+    def _unknown_calls(self, connection, job_id, attempt_id=None):
+        query = sa.select(t.provider_calls).where(t.provider_calls.c.job_id == job_id)
+        if attempt_id:
+            query = query.where(t.provider_calls.c.attempt_id == attempt_id)
+        for row in connection.execute(query).mappings().all():
+            call = ProviderCall.model_validate(row["record"])
+            if call.outcome == "pending":
+                call.outcome, call.error_code = "unknown", "provider_outcome_unknown"
+                connection.execute(t.provider_calls.update().where(t.provider_calls.c.id == call.id).values(record=call.model_dump(mode="json")))
+                original = next((a for s in self._job(connection, job_id).stages for a in s.attempts if a.id == call.attempt_id), None)
+                log_event("provider_outcome_reconciled", job_id=job_id, attempt_id=call.attempt_id,
+                    trace_id=(original.trace_id or original.id) if original else call.attempt_id, call_id=call.id, provider=call.provider,
+                    model=call.model, outcome="unknown", code=call.error_code, price_state="unknown")
+        # Reconciliation happens before a replacement is claimed, while the
+        # global stage slot excludes other stages of this job. Its execution
+        # journal must describe the same uncertain requests as job usage.
+        for value in connection.execute(sa.select(t.execution_calls.c.record).where(t.execution_calls.c.execution_id == job_id)).scalars().all():
+            call = ExecutionCall.model_validate(value)
+            if call.outcome == "pending":
+                call.outcome, call.error_code = "unknown", "provider_outcome_unknown"
+                connection.execute(t.execution_calls.update().where(t.execution_calls.c.id == call.id).values(record=call.model_dump(mode="json")))
+                log_event("execution_provider_outcome_reconciled", job_id=job_id, execution_id=call.execution_id,
+                    call_id=call.id, provider=call.provider, model=call.model, outcome="unknown",
+                    code=call.error_code, price_state="unknown")
+
+    def provider_started(self, claim, provider, model, requested_input_units=0, input_unit="requests"):
+        with self.transaction() as connection:
+            self._active(connection, claim)
+            call = ProviderCall(id=new_id(), job_id=claim.job.id, attempt_id=claim.attempt_id, stage=claim.stage,
+                provider=provider, model=model, requested_input_units=requested_input_units, input_unit=input_unit, started_at=self.clock())
+            connection.execute(t.provider_calls.insert().values(id=call.id, job_id=call.job_id,
+                attempt_id=call.attempt_id, record=call.model_dump(mode="json")))
+            log_event("provider_started", job_id=call.job_id, attempt_id=call.attempt_id, stage=call.stage,
+                call_id=call.id, provider=call.provider, model=call.model, estimated_input_units=call.requested_input_units,
+                estimated_input_unit=call.input_unit, outcome="pending", price_state="unknown")
+            return call
+
+    def provider_finished(self, claim, call_id, outcome, usage=None, error_code=None):
+        # Late usage is an observation about a remote request, not publication
+        # permission. Retain it even when its execution lease has expired.
+        with self.transaction() as connection:
+            row = connection.execute(sa.select(t.provider_calls.c.record).where(t.provider_calls.c.id == call_id,
+                t.provider_calls.c.job_id == claim.job.id, t.provider_calls.c.attempt_id == claim.attempt_id)).scalar_one_or_none()
+            if row is None:
+                raise StoreError("provider_call_missing", "The provider request has no durable start record.")
+            call = ProviderCall.model_validate(row)
+            if usage is not None:
+                usage = usage.model_copy(update={"call_id": call.id})
+            if call.outcome not in {"pending", "unknown"}:
+                if (call.outcome, call.usage, call.error_code) != (outcome, usage, error_code):
+                    raise StoreError("provider_usage_conflict", "An immutable provider observation already exists.", 409)
+                return call
+            if outcome not in {"completed", "failed", "unknown"}:
+                raise ValueError("A provider observation needs a terminal or unknown outcome")
+            if usage is not None and (usage.provider, usage.model) != (call.provider, call.model):
+                raise ValueError("Reported usage must identify the started provider request")
+            call.outcome, call.usage, call.error_code, call.finished_at = outcome, usage, error_code, self.clock()
+            call = ProviderCall.model_validate(call.model_dump(mode="json"))
+            connection.execute(t.provider_calls.update().where(t.provider_calls.c.id == call.id).values(record=call.model_dump(mode="json")))
+            if usage is not None:
+                job = self._job(connection, claim.job.id)
+                attempt = next(a for s in job.stages for a in s.attempts if a.id == claim.attempt_id)
+                attempt.usage = [entry for entry in attempt.usage if entry.call_id != call.id]
+                attempt.usage.append(usage)
+                self._save(connection, job)
+            log_event("provider_observed", job_id=call.job_id, attempt_id=call.attempt_id, stage=call.stage,
+                call_id=call.id, provider=call.provider, model=call.model, outcome=call.outcome, code=call.error_code,
+                duration_us=max(0, time_us(call.finished_at) - time_us(call.started_at)),
+                reported_input_units=usage.input_units if usage else None, reported_output_units=usage.output_units if usage else None,
+                reported_unit=usage.unit if usage else None, reported_cost_microunits=usage.cost_microunits if usage else None,
+                currency=usage.currency if usage else None, price_state="reported" if usage and usage.cost_microunits is not None else "unknown")
+            return call
+
+    def _reconcile(self, connection, now):
+        rows = connection.execute(sa.select(t.job_queue).where(t.job_queue.c.state == "running",
+            t.job_queue.c.lease_expires_us <= time_us(now))).mappings().all()
+        for row in rows:
+            job = self._job(connection, row["job_id"])
+            if job.cancel_requested_at is not None:
+                self._cancelled(connection, job, message="Processing cancelled after the interrupted worker lease expired; completed earlier work retained.")
+                continue
+            stage = next((s for s in job.stages if s.state == "running" and
+                s.attempts and s.attempts[-1].id == row["attempt_id"]), None)
+            if stage is None:
+                raise StoreError("invalid_job_state", "Stored processing state is inconsistent. Restore a verified backup.", 503)
+            attempt = stage.attempts[-1]
+            self._unknown_calls(connection, job.id, attempt.id)
+            interrupted = MediaError("worker_interrupted", "The worker stopped before this stage was saved. Its completed earlier stages are preserved; an unfinished provider request may have an unknown remote outcome.",
+                                     stage=stage.name, retryable=True)
+            attempt.state, attempt.finished_at, attempt.error = "stale", now, ErrorDetail(**interrupted.public())
+            crashed_out = sum(a.state == "stale" for a in stage.attempts) >= self.settings.worker_recovery_limit
+            policy = job.retry_policy or RetryPolicy.configured(self.settings)
+            exhausted = crashed_out or len(stage.attempts) >= policy.max_attempts
+            stage.state, stage.progress = ("failed" if exhausted else "pending"), 0
+            terminal = "partial" if job.kind == "clip_extraction" and job.artifact_ids else "failed"
+            job.state, job.updated_at = (terminal if exhausted else "queued"), now
+            if exhausted:
+                detail = MediaError("worker_recovery_limit" if crashed_out else "provider_retry_limit",
+                    "This stage reached its recovery or retry attempt limit. Review diagnostics before a new submission.", stage=stage.name, retryable=crashed_out)
+                job.errors = [ErrorDetail(**detail.public())]
+            self._save(connection, job)
+            self._clear_lease(connection, job.id, job.state)
+            self._event(connection, job.id, "failed" if exhausted else "recovered",
+                        "Interrupted stage reached its recovery limit." if exhausted else "Interrupted stage requeued; completed stages retained.",
+                        stage=stage.name, attempt_id=attempt.id, error=job.errors[0] if exhausted else attempt.error)
+        connection.execute(t.worker_slots.delete().where(t.worker_slots.c.lease_expires_us <= time_us(now)))
+        connection.execute(t.worker_heartbeats.delete().where(t.worker_heartbeats.c.lease_expires_us <= time_us(now)))
+        # Retry delays keep the original execution clock even without a worker.
+        for value in connection.execute(sa.select(t.jobs.c.record).join(t.job_queue, t.jobs.c.id == t.job_queue.c.job_id)
+                .where(t.job_queue.c.state == "queued")).scalars().all():
+            job = Job.model_validate(value)
+            if not any(stage.state == "waiting_retry" for stage in job.stages):
+                continue
+            try:
+                self.resources.check_job(connection, job.id, storage=False)
+            except StoreError as error:
+                self._budget_failed(connection, job, error, now)
+        return len(rows)
+
+    def reconcile(self):
+        with self.transaction() as connection:
+            return self._reconcile(connection, self.clock())
+
+    def claim(self, worker_id):
+        now = self.clock()
+        with self.transaction() as connection:
+            self._reconcile(connection, now)
+            if connection.execute(sa.select(t.worker_slots.c.name).where(t.worker_slots.c.name == SLOT)).first():
+                return None
+            rows = connection.execute(sa.select(t.job_queue).where(t.job_queue.c.state == "queued")
+                .order_by(t.job_queue.c.enqueued_us, t.job_queue.c.job_id)).mappings().all()
+            for row in rows:
+                job = self._job(connection, row["job_id"])
+                self.resources.ensure_job(connection, job, now)
+                try:
+                    self.resources.check_job(connection, job.id)
+                except StoreError as error:
+                    self._budget_failed(connection, job, error, now)
+                    continue
+                stage = next((s for s in job.stages if s.state in {"pending", "waiting_retry"}), None)
+                if stage is not None and stage.retry_at is not None and stage.retry_at > now:
+                    continue
+                break
+            else:
+                return None
+            stage = next((s for s in job.stages if s.state in {"pending", "waiting_retry"}), None)
+            if stage is None:
+                raise StoreError("invalid_job_state", "Queued job has no pending stage.", 503)
+            expires = now + timedelta(seconds=self.settings.worker_lease_seconds)
+            attempt = Attempt(id=new_id(), trace_id=new_id(), number=len(stage.attempts) + 1, state="running", worker_id=worker_id,
+                started_at=now, heartbeat_at=now, lease_expires_at=expires)
+            stage.attempts.append(attempt)
+            stage.state, stage.progress, stage.retry_at = "running", 0, None
+            job.retry_policy = job.retry_policy or RetryPolicy.configured(self.settings)
+            job.state, job.updated_at = "running", now
+            self._save(connection, job)
+            connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == job.id).values(
+                state="running", worker_id=worker_id, attempt_id=attempt.id, lease_expires_us=time_us(expires)))
+            connection.execute(t.worker_slots.insert().values(name=SLOT, worker_id=worker_id, job_id=job.id,
+                attempt_id=attempt.id, lease_expires_us=time_us(expires)))
+            self._event(connection, job.id, "claimed", "Processing stage started.", stage=stage.name, attempt_id=attempt.id)
+            return Claim(job=job, plan=WorkPlan.model_validate(row["payload"]), stage=stage.name,
+                attempt_id=attempt.id, worker_id=worker_id,
+                results=stage_results(row["results"]))
+
+    def _active(self, connection, claim, *, allow_cancel=False):
+        now = time_us(self.clock())
+        row = connection.execute(sa.select(t.job_queue).where(t.job_queue.c.job_id == claim.job.id,
+            t.job_queue.c.state == "running", t.job_queue.c.worker_id == claim.worker_id,
+            t.job_queue.c.attempt_id == claim.attempt_id, t.job_queue.c.lease_expires_us > now)).mappings().one_or_none()
+        slot = connection.execute(sa.select(t.worker_slots.c.name).where(t.worker_slots.c.name == SLOT,
+            t.worker_slots.c.worker_id == claim.worker_id, t.worker_slots.c.attempt_id == claim.attempt_id,
+            t.worker_slots.c.lease_expires_us > now)).first()
+        if row is None or slot is None:
+            raise LeaseLost()
+        job = self._job(connection, claim.job.id)
+        stage = next((s for s in job.stages if s.name == claim.stage), None)
+        if job.state != "running" or stage is None or stage.state != "running" or stage.attempts[-1].id != claim.attempt_id:
+            raise LeaseLost()
+        if job.cancel_requested_at is not None and not allow_cancel:
+            raise JobCancelled()
+        return job, stage, row
+
+    def assert_active(self, claim, *, connection=None):
+        with (self.engine.connect() if connection is None else nullcontext(connection)) as connection:
+            self._active(connection, claim)
+
+    def waiting(self, claim, resource):
+        with self.transaction() as connection:
+            job, _, _ = self._active(connection, claim)
+            if job.waiting_for != resource:
+                job.waiting_for, job.updated_at = resource, self.clock()
+                self._save(connection, job)
+                self._event(connection, job.id, "waiting" if resource else "resumed",
+                    f"Waiting for {resource} capacity." if resource else "Execution capacity available; processing resumed.",
+                    stage=claim.stage, attempt_id=claim.attempt_id)
+
+    def report_progress(self, claim, fraction):
+        with self.transaction() as connection:
+            job, stage, _ = self._active(connection, claim)
+            if stage.progress < fraction < 1:
+                stage.progress, job.updated_at = fraction, self.clock()
+                self._save(connection, job)
+
+    def _check_execution(self, connection, claim):
+        self.resources.check_job(connection, claim.job.id)
+        context = current_execution()
+        if context is not None:
+            context.check(force=True, persist=False, check_owner=False)
+            # Save owned paths/bytes before another process can claim the next
+            # attempt. The existing writer avoids a nested SQLite transaction.
+            self.resources.save_statistics(context)
+
+    def heartbeat(self, claim):
+        with self.transaction() as connection:
+            job, stage, _ = self._active(connection, claim, allow_cancel=True)
+            now = self.clock()
+            expires = now + timedelta(seconds=self.settings.worker_lease_seconds)
+            stage.attempts[-1].heartbeat_at, stage.attempts[-1].lease_expires_at = now, expires
+            job.updated_at = now
+            self._save(connection, job)
+            connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == job.id).values(lease_expires_us=time_us(expires)))
+            connection.execute(t.worker_slots.update().where(t.worker_slots.c.name == SLOT).values(lease_expires_us=time_us(expires)))
+            self._touch_worker(connection, claim.worker_id, now)
+
+    def _touch_worker(self, connection, worker_id, now):
+        values = {"heartbeat_us": time_us(now), "lease_expires_us": time_us(now + timedelta(seconds=self.settings.worker_lease_seconds))}
+        prior = connection.execute(sa.select(t.worker_heartbeats.c.worker_id).where(t.worker_heartbeats.c.worker_id == worker_id)).first()
+        if prior:
+            connection.execute(t.worker_heartbeats.update().where(t.worker_heartbeats.c.worker_id == worker_id).values(**values))
+        else:
+            connection.execute(t.worker_heartbeats.insert().values(worker_id=worker_id, **values))
+
+    def touch_worker(self, worker_id):
+        with self.transaction() as connection:
+            self._touch_worker(connection, worker_id, self.clock())
+
+    def forget_worker(self, worker_id):
+        with self.transaction() as connection:
+            connection.execute(t.worker_heartbeats.delete().where(t.worker_heartbeats.c.worker_id == worker_id))
+
+    def status(self):
+        now = time_us(self.clock())
+        with self.engine.connect() as connection:
+            count = connection.execute(sa.select(sa.func.count()).select_from(t.worker_heartbeats).where(
+                t.worker_heartbeats.c.lease_expires_us > now)).scalar_one()
+            active = connection.execute(sa.select(t.worker_slots.c.job_id).where(t.worker_slots.c.lease_expires_us > now)).scalar_one_or_none()
+            queued = connection.execute(sa.select(sa.func.count()).select_from(t.job_queue).where(t.job_queue.c.state == "queued")).scalar_one()
+        return {"running": count > 0, "worker_count": count, "max_active_stages": 1, "active_job_id": active, "queued_jobs": queued}
+
+    def results(self, job_id):
+        self.repository.get_job(job_id)
+        with self.engine.connect() as connection:
+            return self.results_from(connection, job_id)
+
+    def plan_for(self, job_id):
+        self.repository.get_job(job_id)
+        with self.engine.connect() as connection:
+            row = connection.execute(sa.select(t.job_queue.c.payload).where(t.job_queue.c.job_id == job_id)).scalar_one_or_none()
+        return WorkPlan.model_validate(row) if row else None
+
+    def events(self, job_id, *, after=0, limit=100):
+        self.repository.get_job(job_id)
+        with self.engine.connect() as connection:
+            rows = connection.execute(sa.select(t.job_events).where(t.job_events.c.job_id == job_id,
+                t.job_events.c.id > after).order_by(t.job_events.c.id).limit(limit)).mappings().all()
+        return [JobEvent(id=row["id"], **row["record"]) for row in rows]
+
+    def validate_results(self, claim):
+        assets = AssetService(self.repository)
+        revision = self.repository.get_revision(claim.job.project_id, claim.job.revision)
+        for asset_id in revision.snapshot.asset_ids:
+            assets.resolve(asset_id)
+        self._validate_checkpoints(claim.job, claim.results)
+
+    def _checkpoint_hash(self, stage, result, *, connection=None):
+        from app.storage.cache_service import CacheService
+        records, dependencies = {}, {}
+        cache = CacheService(self.repository)
+        artifacts = {aid: digest(AssetService(self.repository).resolve(aid, connection=connection)[0]) for aid in result.artifact_ids}
+        for kind, field in (("export", "export_ids"), ("speech", "transcription_ids"), ("narration", "narration_ids")):
+            for record_id in getattr(result, field):
+                record = cache._load(kind, record_id, connection)
+                records[f"{kind}:{record_id}"] = digest(record)
+                namespace = record.kind if kind == "export" else kind
+                scope = record.project_id if kind == "export" else "local"
+                evidence = cache._evidence(namespace, record.input_hash, record, scope=scope, connection=connection,
+                    clip_checkpoint=stage.name == "transcription" and result.data.get("outcome") == "partial")
+                artifacts.update({asset.id: asset.record_hash for asset in evidence.assets})
+                dependencies.update({f"{entry.kind}:{entry.id}": entry.record_hash for entry in evidence.dependencies})
+        return digest({"version": CHECKPOINT_VERSION, "stage_input": stage.input_hash, "result": result.model_dump(mode="json"),
+                       "assets": artifacts, "records": records, "dependencies": dependencies})
+
+    def _validate_checkpoints(self, job, results, *, connection=None):
+        for stage in job.stages:
+            if stage.state != "completed":
+                continue
+            result = results.get(stage.name)
+            if result is None or result.errors or stage.artifact_ids != result.artifact_ids:
+                raise StoreError("checkpoint_mismatch", "A saved stage no longer matches its completed checkpoint.", 409)
+            actual = self._checkpoint_hash(stage, result, connection=connection)
+            if stage.checkpoint_hash is not None and stage.checkpoint_version != CHECKPOINT_VERSION:
+                raise StoreError("checkpoint_version_mismatch", "A saved checkpoint uses a different validation implementation. Review it before a new submission.", 409)
+            if stage.checkpoint_hash is not None and actual != stage.checkpoint_hash:
+                raise StoreError("checkpoint_mismatch", "A saved stage no longer matches its validated inputs and results.", 409)
+
+    def _budget_failed(self, connection, job, error, now):
+        detail, first = ErrorDetail(**error.public()), True
+        terminal = "partial" if job.kind == "clip_extraction" and job.artifact_ids else "failed"
+        job.state, job.errors, job.updated_at = terminal, [detail], now
+        for pending in job.stages:
+            if pending.state in {"pending", "waiting_retry"}:
+                pending.state, pending.retry_at = ("failed" if first else "skipped"), None
+                first = False
+        self._save(connection, job)
+        self._clear_lease(connection, job.id, terminal)
+        self._event(connection, job.id, "failed", "Execution budget exhausted; completed stages retained.", error=detail)
+
+    def _schedule_retry(self, connection, job, stage, details, now, lease_expires_us):
+        policy = job.retry_policy or RetryPolicy.configured(self.settings)
+        if not details or not all(automatic(detail) for detail in details) or len(stage.attempts) >= policy.max_attempts:
+            return False
+        execution = self.resources.ensure_job(connection, job, now)
+        guidance = max((detail.retry_after_us or 0 for detail in details), default=0)
+        failure = details[0].model_copy(update={"retry_after_us": guidance})
+        delay = delay_us(policy, len(stage.attempts), failure)
+        if delay >= max(0, time_us(execution.deadline_at) - time_us(now)):
+            return False
+        try:
+            self.resources.check_job(connection, job.id)
+        except StoreError:
+            return False
+        stage.state, stage.progress = "waiting_retry", 0
+        stage.retry_at = now + timedelta(microseconds=delay)
+        attempt = stage.attempts[-1]
+        attempt.retry_scheduled_at, attempt.retry_reason = now, "automatic"
+        job.state, job.updated_at, job.errors = "queued", now, []
+        self._save(connection, job)
+        self._clear_lease(connection, job.id, "queued")
+        self._event(connection, job.id, "retry_scheduled", "Transient provider failure; retry scheduled. Completed stages and the execution deadline are preserved.",
+            stage=stage.name, attempt_id=attempt.id, error=details[0])
+        if time_us(self.clock()) >= lease_expires_us:
+            raise LeaseLost()
+        return True
+
+    @staticmethod
+    def _terminal_errors(job, stage, details):
+        if details and all(automatic(detail) for detail in details) and job.retry_policy and len(stage.attempts) >= job.retry_policy.max_attempts:
+            cause = details[0]
+            name = stage.name.partition(":")[0]
+            label = "Clip selection" if name == "selection" else name.replace("_", " ").capitalize()
+            return [cause.model_copy(update={"code": "provider_retry_limit", "stage": stage.name,
+                "message": f"{label} reached its attempt limit. {cause.message} Completed earlier work is preserved.",
+                "retryable": False, "retry_after_us": None})]
+        return details
+
+    def reserve_model_repair(self, claim):
+        with self.transaction() as connection:
+            job, stage, _ = self._active(connection, claim)
+            self._check_execution(connection, claim)
+            policy = job.retry_policy or RetryPolicy.configured(self.settings)
+            if stage.model_repair_count >= policy.max_model_repairs:
+                return False
+            # Reserve before sending; a crash or lost response consumes this
+            # repair allowance and cannot reset it on the next stage attempt.
+            stage.model_repair_count += 1
+            self._save(connection, job)
+            self._event(connection, job.id, "model_repair", "Invalid model output; one strictly validated repair request reserved.",
+                stage=stage.name, attempt_id=claim.attempt_id)
+            return True
+
+    def retry(self, job_id, request):
+        request = JobRetryRequest.model_validate(request.model_dump(mode="json"))
+        with self.transaction() as connection:
+            job = self._job(connection, job_id)
+            stage = next((s for s in job.stages if any(a.id == request.expected_attempt_id for a in s.attempts)), None)
+            attempt = next((a for a in stage.attempts if a.id == request.expected_attempt_id), None) if stage else None
+            if attempt is None:
+                raise StoreError("retry_attempt_mismatch", "This retry does not identify an attempt of this job. Reload its status.", 409)
+            if attempt.retry_scheduled_at is not None:
+                return job  # A response lost across another failure cannot retry that later attempt.
+            if job.cancel_requested_at is not None or job.state == "cancelled":
+                raise StoreError("job_cancelled", "Cancelled work cannot be retried. Start a new submission when ready.", 409)
+            if job.state not in {"failed", "partial"} or stage.state != "failed" or stage.attempts[-1].id != attempt.id or attempt.state != "failed":
+                raise StoreError("job_not_retryable", "Only the current failed attempt can be retried. Reload the job status.", 409)
+            policy = job.retry_policy or RetryPolicy.configured(self.settings)
+            if len(stage.attempts) >= policy.max_attempts:
+                raise StoreError("retry_limit", "This stage reached its attempt limit. Review the failure before starting a new submission.", 409)
+            detail = retry_error(job, stage)
+            if detail is None:
+                raise StoreError("job_not_retryable", "This failure requires corrected input or configuration before a new submission.", 409)
+            now = self.clock()
+            self.resources.check_job(connection, job.id)
+            execution, _ = self.resources._record(connection, job.id)
+            guidance = detail.retry_after_us or 0
+            # Guidance was received when the failed attempt finished, not when
+            # this request arrived. Never move its minimum retry time earlier.
+            due = max(now, (attempt.finished_at or now) + timedelta(microseconds=guidance))
+            if due >= execution.deadline_at:
+                raise StoreError("retry_deadline", "The provider waiting period exceeds this job's original deadline.", 409)
+            self._validate_checkpoints(job, self.results_from(connection, job_id), connection=connection)
+            revision = self.repository._revision(connection, job.project_id, job.revision)
+            for asset_id in revision.snapshot.asset_ids:
+                AssetService(self.repository).resolve(asset_id)
+            self.admission.reactivate(connection, job, now)
+            self.resources.reactivate_job(connection, job.id)
+            attempt.retry_scheduled_at, attempt.retry_reason = now, "manual"
+            stage.state, stage.progress, stage.retry_at = "waiting_retry", 0, due
+            for dependent in job.stages[job.stages.index(stage) + 1:]:
+                if dependent.state == "skipped":
+                    dependent.state, dependent.progress = "pending", 0
+            if job.state == "failed":
+                job.artifact_ids = []
+            job.state, job.errors, job.updated_at = "queued", [], now
+            job.retry_policy = policy
+            self._save(connection, job)
+            self._clear_lease(connection, job.id, "queued")
+            self._event(connection, job.id, "retry_requested", "Failed stage retry accepted; completed stages, usage and the original deadline are preserved.",
+                stage=stage.name, attempt_id=attempt.id)
+            return job
+
+    def results_from(self, connection, job_id):
+        row = connection.execute(sa.select(t.job_queue.c.results).where(t.job_queue.c.job_id == job_id)).scalar_one_or_none()
+        return stage_results(row or {})
+
+    def selection_parts(self, claim):
+        with self.engine.connect() as connection:
+            _, _, row = self._active(connection, claim)
+            return row["results"].get(SELECTION_PARTS, {})
+
+    def save_selection_part(self, claim, key, data):
+        with self.transaction() as connection:
+            job, stage, row = self._active(connection, claim)
+            self._check_execution(connection, claim)
+            if stage.name != "selection":
+                raise ValueError("Only selection can save discovery or review results")
+            parts = row["results"].get(SELECTION_PARTS, {})
+            entry = {"data": data, "hash": digest({"input": key, "data": data})}
+            if key in parts:
+                if parts[key] != entry:
+                    raise StoreError("checkpoint_mismatch", "A saved selection result already exists for these inputs.", 409)
+                return
+            results = {**row["results"], SELECTION_PARTS: {**parts, key: entry}}
+            connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == job.id).values(results=results))
+            self._active(connection, claim)
+            self._check_execution(connection, claim)
+
+    def complete(self, claim, output):
+        output = StageOutput.model_validate(output.model_dump(mode="json"))
+        json.dumps(output.model_dump(mode="json"), allow_nan=False)
+        for asset_id in output.artifact_ids:
+            asset, _ = AssetService(self.repository).resolve(asset_id)
+            if claim.stage == claim.plan.stages[-1] and claim.job.kind != "analysis":
+                if asset.metadata.kind != "video" or (claim.job.kind in {"template_video", "script_video"} and not asset.metadata.has_audio):
+                    raise MediaError("invalid_job_output", "The requested video output is missing its required media streams.", stage=claim.stage)
+        for export_id in output.export_ids:
+            export = self.repository.get_export(export_id)
+            if (export.project_id, export.revision, export.sequence_id, export.kind) != (
+                    claim.job.project_id, claim.job.revision, claim.job.sequence_id, claim.job.kind) or export.asset_id not in output.artifact_ids:
+                raise StoreError("invalid_job_export", "Export does not belong to this job's captured revision.")
+        with self.transaction() as connection:
+            job, stage, row = self._active(connection, claim)
+            self._check_execution(connection, claim)
+            now = self.clock()
+            terminal_stage = stage is job.stages[-1]
+            outcome = output.outcome or ("no_candidates" if output.no_candidates else None)
+            final = terminal_stage or outcome is not None or bool(output.errors)
+            usable = output.artifact_ids if terminal_stage else []
+            if job.kind == "analysis" and output.errors:
+                # Preserved input/raw-response assets are checkpoints, not
+                # usable analysis results when the requested speech step fails.
+                usable = []
+            if terminal_stage and job.kind in {"preview", "export"} and usable and not output.export_ids:
+                raise StoreError("invalid_job_export", "A finished render requires its immutable export record.")
+            if terminal_stage and job.kind != "analysis" and not usable and outcome is None:
+                error = MediaError("no_valid_outputs", "Processing produced no validated video output.", stage=stage.name)
+                output.errors = [ErrorDetail(**error.public()), *output.errors]
+            attempt = stage.attempts[-1]
+            attempt.state, attempt.finished_at = ("failed" if output.errors else "completed"), now
+            attempt.error = output.errors[0] if output.errors else None
+            stage.state, stage.progress, stage.artifact_ids = ("failed" if output.errors else "completed"), 1, output.artifact_ids
+            stage.checkpoint_hash = None if output.errors else self._checkpoint_hash(stage, output, connection=connection)
+            stage.checkpoint_version = None if output.errors else CHECKPOINT_VERSION
+            for field in ("export_ids", "transcription_ids", "narration_ids"):
+                setattr(job, field, list(dict.fromkeys([*getattr(job, field), *getattr(output, field)])))
+            results = {**row["results"], stage.name: output.model_dump(mode="json")}
+            connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == job.id).values(results=results))
+            if output.errors and (not usable or job.kind == "analysis") and self._schedule_retry(connection, job, stage, output.errors, now, row["lease_expires_us"]):
+                return job
+            if final:
+                job.artifact_ids, job.errors = usable, self._terminal_errors(job, stage, output.errors) if not usable else output.errors
+                job.errors = [*job.errors, *output.upstream_errors]
+                job.state = "partial" if job.errors and usable else "failed" if job.errors else "completed"
+                if outcome and not job.errors:
+                    job.outcome = outcome
+                for pending in job.stages:
+                    if pending.state == "pending":
+                        pending.state = "skipped"
+            else:
+                job.state = "queued"
+                # Bind downstream stage identity to the actual validated
+                # checkpoint, including generated/downloaded asset checksums.
+                previous = digest({"stage_input": stage.input_hash, "result": output.model_dump(mode="json"),
+                    "assets": {aid: self.repository._asset(connection, aid)[0].sha256 for aid in output.artifact_ids}})
+                for pending in job.stages[job.stages.index(stage) + 1:]:
+                    previous = digest({"stage": pending.name, "inputs": previous, "worker": WORKFLOW_VERSION})
+                    pending.input_hash = previous
+            job.updated_at = now
+            saved = self._save(connection, job)
+            self._clear_lease(connection, job.id, job.state)
+            self._event(connection, job.id, "failed" if output.errors else "completed", "Stage finished with item failures." if output.errors else "Processing stage saved.",
+                        stage=stage.name, attempt_id=attempt.id, error=attempt.error)
+            if time_us(self.clock()) >= row["lease_expires_us"]:
+                raise LeaseLost()
+            self._check_execution(connection, claim)
+            return saved
+
+    def fail(self, claim, error):
+        from app.media.errors import public_error
+        detail = ErrorDetail(**public_error(error, claim.stage))
+        with self.transaction() as connection:
+            job, stage, row = self._active(connection, claim)
+            now = self.clock()
+            try:
+                self.resources.check_job(connection, job.id, storage=False)
+            except StoreError as budget:
+                # A process deadline can race the execution monitor. Report the
+                # stored job deadline once elapsed; accepted cancellation already
+                # won at _active and cannot be changed into this failure.
+                detail = ErrorDetail(**budget.public())
+            stage.state = "failed"
+            attempt = stage.attempts[-1]
+            attempt.state, attempt.finished_at, attempt.error = "failed", now, detail
+            if self._schedule_retry(connection, job, stage, [detail], now, row["lease_expires_us"]):
+                return job
+            terminal = "partial" if job.kind == "clip_extraction" and job.artifact_ids else "failed"
+            job.state, job.updated_at, job.errors = terminal, now, self._terminal_errors(job, stage, [detail])
+            self._save(connection, job)
+            self._clear_lease(connection, job.id, terminal)
+            self._event(connection, job.id, "failed", "Processing stage failed.", stage=stage.name, attempt_id=attempt.id, error=detail)
+            if time_us(self.clock()) >= row["lease_expires_us"]:
+                raise LeaseLost()
+            return job
+
+    def record_export(self, claim, export, *, artifact=None, sidecar_artifacts=()):
+        # Registration and the ownership check share one writer transaction.
+        # A stale process cannot make its result downloadable through an Export.
+        with self.transaction() as connection:
+            self._active(connection, claim)
+            self._check_execution(connection, claim)
+            result = self.repository.record_export(export, artifact=artifact, sidecar_artifacts=sidecar_artifacts, connection=connection)
+            self._check_execution(connection, claim)
+            self._active(connection, claim)
+            return result
+
+    def register_asset(self, claim, asset, path, *, alias=None, cache_hash=None, playback_recipe=None):
+        with self.transaction() as connection:
+            self._active(connection, claim)
+            self._check_execution(connection, claim)
+            result = self.repository.register_asset(asset, path, alias=alias, connection=connection)
+            if playback_recipe:
+                recipe_asset, recipe_path = playback_recipe
+                self.repository.register_asset(recipe_asset, recipe_path,
+                    alias=("playback_recipe", result.id, 0), connection=connection)
+            if cache_hash:
+                from app.storage.cache_service import CacheService
+                CacheService(self.repository).register("creation", cache_hash, result, scope=claim.job.id, connection=connection)
+            self._check_execution(connection, claim)
+            self._active(connection, claim)
+            return result

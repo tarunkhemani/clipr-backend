@@ -1,0 +1,81 @@
+"""Creation input is saved independently of an accepted edit snapshot."""
+from datetime import datetime
+from typing import Annotated, Literal
+
+from pydantic import ConfigDict, Field
+
+from app.domain.base import ClientId, Contract, Id, PositiveInt, Text, Versioned
+from app.domain.records import Project
+
+Voice = Literal["christopher", "guy", "ryan", "jenny", "aria", "sonia"]
+
+MAX_CLIP_SECONDS = 88
+MAX_CLIPS = 5
+DEFAULT_CLIP_AUDIENCE = "Interested newcomer with no prior knowledge of this recording"
+
+
+def unset(value):
+    return value is None
+
+
+class ClipPreferences(Contract):
+    audience: str | None = Field(default=None, max_length=500, exclude_if=unset)
+    min_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)
+    max_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)
+    max_clips: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIPS, exclude_if=unset)
+
+    def effective_options(self):
+        from app.domain.dialogue import DialogueOptions
+        return DialogueOptions(min_duration_us=(self.min_duration_seconds or 1) * 1_000_000,
+            max_duration_us=(self.max_duration_seconds or MAX_CLIP_SECONDS) * 1_000_000,
+            max_choices=self.max_clips or MAX_CLIPS)
+
+
+class ClipDraft(ClipPreferences):
+    kind: Literal["clips"] = "clips"
+    url: str = Field(default="", max_length=2048)
+    source_asset_id: Id | None = Field(default=None, exclude_if=unset)
+
+
+class ClipRequest(ClipPreferences):
+    model_config = ConfigDict(extra="ignore")
+    youtube_url: str = Field(min_length=1, max_length=2048)
+
+
+class TemplateDraft(Contract):
+    kind: Literal["template"] = "template"
+    topic: str = Field(default="", max_length=20_000)
+    template: str = Field(default="random_facts", min_length=1, max_length=100)
+    voice: Voice = "christopher"
+    background_asset_id: Id | None = None
+
+
+class StoryDraft(Contract):
+    kind: Literal["story"] = "story"
+    script: str = Field(default="", max_length=20_000)
+    voice: Voice = "christopher"
+
+
+CreationDraft = Annotated[ClipDraft | TemplateDraft | StoryDraft, Field(discriminator="kind")]
+
+
+class ProjectWorkspace(Versioned):
+    project: Project
+    draft: CreationDraft
+    draft_revision: PositiveInt | None = None
+    save_id: Id | None = None
+    saved_at: datetime | None = None
+
+
+class DraftSave(Versioned):
+    expected_revision: PositiveInt
+    save_id: Id
+    name: Text
+    draft: CreationDraft
+
+
+class ProjectCreationRequest(Versioned):
+    expected_revision: PositiveInt
+    client_id: ClientId = "local"
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    source_job_id: Id | None = Field(default=None, exclude_if=unset)

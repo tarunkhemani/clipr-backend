@@ -1,0 +1,268 @@
+"""Validate immutable inputs and enqueue work without running a provider or renderer."""
+from app.core.settings import get_settings
+from app.domain.base import new_id
+from app.domain.base import ClientId
+from app.domain.drafts import ClipPreferences, DEFAULT_CLIP_AUDIENCE, ProjectCreationRequest, TemplateDraft
+from app.domain.hashing import digest
+from app.domain.narration import VOICES
+from app.domain.preview import PreviewRequest
+from app.domain.records import JobRequest, ProjectCreate
+from app.domain.timeline import EditSnapshot, ProjectSettings, ScriptWord
+from app.media.youtube import canonical_youtube_url
+from app.storage.asset_service import AssetService, sha256_file
+from app.storage.preview_service import PreviewService
+from app.storage.repository import StoreError
+from app.worker.contracts import WorkPlan
+from app.worker.queue import JobQueue
+from app.worker.versions import workflow_versions
+from pydantic import TypeAdapter, ValidationError
+
+
+def submission_identity(client_id="local", key=None):
+    try:
+        client_id = TypeAdapter(ClientId).validate_python(client_id)
+    except ValidationError as error:
+        raise StoreError("invalid_client_id", "Use a valid local client identifier.") from error
+    key = new_id() if key is None else key
+    if not isinstance(key, str) or not 1 <= len(key) <= 128 or not key.strip() or any(ord(c) < 32 or ord(c) == 127 for c in key):
+        raise StoreError("invalid_submission_key", "Use a nonempty submission key of at most 128 characters without control characters.")
+    return client_id, key
+
+
+class JobService:
+    def __init__(self, repository, *, settings=None):
+        self.repository, self.settings = repository, settings or get_settings()
+        self.queue = JobQueue(repository, settings=self.settings)
+
+    def submit(self, request):
+        request = JobRequest.model_validate(request.model_dump(mode="json"))
+        if request.kind == "preview":
+            request = request.model_copy(update={"preview_mode": request.preview_mode or "draft"})
+        request_hash = digest(request)
+        submission_identity(request.client_id, request.idempotency_key)
+        prior = self.queue.find_submission(request.client_id, request.project_id, request.idempotency_key, request_hash=request_hash)
+        if prior:
+            return prior
+        revision = self.repository.get_revision(request.project_id, request.revision)
+        source_duration = None
+        if request.kind == "analysis":
+            sources = []
+            for asset_id in revision.snapshot.asset_ids:
+                asset, _ = AssetService(self.repository).resolve(asset_id)
+                if asset.metadata.kind in {"video", "audio"}:
+                    sources.append(asset_id)
+            if not sources:
+                raise StoreError("analysis_source_missing", "Attach a video or audio source before starting analysis.")
+            if len(sources) > 256:
+                raise StoreError("analysis_source_limit", "Analyze at most 256 sources in one job.")
+            source_duration = sum(self.repository.get_asset(aid).metadata.duration_us for aid in sources)
+            plan = WorkPlan(workflow="analysis", stages=[f"transcription:{aid}" for aid in sorted(sources)],
+                parameters={"source_asset_ids": sorted(sources), "language": self.repository.get_project(request.project_id).language,
+                            "transcription_model": self.settings.transcription_model})
+        elif request.kind in {"preview", "export"}:
+            mode = (request.preview_mode or "draft") if request.kind == "preview" else "exact"
+            if request.kind == "preview":
+                request = request.model_copy(update={"preview_mode": mode})
+            preview = PreviewRequest(revision=request.revision, sequence_id=request.sequence_id,
+                mode=mode, export_spec=request.export_spec)
+            prepared = PreviewService(self.repository).prepare(request.project_id, preview, kind=request.kind)
+            source_duration = next(s.duration_us for s in revision.snapshot.sequences if s.id == request.sequence_id)
+            plan = WorkPlan(workflow=request.kind, stages=["prepare", "render"],
+                parameters={"preview_request": preview.model_dump(mode="json"), "render_input_hash": prepared[-1]})
+        else:
+            raise StoreError("unsupported_job_submission", "Use the creation tool to submit this kind of job.")
+        estimate = self.queue.admission.estimate(request.kind, source_duration_us=source_duration)
+        plan.versions = workflow_versions(request.kind, self.settings)
+        return self.queue.submit(request, plan, request_hash=request_hash, estimate=estimate)
+
+    def recover(self, client_id, key, *, project_id=None):
+        client_id, key = submission_identity(client_id, key)
+        job = self.queue.find_submission(client_id, project_id or "creation", key)
+        if job is None:
+            raise StoreError("submission_missing", "This submission has not been accepted. Retry the same input with the same key.", 404)
+        return job
+
+    def submit_saved_creation(self, project_id, request):
+        from app.storage.draft_service import DraftService
+        request = ProjectCreationRequest.model_validate(request.model_dump(mode="json"))
+        client_id, key = submission_identity(request.client_id, request.idempotency_key)
+        request_hash = digest({"project_id": project_id, "request": request.model_dump(mode="json")})
+        # Recover an accepted job even after edits or a missing source file.
+        prior = self.queue.find_submission(client_id, project_id, key, request_hash=request_hash)
+        if prior:
+            return prior
+        workspace = DraftService(self.repository).get(project_id)
+        if workspace.project.current_revision != request.expected_revision:
+            raise StoreError("revision_conflict", "Newer edits exist. Save the current draft before starting processing.", 409,
+                current_revision=workspace.project.current_revision)
+        draft = workspace.draft
+        if draft.kind == "clips":
+            workflow, parameters = "clip_extraction", draft.model_dump(exclude={"kind"})
+        elif isinstance(draft, TemplateDraft):
+            if not draft.background_asset_id:
+                raise StoreError("background_missing", "Upload a background video before creating a short.")
+            workflow, parameters = "template_video", {"topic": draft.topic, "template": draft.template,
+                "voice": draft.voice, "source_asset_id": draft.background_asset_id}
+        else:
+            if len(draft.script.split()) < 20:
+                raise StoreError("invalid_script", "Write at least 20 words before creating a video.")
+            workflow, parameters = "script_video", {"script": draft.script, "voice": draft.voice}
+        retained_source, retained_analysis = None, None
+        if request.source_job_id is not None:
+            prior_job = self.repository.get_job(request.source_job_id)
+            prior_plan = self.queue.plan_for(prior_job.id)
+            if (workflow != "clip_extraction" or draft.source_asset_id or prior_job.project_id != project_id or prior_job.kind != workflow
+                    or prior_job.state not in {"completed", "partial", "failed"} or prior_plan is None
+                    or prior_plan.parameters.get("url") != canonical_youtube_url(parameters["url"])):
+                raise StoreError("clip_source_job_mismatch", "Use a finished clip job for the same saved video.", 409)
+            results = self.queue.results(prior_job.id)
+            if prior_job.state == "failed":
+                imported = results.get("import")
+                source_id = imported.data.get("source_asset_id") if imported else None
+                states = {stage.name: stage.state for stage in prior_job.stages}
+                if (states.get("import") != "completed" or states.get("transcription") != "failed"
+                        or not source_id or imported.artifact_ids != [source_id]):
+                    raise StoreError("clip_source_job_mismatch", "This job has no completed import to retry from.", 409)
+                self.queue._validate_checkpoints(prior_job, results)
+                retained_source = self.repository.get_asset(source_id)
+            else:
+                from app.storage.clip_review_service import ClipReviewService
+                retained_source, retained_analysis = ClipReviewService(self.repository)._source(prior_job, results)
+        return self.submit_creation(workflow, parameters, client_id=client_id, idempotency_key=key,
+            project_id=project_id, expected_revision=request.expected_revision, saved_request_hash=request_hash,
+            retained_source=retained_source, retained_analysis=retained_analysis)
+
+    def submit_creation(self, workflow, parameters, *, client_id="local", idempotency_key=None, upload=None,
+                        project_id=None, expected_revision=None, saved_request_hash=None, retained_source=None, retained_analysis=None):
+        # These adapters preserve the existing three creation forms. Their
+        # generated decisions remain checkpoints until the project editor lands.
+        parameters = dict(parameters)
+        client_id, key = submission_identity(client_id, idempotency_key)
+        if (project_id is None) != (expected_revision is None):
+            raise StoreError("revision_required", "A saved-project submission requires its expected revision.")
+        scope = project_id or "creation"
+        assets = AssetService(self.repository)
+        source, prepared = None, None
+        manual_source_id = parameters.pop("source_asset_id", None) if workflow == "clip_extraction" else None
+        if manual_source_id:
+            source = self.repository.get_asset(manual_source_id)
+            parameters = {"manual_source": True, "source_asset_id": source.id}
+            kind, name, stages = "clips", "Uploaded video", ["prepare_source"]
+        elif workflow == "clip_extraction":
+            url = canonical_youtube_url(parameters.pop("url"))
+            try:
+                preferences = ClipPreferences.model_validate(parameters)
+                options = preferences.effective_options()
+            except ValidationError as error:
+                raise StoreError("invalid_clip_preferences", "Choose a minimum clip length at or below the maximum and use the supported limits.") from error
+            audience = (preferences.audience or "").strip()
+            preferences = preferences.model_copy(update={"audience": audience or None})
+            parameters = {"url": url, **preferences.model_dump()}
+            source = retained_source
+            if retained_analysis is not None:
+                parameters["retained_analysis_id"] = retained_analysis.id
+            kind, name, stages = "clips", "Imported video clips", ["import", "transcription", "selection", "render"]
+        elif workflow in {"template_video", "script_video"}:
+            voice = parameters.get("voice", "christopher")
+            if voice not in VOICES:
+                raise StoreError("invalid_voice", "Choose an available narration voice.")
+            if workflow == "template_video":
+                topic, template = parameters.get("topic", "").strip(), parameters.get("template", "").strip()
+                if not topic or not template or len(topic) > 20_000 or len(template) > 100:
+                    raise StoreError("invalid_topic", "Provide a topic and template within the supported limits.")
+                if upload is None:
+                    source = self.repository.get_asset(parameters["source_asset_id"])
+                    checksum, size = source.sha256, source.size_bytes
+                else:
+                    checksum, size = sha256_file(upload.path), upload.path.stat().st_size
+                parameters = {"topic": topic, "template": template, "voice": voice,
+                              "source_sha256": checksum, "source_size_bytes": size}
+                kind, name, stages = "template", topic[:120], ["script", "narration", "render"]
+            else:
+                script = parameters.get("script", "").strip()
+                if not script or len(script) > 20_000 or len(script.split()) > 2000:
+                    raise StoreError("invalid_script", "Provide a script within the supported narration limits.")
+                parameters = {"script": script, "voice": voice}
+                kind, name, stages = "story", "Script video", ["narration", "scene_planning", "render"]
+        else:
+            raise ValueError("Unknown creation workflow")
+        request_hash = saved_request_hash or digest({"workflow": workflow, "parameters": parameters,
+            **({"project_id": project_id, "expected_revision": expected_revision} if project_id else {})})
+        prior = self.queue.find_submission(client_id, scope, key, request_hash=request_hash)
+        if prior:
+            return prior
+        if upload is not None:
+            prepared = assets.prepare_import(upload.attempt, upload.path, upload.filename,
+                limits=upload.limits, started=upload.started, require_video=True)
+            source = prepared.asset
+            if source.sha256 != parameters["source_sha256"] or source.size_bytes != parameters["source_size_bytes"]:
+                raise StoreError("asset_changed", "The uploaded bytes changed during validation.", 409)
+        elif source is not None:
+            source, _ = assets.resolve(source.id)
+        if source is not None and source.metadata.kind != "video":
+            message = "Choose a file containing a video stream." if manual_source_id else "Choose a video background."
+            raise StoreError("no_video", message)
+        estimate = self.queue.admission.estimate(workflow, source_duration_us=source.metadata.duration_us if source else None,
+                                                 local_only=bool(manual_source_id))
+        versions = {} if manual_source_id else workflow_versions(workflow, self.settings)
+        published = None
+        try:
+            with self.queue.transaction() as connection:
+                prior = self.queue.find_submission(client_id, scope, key, request_hash=request_hash, connection=connection)
+                if prior:
+                    return prior
+                previous = None
+                if project_id:
+                    project = self.repository._project(connection, project_id)
+                    if project.current_revision != expected_revision:
+                        raise StoreError("revision_conflict", "Newer edits exist. Review the saved draft before starting processing.", 409,
+                            current_revision=project.current_revision)
+                    if project.kind != kind:
+                        raise StoreError("draft_kind_mismatch", "This creation tool belongs to another project type.")
+                    previous = self.repository._revision(connection, project_id).snapshot
+                self.queue.admission.check(connection, estimate, self.queue.clock(), additional_input_bytes=source.size_bytes if prepared else 0)
+                plan_parameters = dict(parameters)
+                if prepared:
+                    source = assets.publish_import(upload.attempt, prepared, connection=connection)
+                    published = assets.import_destination(prepared)
+                if source:
+                    plan_parameters.pop("source_sha256", None)
+                    plan_parameters.pop("source_size_bytes", None)
+                    plan_parameters["source_asset_id"] = source.id
+                if not manual_source_id:
+                    from app.providers.model_output import OUTPUT_VERSION
+                    plan_parameters.update(text_provider=self.settings.text_provider, text_model=self.settings.text_model,
+                                           model_output_version=OUTPUT_VERSION, image_model=self.settings.image_model)
+                if workflow == "clip_extraction" and not manual_source_id:
+                    from app.domain.dialogue import DialogueOptions, TRANSCRIPT_SELECTOR_VERSION
+                    from app.domain.dialogue_discovery import RANK_VERSION, SOURCE_SCAN_VERSIONS
+                    if retained_analysis is None:
+                        plan_parameters["transcription_model"] = self.settings.transcription_model
+                    selector = versions.get("clip_selector")
+                    single_pass = self.settings.single_pass_clips or selector == TRANSCRIPT_SELECTOR_VERSION
+                    if single_pass:
+                        plan_parameters["single_pass_clips"] = True
+                    if selector == RANK_VERSION or single_pass:
+                        plan_parameters["clip_profile"] = "dialogue"
+                        plan_parameters["clip_audience"] = audience or DEFAULT_CLIP_AUDIENCE
+                    plan_parameters["dialogue_options"] = (
+                        options if single_pass or selector in SOURCE_SCAN_VERSIONS else DialogueOptions()).model_dump(mode="json")
+                if not project_id:
+                    project = self.repository.create_project(ProjectCreate(name=name, kind=kind), connection=connection)
+                script_text = parameters.get("script", "").split()
+                script = previous.script if previous and [w.text for w in previous.script] == script_text else [
+                    ScriptWord(id=new_id(), text=word) for word in script_text]
+                settings = previous.settings.model_copy(update={"voice": parameters.get("voice", "christopher")}) if previous else ProjectSettings(
+                    voice=parameters.get("voice", "christopher"))
+                snapshot = EditSnapshot(asset_ids=list(dict.fromkeys([*(previous.asset_ids if previous else []),
+                    *([source.id] if source else [])])), script=script, settings=settings)
+                if workflow == "clip_extraction" and previous is not None:
+                    snapshot = previous.model_copy(update={"asset_ids": snapshot.asset_ids})
+                revision = self.repository.save(project.id, project.current_revision, snapshot, connection=connection)
+                request = JobRequest(project_id=project.id, revision=revision.revision, kind=workflow, idempotency_key=key, client_id=client_id)
+                return self.queue.submit(request, WorkPlan(workflow=workflow, parameters=plan_parameters, versions=versions, stages=stages),
+                    request_hash=request_hash, scope=scope, estimate=estimate, connection=connection, admission_checked=True)
+        except BaseException:
+            if published is not None:
+                assets.discard_unregistered_import(prepared)
+            raise

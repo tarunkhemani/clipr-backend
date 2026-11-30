@@ -1,0 +1,219 @@
+"""Private yt-dlp child. Its parent owns the deadline, process tree and directory."""
+import json
+from pathlib import Path
+import sys
+
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.media.errors import MediaError
+from app.media.import_limits import ImportLimits
+from app.media.youtube import validate_youtube_metadata
+from app.providers.retry import ProviderError, error_chain, provider_error
+from app.storage.repository import StoreError
+
+
+def youtube_failure(error, *, transferring=False):
+    from yt_dlp.networking.exceptions import CertificateVerifyError, TransportError
+    from yt_dlp.utils import ContentTooShortError, DownloadError, ExtractorError, PostProcessingError
+
+    chain = list(error_chain(error))
+    for item in chain:
+        if isinstance(item, MediaError):
+            return item
+    failure = provider_error(error, stage="import")
+    status = failure.status_code
+    code = failure.code
+    if status in {401, 403}:
+        message = "YouTube denied the import request. Clipr could not download the source video."
+    elif status in {404, 410}:
+        code = "provider_source_unavailable"
+        message = ("YouTube could not supply a required part of this video. Try importing again or upload the video file."
+                   if transferring else "This YouTube video is unavailable. Check that the link opens or upload the video file.")
+    elif status == 429:
+        message = "YouTube is limiting downloads. Clipr can retry after the waiting period."
+    elif status is not None:
+        message = f"YouTube returned HTTP {status} during import. Try again or upload the video file."
+    elif any(isinstance(item, PostProcessingError) for item in chain):
+        code = "provider_media_merge_failed"
+        message = "Clipr could not assemble the downloaded YouTube audio and video. Try importing again or upload the video file."
+    elif any(isinstance(item, CertificateVerifyError) for item in chain):
+        return ProviderError("provider_request_failed", "Clipr could not verify the secure connection to YouTube.", stage="import")
+    elif code == "provider_timeout":
+        message = "YouTube stopped responding during import. Clipr can retry the download."
+    elif (code == "provider_connection" or any(isinstance(item, (TransportError, ContentTooShortError, ConnectionError)) for item in chain)
+            or (transferring and isinstance(error, DownloadError) and "[download] Got error:" in str(error))):
+        # yt-dlp can discard the transport exception after exhausting its read retries.
+        return ProviderError("provider_connection", "The YouTube transfer was interrupted before the video was complete.",
+                             stage="import", retryable=True)
+    elif any(isinstance(item, ExtractorError) and "requested format is not available" in item.orig_msg.lower() for item in chain):
+        code = "provider_format_unavailable"
+        message = "YouTube did not offer a video format Clipr could import. Upload the video file."
+    elif any(isinstance(item, ExtractorError) and item.expected for item in chain):
+        code = "provider_source_unavailable"
+        message = "YouTube did not make this video available. Check that the link opens or upload the video file."
+    elif transferring:
+        message = "The YouTube download ended before Clipr received a complete video. Try importing again or upload the video file."
+    else:
+        message = "Clipr could not read the video details from YouTube. Try importing again or upload the video file."
+    return ProviderError(code, message, stage="import", status=status, retryable=failure.retryable,
+                         retry_after_us=failure.retry_after_us)
+
+
+def smaller_source_formats(info, max_bytes):
+    """Find a fitting alternative only when yt-dlp's first choice looks oversized."""
+    if not isinstance(info, dict):
+        return None
+    formats = info.get("formats") or []
+    duration = info.get("duration")
+    if not formats or not isinstance(duration, (int, float)) or duration <= 0:
+        return None
+
+    def size(track):
+        for field in ("filesize", "filesize_approx", "tbr"):
+            value = track.get(field)
+            if isinstance(value, (int, float)) and value > 0:
+                return value * 1000 * duration / 8 if field == "tbr" else value
+        return 0
+
+    # YouTube HLS audio playlists can omit both size and bitrate. Reserve
+    # space using the other audio-only renditions of this recording.
+    audio_estimate = max((size(f) for f in formats if f.get("vcodec") == "none"), default=0)
+
+    def estimated_bytes(track):
+        return size(track) or (audio_estimate if track.get("vcodec") == "none" else 0)
+
+    selected = info.get("requested_formats") or [info]
+    if sum(map(estimated_bytes, selected)) <= max_bytes:
+        return None
+
+    # yt-dlp sorts worst to best and may include storyboard thumbnails.
+    ranked = [f for f in reversed(formats) if f.get("vcodec") != "images" and not f.get("has_drm")]
+    hls = [f for f in ranked if (f.get("protocol") or "").startswith("m3u8")]
+    for pool in (hls, ranked):
+        pictures = [f for f in pool if f.get("vcodec") != "none" and 0 < (f.get("height") or 0) <= 1080]
+        audio = [f for f in pool if f.get("vcodec") == "none" and f.get("acodec") != "none"]
+        for picture in pictures:
+            remaining = max_bytes - estimated_bytes(picture)
+            if picture.get("acodec") != "none" and remaining >= 0:
+                return [picture]
+            if picture.get("acodec") == "none":
+                for sound in audio:
+                    if estimated_bytes(sound) <= remaining:
+                        return [picture, sound]
+    # A playlist's advertised bandwidth can overestimate its actual size.
+    # The normal preflight and streamed byte checks still enforce the limit.
+    return None
+
+
+def perform(payload, factory=None):
+    import yt_dlp
+    from yt_dlp.networking.exceptions import HTTPError
+    from yt_dlp.postprocessor.common import PostProcessor
+    from yt_dlp.utils import DownloadError
+    limits = ImportLimits(**payload["limits"])
+    directory = Path(payload["output_template"]).parent
+    received, finished = {}, []
+    def progress(event):
+        key = event.get("filename") or event.get("tmpfilename")
+        if key:
+            received[key] = max(received.get(key, 0), event.get("downloaded_bytes") or 0)
+            limits.check_bytes(sum(received.values()))
+        limits.check_disk(directory)
+
+    class CaptureResult(PostProcessor):
+        def run(self, info):
+            finished.append(info["filepath"])
+            return [], info
+
+    class QuietLogger:
+        def debug(self, message): pass
+        def warning(self, message): pass
+        def error(self, message): pass
+
+    transferring = False
+    last_http_failure = None
+
+    class SourceDownloader(factory or yt_dlp.YoutubeDL):
+        def urlopen(self, request):
+            nonlocal last_http_failure
+            last_http_failure = None
+            try:
+                return super().urlopen(request)
+            except HTTPError as error:
+                # Metadata extraction can try alternate endpoints. For selected media,
+                # leave range negotiation (416) and ordinary transfer retries to yt-dlp.
+                if transferring and error.status != 416:
+                    last_http_failure = youtube_failure(error, transferring=True)
+                    if (not last_http_failure.retryable or error.status == 429
+                            or last_http_failure.retry_after_us is not None):
+                        error.close()
+                        raise last_http_failure from error
+                raise
+
+    # Prefer complete streaming playlists for both tracks. YouTube can list
+    # a direct audio or video URL and still refuse the media download.
+    source_format = (
+        "bestvideo[height<=1080][protocol^=m3u8]+bestaudio[protocol^=m3u8]/"
+        "best[height<=1080][protocol^=m3u8]/"
+        "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+    )
+    options = {"format": source_format, "outtmpl": payload["output_template"],
+               "js_runtimes": {"deno": {}, "node": {}}, "skip_unavailable_fragments": False,
+               "merge_output_format": "mp4/mkv", "noplaylist": True, "quiet": True, "no_warnings": True,
+               "logger": QuietLogger(), "ffmpeg_location": payload["ffmpeg"], "cachedir": False,
+               "socket_timeout": 15, "retries": 2, "fragment_retries": 2, "extractor_retries": 0,
+               "retry_sleep_functions": {"http": lambda n: n + 1, "fragment": lambda n: n + 1},
+               "file_access_retries": 0, "concurrent_fragment_downloads": 1,
+               "max_filesize": limits.max_bytes, "progress_hooks": [progress], "overwrites": False,
+               "postprocessor_args": {"ffmpeg": ["-threads", "2"]}}
+    if payload.get("cookie_file"):
+        # yt-dlp saves its cookie jar on close; preserve the configured original.
+        import shutil
+        cookie_copy = directory / "session.cookies"
+        shutil.copyfile(payload["cookie_file"], cookie_copy)
+        options["cookiefile"] = str(cookie_copy)
+    with SourceDownloader(options) as ydl:
+        info = ydl.extract_info(payload["url"], download=False)
+        tracks = smaller_source_formats(info, limits.max_bytes)
+        preflight = {**info, "requested_formats": tracks} if tracks else info
+        validate_youtube_metadata(preflight, payload["url"], limits)
+        if tracks:
+            info = {**info, "formats": tracks}
+            info.pop("requested_formats", None)  # yt-dlp reselects from these tracks before transfer.
+        ydl.add_post_processor(CaptureResult(ydl), when="after_move")
+        transferring = True
+        try:
+            processed = ydl.process_ie_result(info, download=True)
+        except MediaError:
+            raise
+        except Exception as error:
+            # The native downloader reduces exhausted HTTP retries to a string.
+            # Attach only the matching, actually observed response from this request.
+            if (last_http_failure and isinstance(error, DownloadError)
+                    and f"Got error: HTTP Error {last_http_failure.status_code}:" in str(error)):
+                raise last_http_failure from error
+            raise youtube_failure(error, transferring=True) from error
+        if len(finished) != 1:
+            raise StoreError("invalid_download_result", "YouTube did not finish exactly one media file.", 502)
+        metadata = {key: processed.get(key) for key in ("id", "duration", "title", "live_status", "is_live")}
+        return {"filepath": finished[0], "metadata": metadata}
+
+
+def main():
+    from yt_dlp.utils import DownloadError
+
+    payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    try:
+        result = perform(payload)
+    except Exception as error:
+        failure = youtube_failure(error)
+        status = failure.status_code if isinstance(failure, ProviderError) else getattr(failure, "status", 422)
+        cause = next((item for item in error_chain(error) if not isinstance(item, (MediaError, DownloadError))), error)
+        result = {"error": {**failure.public(), "stage": "import", "status": status}, "cause": type(cause).__name__}
+    Path(payload["result_path"]).write_text(json.dumps(result), encoding="utf-8")
+    return 1 if "error" in result else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

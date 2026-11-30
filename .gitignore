@@ -5,6 +5,12 @@ www.youtube.com_cookies.txt
 
 # Python Environment
 venv/
+.venv/
+.data/
+.pytest_cache/
+.uv-cache/
+.tools/
+tests/fixtures/generated/
 __pycache__/
 *.pyc
 

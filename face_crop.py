@@ -1,216 +1,281 @@
+from app.media.probe import binary as media_binary
 import cv2
 import subprocess
 import os
 import statistics
+import math
 
 
 # ─────────────────────────────────────────────
-# MULTIPLE CASCADE CLASSIFIERS
-# Frontal default + alt2 catches more angles
-# Profile catches side-facing speakers
-# Upper body as last resort fallback
+# CASCADE CLASSIFIERS
 # ─────────────────────────────────────────────
 
-CASCADE_FRONTAL_DEFAULT = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-)
-CASCADE_FRONTAL_ALT2 = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
-)
-CASCADE_PROFILE = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_profileface.xml"
-)
-CASCADE_UPPERBODY = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_upperbody.xml"
-)
+CASCADE_FRONTAL_ALT2    = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml")
+CASCADE_FRONTAL_DEFAULT = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+CASCADE_PROFILE         = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml")
+CASCADE_UPPERBODY       = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_upperbody.xml")
 
 
 def get_video_dimensions(video_path: str) -> tuple:
-    """Returns (width, height) using ffprobe."""
-    try:
-        result = subprocess.run([
-            "ffprobe", "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height",
-            "-of", "csv=p=0",
-            video_path,
-        ], capture_output=True, text=True, timeout=30)
-        parts = result.stdout.strip().split(",")
-        return int(parts[0]), int(parts[1])
-    except Exception:
-        return 1920, 1080
+    from app.media.probe import probe_media
+    stream = probe_media(video_path, required=("video",)).video
+    return stream.width, stream.height
 
 
 def extract_frame(video_path: str, timestamp: float, output_path: str) -> bool:
-    """Extract a single frame at given timestamp."""
-    command = [
-        "ffmpeg", "-ss", str(timestamp),
-        "-i", video_path,
-        "-vframes", "1",
-        "-q:v", "2",
-        "-y", output_path,
-    ]
-    result = subprocess.run(command, capture_output=True, timeout=30)
-    return os.path.exists(output_path) and os.path.getsize(output_path) > 100
+    from app.media.captions import seconds_us
+    from app.media.frames import extract_source_frame
+    extract_source_frame(video_path, seconds_us(timestamp), output_path)
+    return True
 
 
-def detect_subject_center(frame_path: str) -> dict | None:
+def detect_all_faces(frame_path: str) -> list:
     """
-    Detects face or upper body in frame using multiple cascades.
-    Returns center x as fraction of frame width (0.0 to 1.0).
-    This makes it resolution-independent.
-
-    Priority: frontal face → alt2 face → profile face → upper body → None
+    Detects ALL faces in a frame using multiple cascades.
+    Returns list of { cx_fraction, cy_fraction, size_fraction }
+    This is key for multi-person videos.
     """
     img = cv2.imread(frame_path)
     if img is None:
-        return None
+        return []
+    return deduplicate_faces(face_candidates(img))
 
+
+def face_candidates(img) -> list:
+    """Raw Haar proposals in upright picture coordinates."""
     height, width = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-
-    # Enhance contrast to help detection in different lighting
     gray = cv2.equalizeHist(gray)
 
-    def find_largest(cascade, scale=1.1, neighbors=4, min_size_ratio=0.05):
-        min_dim = int(min(width, height) * min_size_ratio)
+    min_size = int(min(width, height) * 0.05)
+    all_faces = []
+
+    for cascade in [CASCADE_FRONTAL_ALT2, CASCADE_FRONTAL_DEFAULT]:
         detections = cascade.detectMultiScale(
-            gray,
-            scaleFactor=scale,
-            minNeighbors=neighbors,
-            minSize=(min_dim, min_dim),
+            gray, scaleFactor=1.1, minNeighbors=4,
+            minSize=(min_size, min_size),
         )
-        if len(detections) == 0:
-            return None
-        largest = max(detections, key=lambda d: d[2] * d[3])
-        x, y, w, h = largest
-        return {
-            "cx_fraction": (x + w / 2) / width,
-            "cy_fraction": (y + h / 2) / height,
-            "size_fraction": (w * h) / (width * height),
-        }
+        for (x, y, w, h) in detections:
+            all_faces.append({
+                "kind": "face",
+                "cx_fraction":   (x + w / 2) / width,
+                "cy_fraction":   (y + h / 2) / height,
+                "size_fraction": (w * h) / (width * height),
+                "x": x, "y": y, "w": w, "h": h,
+            })
 
-    # Try each cascade in priority order
-    result = (
-        find_largest(CASCADE_FRONTAL_ALT2, scale=1.1, neighbors=5) or
-        find_largest(CASCADE_FRONTAL_DEFAULT, scale=1.1, neighbors=4) or
-        find_largest(CASCADE_PROFILE, scale=1.1, neighbors=4) or
-        # Flip image for other profile direction
-        _detect_flipped_profile(gray, width, height) or
-        find_largest(CASCADE_UPPERBODY, scale=1.05, neighbors=3, min_size_ratio=0.1)
-    )
+    # Profile faces
+    for flip in [False, True]:
+        src = cv2.flip(gray, 1) if flip else gray
+        detections = CASCADE_PROFILE.detectMultiScale(
+            src, scaleFactor=1.1, minNeighbors=4,
+            minSize=(min_size, min_size),
+        )
+        for (x, y, w, h) in detections:
+            cx = (x + w / 2) / width
+            all_faces.append({
+                "kind": "face",
+                "cx_fraction":   (1.0 - cx) if flip else cx,
+                "cy_fraction":   (y + h / 2) / height,
+                "size_fraction": (w * h) / (width * height),
+                "x": width - x - w if flip else x, "y": y, "w": w, "h": h,
+            })
 
-    return result
+    # Fallback: upper body if no faces found
+    if not all_faces:
+        detections = CASCADE_UPPERBODY.detectMultiScale(
+            gray, scaleFactor=1.05, minNeighbors=3,
+            minSize=(int(min(width, height) * 0.1),) * 2,
+        )
+        for (x, y, w, h) in detections:
+            all_faces.append({
+                "kind": "body",
+                "cx_fraction":   (x + w / 2) / width,
+                "cy_fraction":   (y + h / 2) / height,
+                "size_fraction": (w * h) / (width * height),
+            })
+
+    return all_faces
 
 
-def _detect_flipped_profile(gray, width, height):
-    """Detect profile faces looking the other direction by flipping the image."""
-    flipped = cv2.flip(gray, 1)
-    detections = CASCADE_PROFILE.detectMultiScale(
-        flipped, scaleFactor=1.1, minNeighbors=4,
-        minSize=(int(min(width, height) * 0.05),) * 2,
-    )
-    if len(detections) == 0:
+def deduplicate_faces(faces: list, threshold: float = 0.08) -> list:
+    """Remove duplicate detections that are too close to each other."""
+    if len(faces) <= 1:
+        return faces
+
+    unique = []
+    for face in sorted(faces, key=lambda f: -f["size_fraction"]):
+        is_dup = False
+        for kept in unique:
+            if abs(face["cx_fraction"] - kept["cx_fraction"]) < threshold:
+                is_dup = True
+                break
+        if not is_dup:
+            unique.append(face)
+
+    return unique
+
+
+def get_frame_crop_center(faces: list) -> float | None:
+    """
+    Given all faces in a frame, decide the best crop center x (0.0-1.0).
+
+    Logic:
+    - No faces       → None (will use fallback)
+    - 1 face         → center on that face
+    - 2-3 faces      → centroid of all faces if spread < 50% of frame
+                       otherwise center on largest face
+    - 4+ faces       → center crop (group shot)
+    """
+    if not faces:
         return None
-    largest = max(detections, key=lambda d: d[2] * d[3])
-    x, y, w, h = largest
-    # Un-flip the x coordinate
-    cx_flipped = (x + w / 2) / width
-    return {
-        "cx_fraction":   1.0 - cx_flipped,
-        "cy_fraction":   (y + h / 2) / height,
-        "size_fraction": (w * h) / (width * height),
-    }
 
+    if len(faces) == 1:
+        return faces[0]["cx_fraction"]
 
-def remove_outliers_median(values: list) -> float:
-    """
-    Returns median of values after removing top/bottom 15% outliers.
-    Much more robust than mean for noisy face detection.
-    """
-    if not values:
+    if len(faces) >= 4:
+        # Group shot — just use center
         return 0.5
-    if len(values) <= 2:
-        return statistics.median(values)
 
-    values_sorted = sorted(values)
-    trim = max(1, int(len(values_sorted) * 0.15))
-    trimmed = values_sorted[trim:-trim] if trim > 0 else values_sorted
+    # 2-3 faces: check how spread they are
+    cx_values = [f["cx_fraction"] for f in faces]
+    spread    = max(cx_values) - min(cx_values)
 
-    return statistics.median(trimmed)
+    if spread <= 0.50:
+        # Faces close together — use their centroid
+        return sum(cx_values) / len(cx_values)
+    else:
+        # Faces far apart — pick the largest (dominant speaker usually biggest)
+        largest = max(faces, key=lambda f: f["size_fraction"])
+        return largest["cx_fraction"]
 
 
-def analyze_face_positions(video_path: str, clip_duration: float) -> dict:
+# ─────────────────────────────────────────────
+# SMOOTHING
+# ─────────────────────────────────────────────
+
+def smooth_positions_ema(detections: list, alpha: float = 0.35) -> list:
     """
-    Samples frames every 2 seconds across the clip.
-    Returns face position data with confidence score.
+    Exponential moving average smoothing.
+    alpha: 0 = no smoothing (jittery), 1 = max smoothing (never moves)
+    0.35 gives good balance — responsive but not jittery.
     """
-    temp_dir = os.path.dirname(os.path.abspath(video_path))
+    if len(detections) < 2:
+        return detections
 
-    # Sample every 2 seconds — much more reliable than 4 fixed points
-    sample_interval = 2.0
+    smoothed = [detections[0].copy()]
+    for i in range(1, len(detections)):
+        prev_cx = smoothed[-1]["cx_fraction"]
+        curr_cx = detections[i]["cx_fraction"]
+        new_cx  = (1 - alpha) * curr_cx + alpha * prev_cx
+        smoothed.append({**detections[i], "cx_fraction": new_cx})
+
+    return smoothed
+
+
+def enforce_dwell_time(detections: list,
+                       min_dwell: float = 2.5,
+                       min_move: float  = 0.12) -> list:
+    """
+    Only allow crop position to change if:
+    - At least min_dwell seconds have passed since last change AND
+    - Position has shifted by more than min_move (12% of frame width)
+
+    This stops the rapid oscillation between people.
+    """
+    if len(detections) < 2:
+        return detections
+
+    filtered = [detections[0]]
+
+    for det in detections[1:]:
+        last          = filtered[-1]
+        time_elapsed  = det["time"] - last["time"]
+        pos_change    = abs(det["cx_fraction"] - last["cx_fraction"])
+
+        if time_elapsed >= min_dwell and pos_change >= min_move:
+            filtered.append(det)
+
+    return filtered
+
+
+# ─────────────────────────────────────────────
+# MAIN ANALYSIS
+# ─────────────────────────────────────────────
+
+def analyze_face_positions(video_path: str, clip_duration: float, source_start_us: int = 0) -> dict:
+    """
+    Samples frames every 2s, detects all faces, computes smooth crop positions.
+    """
+    from app.media.assets import AssetStore
+
+    # Sample every 2 seconds
     sample_times = []
     t = 1.0
     while t < clip_duration - 0.5:
-        sample_times.append(t)
-        t += sample_interval
+        sample_times.append(round(t, 1))
+        t += 2.0
 
     if not sample_times:
         sample_times = [clip_duration * 0.5]
 
-    print(f"Face detection: sampling {len(sample_times)} frames...")
+    from app.core.observability import log_event
+    log_event("face_sampling_started", sample_count=len(sample_times))
 
-    # Collect detections with timestamps
     detections = []
+    uncertain_samples = 0
 
     for i, timestamp in enumerate(sample_times):
-        frame_path = os.path.join(temp_dir, f"_face_frame_{i}.jpg")
-        try:
-            if extract_frame(video_path, timestamp, frame_path):
-                result = detect_subject_center(frame_path)
-                if result:
-                    detections.append({
-                        "time":        timestamp,
-                        "cx_fraction": result["cx_fraction"],
-                        "size":        result["size_fraction"],
-                    })
-        except Exception as e:
-            print(f"Frame {i} detection error: {e}")
-        finally:
-            if os.path.exists(frame_path):
-                try:
-                    os.remove(frame_path)
-                except Exception:
-                    pass
+        with AssetStore().attempt() as attempt:
+            frame_path = attempt.path(".png")
+            try:
+                if extract_frame(video_path, source_start_us / 1_000_000 + timestamp, frame_path):
+                    faces       = detect_all_faces(frame_path)
+                    if faces and (len(faces) != 1 or faces[0].get("kind", "face") != "face"):
+                        uncertain_samples += 1
+                    crop_center = get_frame_crop_center(faces)
+                    if crop_center is not None:
+                        detections.append({
+                            "time":        timestamp,
+                            "cx_fraction": crop_center,
+                            "face_count":  len(faces),
+                        })
+            except Exception as e:
+                log_event("face_sample_failed", cause=type(e).__name__, outcome="failed")
 
     detection_rate = len(detections) / len(sample_times) if sample_times else 0
-    print(f"Face detection rate: {len(detections)}/{len(sample_times)} ({detection_rate:.0%})")
+    log_event("face_sampling_completed", detection_count=len(detections), sample_count=len(sample_times))
 
-    if not detections or detection_rate < 0.25:
-        print("Low detection rate — using center crop")
-        return {"mode": "center", "detection_rate": detection_rate}
+    if not detections or detection_rate < 0.5 or len(detections) < 2 or uncertain_samples:
+        reason = ("ambiguous_subjects" if uncertain_samples else
+                  "no_faces" if not detections else "insufficient_face_coverage")
+        log_event("face_framing_uncertain", code=reason)
+        return {"mode": "fit", "detection_rate": detection_rate, "reason": reason}
 
-    # Get all cx fractions
-    cx_values = [d["cx_fraction"] for d in detections]
+    # Step 1: EMA smoothing — removes frame-to-frame jitter
+    smoothed = smooth_positions_ema(detections, alpha=0.35)
 
-    # Robust median position
-    median_cx = remove_outliers_median(cx_values)
+    # Step 2: Dwell time enforcement — stops rapid oscillation
+    stable   = enforce_dwell_time(smoothed, min_dwell=2.5, min_move=0.12)
 
-    # Check how much the face moves across the clip
-    cx_range = max(cx_values) - min(cx_values)
+    # Check remaining movement range
+    cx_values = [d["cx_fraction"] for d in stable]
+    cx_range  = max(cx_values) - min(cx_values)
+    median_cx = statistics.median(cx_values)
 
-    print(f"Face position: median={median_cx:.2f}, range={cx_range:.2f}, detections={len(detections)}")
+    avg_faces = sum(d["face_count"] for d in detections) / len(detections)
+    log_event("face_smoothing_completed", detection_count=len(detections))
 
-    # If face moves a lot, use dynamic crop
-    if cx_range > 0.20 and len(detections) >= 4:
+    if cx_range > 0.15 and len(stable) >= 3:
+        log_event("dynamic_framing_selected", keyframe_count=len(stable))
         return {
             "mode":           "dynamic",
-            "detections":     detections,
+            "detections":     stable,
             "median_cx":      median_cx,
-            "cx_range":       cx_range,
             "detection_rate": detection_rate,
         }
 
+    log_event("static_framing_selected")
     return {
         "mode":           "static",
         "median_cx":      median_cx,
@@ -218,167 +283,493 @@ def analyze_face_positions(video_path: str, clip_duration: float) -> dict:
     }
 
 
-def cx_to_crop_x(cx_fraction: float, scaled_width: int, target_width: int) -> int:
+def cx_to_crop_x(cx_fraction: float, scaled_width: int,
+                  target_width: int, safety: float = 0.12) -> int:
     """
-    Convert face center fraction to FFmpeg crop x offset.
-    Adds safety margin toward center so face doesn't get clipped on movement.
+    Convert face center fraction to crop x offset.
+    safety: bias toward center to give buffer room for movement.
     """
-    face_x = cx_fraction * scaled_width
+    from app.media.errors import MediaError
+    if (type(scaled_width) is not int or type(target_width) is not int or min(scaled_width, target_width) <= 0
+            or not math.isfinite(cx_fraction) or not 0 <= cx_fraction <= 1
+            or not math.isfinite(safety) or not 0 <= safety <= 1):
+        raise MediaError("invalid_crop_keyframes", "Crop positions and dimensions must be finite and bounded.", stage="framing")
+    face_x  = cx_fraction * scaled_width
+    center  = scaled_width / 2
+    biased  = face_x * (1 - safety) + center * safety
+    crop_x  = int(biased - target_width / 2)
+    return max(0, min(crop_x, scaled_width - target_width))
 
-    # Bias toward center by 15% — safety margin for movement
-    center_x    = scaled_width / 2
-    biased_x    = face_x * 0.85 + center_x * 0.15
 
-    crop_x = int(biased_x - target_width / 2)
-    crop_x = max(0, min(crop_x, scaled_width - target_width))
-    return crop_x
-
-
-def build_dynamic_crop_expression(detections: list, scaled_width: int,
-                                   target_width: int, scale_factor: float) -> str:
+def build_dynamic_crop_expression(detections: list,
+                                   scaled_width: int,
+                                   target_width: int) -> str:
     """
-    Builds a smooth FFmpeg crop x expression that follows face movement over time.
-    Uses linear interpolation between detected positions.
+    Smooth piecewise linear crop expression for FFmpeg.
+    Uses 1-second transition window between positions.
     """
-    # Convert to crop_x positions
     keyframes = []
+    from app.media.errors import MediaError
+    if not detections:
+        return str(cx_to_crop_x(0.5, scaled_width, target_width))
+    if len(detections) > 64:
+        raise MediaError("invalid_crop_keyframes", "This crop exceeds the supported keyframe limit.", stage="framing")
     for d in sorted(detections, key=lambda x: x["time"]):
-        cx_scaled = d["cx_fraction"] * scaled_width
-        # Bias toward center (safety margin)
-        center    = scaled_width / 2
-        cx_biased = cx_scaled * 0.85 + center * 0.15
-        crop_x    = max(0, min(int(cx_biased - target_width / 2),
-                               scaled_width - target_width))
+        if not math.isfinite(d["time"]) or d["time"] < 0 or (keyframes and d["time"] <= keyframes[-1]["t"]):
+            raise MediaError("invalid_crop_keyframes", "Crop keyframe times must be finite, unique and ordered.", stage="framing")
+        crop_x = cx_to_crop_x(d["cx_fraction"], scaled_width, target_width)
         keyframes.append({"t": d["time"], "x": crop_x})
 
     if len(keyframes) == 1:
         return str(keyframes[0]["x"])
 
-    # Build piecewise linear interpolation expression
-    # FFmpeg: if(lt(t, T1), lerp(x0, x1, (t-t0)/(t1-t0)), ...)
-    def lerp_segment(t0, x0, t1, x1):
-        dt = t1 - t0
-        if dt <= 0:
-            return str(x0)
-        return f"({x0}+({x1}-{x0})*(t-{t0})/{dt})"
+    TRANSITION = 1.0  # seconds to smoothly move between positions
 
-    # Build nested if expression
-    expr = str(keyframes[-1]["x"])  # Default to last position
+    expr = str(keyframes[-1]["x"])
+
     for i in range(len(keyframes) - 2, -1, -1):
         k0 = keyframes[i]
         k1 = keyframes[i + 1]
-        segment = lerp_segment(k0["t"], k0["x"], k1["t"], k1["x"])
-        expr = f"if(between(t\\,{k0['t']}\\,{k1['t']})\\,{segment}\\,{expr})"
+        t_end   = k1["t"]
+        t_trans = min(TRANSITION, (t_end - k0["t"]) * 0.4)
 
-    return expr
-
-
-def smart_crop_to_vertical(
-    video_path: str,
-    output_path: str,
-    start_time: float,
-    duration: float,
-) -> str:
-    """
-    Main function — smart face-aware vertical crop.
-
-    Modes:
-    - static:  face barely moves → single optimal crop position
-    - dynamic: face moves a lot  → smooth following crop expression
-    - center:  no face detected  → safe center crop
-    """
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-
-    # Step 1: Extract raw clip for analysis
-    raw_path = output_path.replace(".mp4", "_raw_nocrop.mp4")
-    extract_command = [
-        "ffmpeg",
-        "-ss", str(start_time),
-        "-i", video_path,
-        "-t", str(duration),
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-crf", "28",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-avoid_negative_ts", "make_zero",
-        "-y", raw_path,
-    ]
-    result = subprocess.run(extract_command, capture_output=True, text=True, timeout=120)
-    if result.returncode != 0:
-        raise RuntimeError(f"Raw extraction failed:\n{result.stderr[-300:]}")
-
-    # Step 2: Analyze face positions
-    face_data = analyze_face_positions(raw_path, duration)
-
-    # Step 3: Get dimensions and calculate scale
-    input_width, input_height = get_video_dimensions(raw_path)
-    target_width  = 1080
-    target_height = 1920
-    scale_factor  = target_height / input_height
-    scaled_width  = int(input_width * scale_factor)
-    scaled_width  = scaled_width + (scaled_width % 2)  # Ensure even number
-
-    # Step 4: Build crop filter based on mode
-    mode = face_data.get("mode", "center")
-
-    if mode == "dynamic":
-        crop_x_expr = build_dynamic_crop_expression(
-            face_data["detections"], scaled_width, target_width, scale_factor
+        # Hold at k0 position until transition starts
+        # Then smoothly slide to k1 over t_trans seconds
+        lerp = (
+            f"({k0['x']}+({k1['x']}-{k0['x']})"
+            f"*(t-{t_end - t_trans})/{t_trans})"
         )
-        # Clamp expression to valid range
-        crop_x_expr = f"max(0\\,min({scaled_width - target_width}\\,{crop_x_expr}))"
-        vf_filter = (
-            f"scale={scaled_width}:{target_height},"
-            f"crop={target_width}:{target_height}:{crop_x_expr}:0"
+        segment = (
+            f"if(lt(t\\,{t_end - t_trans})\\,{k0['x']}\\,"
+            f"if(lt(t\\,{t_end})\\,{lerp}\\,{k1['x']}))"
         )
-        print(f"Dynamic crop — face follows {len(face_data['detections'])} keyframes")
+        # A leading hold must include times before the first detection. The
+        # former between() guard selected the final position during that span.
+        expr = f"if(lt(t\\,{t_end})\\,{segment}\\,{expr})"
 
-    elif mode == "static":
-        crop_x = cx_to_crop_x(face_data["median_cx"], scaled_width, target_width)
-        vf_filter = (
-            f"scale={scaled_width}:{target_height},"
-            f"crop={target_width}:{target_height}:{crop_x}:0"
-        )
-        print(f"Static smart crop — face at {face_data['median_cx']:.2f}, crop_x={crop_x}")
+    return f"max(0\\,min({max(0, scaled_width - target_width)}\\,{expr}))"
 
-    else:
-        # Center crop fallback
-        crop_x = (scaled_width - target_width) // 2
-        vf_filter = (
-            f"scale={scaled_width}:{target_height},"
-            f"crop={target_width}:{target_height}:{crop_x}:0"
-        )
-        print(f"Center crop fallback — crop_x={crop_x}")
 
-    # Step 5: Apply crop
-    crop_command = [
-        "ffmpeg",
-        "-i", raw_path,
-        "-vf", vf_filter,
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "23",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "128k",
-        "-movflags", "+faststart",
-        "-avoid_negative_ts", "make_zero",
-        "-y", output_path,
-    ]
-    result = subprocess.run(crop_command, capture_output=True, text=True, timeout=300)
-
-    # Cleanup
-    if os.path.exists(raw_path):
+def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float, duration: float, *,
+                           framing=None, crop=(), spec=None, captions=None) -> str:
+    from app.media.probe import probe_media
+    from app.domain.export import ExportSpec
+    from app.media.captions import seconds_us
+    from app.media.export import render_source
+    from app.media.normalization import geometry_for
+    from types import SimpleNamespace
+    metadata = probe_media(video_path, required=("video",))
+    start_us, duration_us = seconds_us(start_time), seconds_us(duration)
+    spec = spec or ExportSpec(duration_us=duration_us)
+    if spec.duration_us != duration_us:
+        from app.media.errors import MediaError
+        raise MediaError("export_spec_mismatch", "The crop and export durations must match.", stage="framing")
+    if framing is not None or crop:
+        return render_source(video_path, output_path, spec, source_start_us=start_us, framing=framing,
+                             crop=crop, captions=captions)
+    face_data = analyze_face_positions(video_path, duration, start_us)
+    mode, crop_x = "fit", None
+    rate = face_data.get("detection_rate", 0)
+    if (face_data.get("mode") in {"static", "dynamic"} and isinstance(rate, (int, float))
+            and math.isfinite(rate) and 0.5 <= rate <= 1):
+        from app.media.errors import MediaError
         try:
-            os.remove(raw_path)
-        except Exception:
-            pass
+            geometry = geometry_for(metadata.video, SimpleNamespace(width=spec.width, height=spec.height, fit="cover"))
+            # Horizontal face centres cannot justify cutting a narrow source
+            # vertically. Keep it whole until vertical tracking.
+            if geometry.scaled_height == spec.height:
+                if face_data.get("mode") == "dynamic" and face_data.get("detections"):
+                    crop_x = build_dynamic_crop_expression(face_data["detections"], geometry.scaled_width, spec.width)
+                    mode = "fill"
+                elif face_data.get("mode") == "static":
+                    crop_x = cx_to_crop_x(face_data["median_cx"], geometry.scaled_width, spec.width)
+                    mode = "fill"
+        except (MediaError, ValueError, KeyError, TypeError):
+            from app.core.observability import log_event
+            log_event("face_framing_uncertain", code="invalid_positions")
+    return render_source(video_path, output_path, spec, source_start_us=start_us, fit=mode,
+                         crop_x=crop_x, captions=captions)
+# import cv2
+# import subprocess
+# import os
+# import statistics
 
-    if result.returncode != 0:
-        raise RuntimeError(f"Crop failed:\n{result.stderr[-300:]}")
 
-    return output_path
+# # ─────────────────────────────────────────────
+# # MULTIPLE CASCADE CLASSIFIERS
+# # Frontal default + alt2 catches more angles
+# # Profile catches side-facing speakers
+# # Upper body as last resort fallback
+# # ─────────────────────────────────────────────
+
+# CASCADE_FRONTAL_DEFAULT = cv2.CascadeClassifier(
+#     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+# )
+# CASCADE_FRONTAL_ALT2 = cv2.CascadeClassifier(
+#     cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
+# )
+# CASCADE_PROFILE = cv2.CascadeClassifier(
+#     cv2.data.haarcascades + "haarcascade_profileface.xml"
+# )
+# CASCADE_UPPERBODY = cv2.CascadeClassifier(
+#     cv2.data.haarcascades + "haarcascade_upperbody.xml"
+# )
+
+
+# def get_video_dimensions(video_path: str) -> tuple:
+#     """Returns (width, height) using ffprobe."""
+#     try:
+#         result = subprocess.run([
+#             "ffprobe", "-v", "error",
+#             "-select_streams", "v:0",
+#             "-show_entries", "stream=width,height",
+#             "-of", "csv=p=0",
+#             video_path,
+#         ], capture_output=True, text=True, timeout=30)
+#         parts = result.stdout.strip().split(",")
+#         return int(parts[0]), int(parts[1])
+#     except Exception:
+#         return 1920, 1080
+
+
+# def extract_frame(video_path: str, timestamp: float, output_path: str) -> bool:
+#     """Extract a single frame at given timestamp."""
+#     command = [
+#         "ffmpeg", "-ss", str(timestamp),
+#         "-i", video_path,
+#         "-vframes", "1",
+#         "-q:v", "2",
+#         "-y", output_path,
+#     ]
+#     result = subprocess.run(command, capture_output=True, timeout=30)
+#     return os.path.exists(output_path) and os.path.getsize(output_path) > 100
+
+
+# def detect_subject_center(frame_path: str) -> dict | None:
+#     """
+#     Detects face or upper body in frame using multiple cascades.
+#     Returns center x as fraction of frame width (0.0 to 1.0).
+#     This makes it resolution-independent.
+
+#     Priority: frontal face → alt2 face → profile face → upper body → None
+#     """
+#     img = cv2.imread(frame_path)
+#     if img is None:
+#         return None
+
+#     height, width = img.shape[:2]
+#     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+#     # Enhance contrast to help detection in different lighting
+#     gray = cv2.equalizeHist(gray)
+
+#     def find_largest(cascade, scale=1.1, neighbors=4, min_size_ratio=0.05):
+#         min_dim = int(min(width, height) * min_size_ratio)
+#         detections = cascade.detectMultiScale(
+#             gray,
+#             scaleFactor=scale,
+#             minNeighbors=neighbors,
+#             minSize=(min_dim, min_dim),
+#         )
+#         if len(detections) == 0:
+#             return None
+#         largest = max(detections, key=lambda d: d[2] * d[3])
+#         x, y, w, h = largest
+#         return {
+#             "cx_fraction": (x + w / 2) / width,
+#             "cy_fraction": (y + h / 2) / height,
+#             "size_fraction": (w * h) / (width * height),
+#         }
+
+#     # Try each cascade in priority order
+#     result = (
+#         find_largest(CASCADE_FRONTAL_ALT2, scale=1.1, neighbors=5) or
+#         find_largest(CASCADE_FRONTAL_DEFAULT, scale=1.1, neighbors=4) or
+#         find_largest(CASCADE_PROFILE, scale=1.1, neighbors=4) or
+#         # Flip image for other profile direction
+#         _detect_flipped_profile(gray, width, height) or
+#         find_largest(CASCADE_UPPERBODY, scale=1.05, neighbors=3, min_size_ratio=0.1)
+#     )
+
+#     return result
+
+
+# def _detect_flipped_profile(gray, width, height):
+#     """Detect profile faces looking the other direction by flipping the image."""
+#     flipped = cv2.flip(gray, 1)
+#     detections = CASCADE_PROFILE.detectMultiScale(
+#         flipped, scaleFactor=1.1, minNeighbors=4,
+#         minSize=(int(min(width, height) * 0.05),) * 2,
+#     )
+#     if len(detections) == 0:
+#         return None
+#     largest = max(detections, key=lambda d: d[2] * d[3])
+#     x, y, w, h = largest
+#     # Un-flip the x coordinate
+#     cx_flipped = (x + w / 2) / width
+#     return {
+#         "cx_fraction":   1.0 - cx_flipped,
+#         "cy_fraction":   (y + h / 2) / height,
+#         "size_fraction": (w * h) / (width * height),
+#     }
+
+
+# def remove_outliers_median(values: list) -> float:
+#     """
+#     Returns median of values after removing top/bottom 15% outliers.
+#     Much more robust than mean for noisy face detection.
+#     """
+#     if not values:
+#         return 0.5
+#     if len(values) <= 2:
+#         return statistics.median(values)
+
+#     values_sorted = sorted(values)
+#     trim = max(1, int(len(values_sorted) * 0.15))
+#     trimmed = values_sorted[trim:-trim] if trim > 0 else values_sorted
+
+#     return statistics.median(trimmed)
+
+
+# def analyze_face_positions(video_path: str, clip_duration: float) -> dict:
+#     """
+#     Samples frames every 2 seconds across the clip.
+#     Returns face position data with confidence score.
+#     """
+#     temp_dir = os.path.dirname(os.path.abspath(video_path))
+
+#     # Sample every 2 seconds — much more reliable than 4 fixed points
+#     sample_interval = 2.0
+#     sample_times = []
+#     t = 1.0
+#     while t < clip_duration - 0.5:
+#         sample_times.append(t)
+#         t += sample_interval
+
+#     if not sample_times:
+#         sample_times = [clip_duration * 0.5]
+
+#     print(f"Face detection: sampling {len(sample_times)} frames...")
+
+#     # Collect detections with timestamps
+#     detections = []
+
+#     for i, timestamp in enumerate(sample_times):
+#         frame_path = os.path.join(temp_dir, f"_face_frame_{i}.jpg")
+#         try:
+#             if extract_frame(video_path, timestamp, frame_path):
+#                 result = detect_subject_center(frame_path)
+#                 if result:
+#                     detections.append({
+#                         "time":        timestamp,
+#                         "cx_fraction": result["cx_fraction"],
+#                         "size":        result["size_fraction"],
+#                     })
+#         except Exception as e:
+#             print(f"Frame {i} detection error: {e}")
+#         finally:
+#             if os.path.exists(frame_path):
+#                 try:
+#                     os.remove(frame_path)
+#                 except Exception:
+#                     pass
+
+#     detection_rate = len(detections) / len(sample_times) if sample_times else 0
+#     print(f"Face detection rate: {len(detections)}/{len(sample_times)} ({detection_rate:.0%})")
+
+#     if not detections or detection_rate < 0.25:
+#         print("Low detection rate — using center crop")
+#         return {"mode": "center", "detection_rate": detection_rate}
+
+#     # Get all cx fractions
+#     cx_values = [d["cx_fraction"] for d in detections]
+
+#     # Robust median position
+#     median_cx = remove_outliers_median(cx_values)
+
+#     # Check how much the face moves across the clip
+#     cx_range = max(cx_values) - min(cx_values)
+
+#     print(f"Face position: median={median_cx:.2f}, range={cx_range:.2f}, detections={len(detections)}")
+
+#     # If face moves a lot, use dynamic crop
+#     if cx_range > 0.20 and len(detections) >= 4:
+#         return {
+#             "mode":           "dynamic",
+#             "detections":     detections,
+#             "median_cx":      median_cx,
+#             "cx_range":       cx_range,
+#             "detection_rate": detection_rate,
+#         }
+
+#     return {
+#         "mode":           "static",
+#         "median_cx":      median_cx,
+#         "detection_rate": detection_rate,
+#     }
+
+
+# def cx_to_crop_x(cx_fraction: float, scaled_width: int, target_width: int) -> int:
+#     """
+#     Convert face center fraction to FFmpeg crop x offset.
+#     Adds safety margin toward center so face doesn't get clipped on movement.
+#     """
+#     face_x = cx_fraction * scaled_width
+
+#     # Bias toward center by 15% — safety margin for movement
+#     center_x    = scaled_width / 2
+#     biased_x    = face_x * 0.85 + center_x * 0.15
+
+#     crop_x = int(biased_x - target_width / 2)
+#     crop_x = max(0, min(crop_x, scaled_width - target_width))
+#     return crop_x
+
+
+# def build_dynamic_crop_expression(detections: list, scaled_width: int,
+#                                    target_width: int, scale_factor: float) -> str:
+#     """
+#     Builds a smooth FFmpeg crop x expression that follows face movement over time.
+#     Uses linear interpolation between detected positions.
+#     """
+#     # Convert to crop_x positions
+#     keyframes = []
+#     for d in sorted(detections, key=lambda x: x["time"]):
+#         cx_scaled = d["cx_fraction"] * scaled_width
+#         # Bias toward center (safety margin)
+#         center    = scaled_width / 2
+#         cx_biased = cx_scaled * 0.85 + center * 0.15
+#         crop_x    = max(0, min(int(cx_biased - target_width / 2),
+#                                scaled_width - target_width))
+#         keyframes.append({"t": d["time"], "x": crop_x})
+
+#     if len(keyframes) == 1:
+#         return str(keyframes[0]["x"])
+
+#     # Build piecewise linear interpolation expression
+#     # FFmpeg: if(lt(t, T1), lerp(x0, x1, (t-t0)/(t1-t0)), ...)
+#     def lerp_segment(t0, x0, t1, x1):
+#         dt = t1 - t0
+#         if dt <= 0:
+#             return str(x0)
+#         return f"({x0}+({x1}-{x0})*(t-{t0})/{dt})"
+
+#     # Build nested if expression
+#     expr = str(keyframes[-1]["x"])  # Default to last position
+#     for i in range(len(keyframes) - 2, -1, -1):
+#         k0 = keyframes[i]
+#         k1 = keyframes[i + 1]
+#         segment = lerp_segment(k0["t"], k0["x"], k1["t"], k1["x"])
+#         expr = f"if(between(t\\,{k0['t']}\\,{k1['t']})\\,{segment}\\,{expr})"
+
+#     return expr
+
+
+# def smart_crop_to_vertical(
+#     video_path: str,
+#     output_path: str,
+#     start_time: float,
+#     duration: float,
+# ) -> str:
+#     """
+#     Main function — smart face-aware vertical crop.
+
+#     Modes:
+#     - static:  face barely moves → single optimal crop position
+#     - dynamic: face moves a lot  → smooth following crop expression
+#     - center:  no face detected  → safe center crop
+#     """
+#     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+#     # Step 1: Extract raw clip for analysis
+#     raw_path = output_path.replace(".mp4", "_raw_nocrop.mp4")
+#     extract_command = [
+#         "ffmpeg",
+#         "-ss", str(start_time),
+#         "-i", video_path,
+#         "-t", str(duration),
+#         "-c:v", "libx264",
+#         "-preset", "ultrafast",
+#         "-crf", "28",
+#         "-pix_fmt", "yuv420p",
+#         "-c:a", "aac",
+#         "-avoid_negative_ts", "make_zero",
+#         "-y", raw_path,
+#     ]
+#     result = subprocess.run(extract_command, capture_output=True, text=True, timeout=120)
+#     if result.returncode != 0:
+#         raise RuntimeError(f"Raw extraction failed:\n{result.stderr[-300:]}")
+
+#     # Step 2: Analyze face positions
+#     face_data = analyze_face_positions(raw_path, duration)
+
+#     # Step 3: Get dimensions and calculate scale
+#     input_width, input_height = get_video_dimensions(raw_path)
+#     target_width  = 1080
+#     target_height = 1920
+#     scale_factor  = target_height / input_height
+#     scaled_width  = int(input_width * scale_factor)
+#     scaled_width  = scaled_width + (scaled_width % 2)  # Ensure even number
+
+#     # Step 4: Build crop filter based on mode
+#     mode = face_data.get("mode", "center")
+
+#     if mode == "dynamic":
+#         crop_x_expr = build_dynamic_crop_expression(
+#             face_data["detections"], scaled_width, target_width, scale_factor
+#         )
+#         # Clamp expression to valid range
+#         crop_x_expr = f"max(0\\,min({scaled_width - target_width}\\,{crop_x_expr}))"
+#         vf_filter = (
+#             f"scale={scaled_width}:{target_height},"
+#             f"crop={target_width}:{target_height}:{crop_x_expr}:0"
+#         )
+#         print(f"Dynamic crop — face follows {len(face_data['detections'])} keyframes")
+
+#     elif mode == "static":
+#         crop_x = cx_to_crop_x(face_data["median_cx"], scaled_width, target_width)
+#         vf_filter = (
+#             f"scale={scaled_width}:{target_height},"
+#             f"crop={target_width}:{target_height}:{crop_x}:0"
+#         )
+#         print(f"Static smart crop — face at {face_data['median_cx']:.2f}, crop_x={crop_x}")
+
+#     else:
+#         # Center crop fallback
+#         crop_x = (scaled_width - target_width) // 2
+#         vf_filter = (
+#             f"scale={scaled_width}:{target_height},"
+#             f"crop={target_width}:{target_height}:{crop_x}:0"
+#         )
+#         print(f"Center crop fallback — crop_x={crop_x}")
+
+#     # Step 5: Apply crop
+#     crop_command = [
+#         "ffmpeg",
+#         "-i", raw_path,
+#         "-vf", vf_filter,
+#         "-c:v", "libx264",
+#         "-preset", "fast",
+#         "-crf", "23",
+#         "-pix_fmt", "yuv420p",
+#         "-c:a", "aac",
+#         "-b:a", "128k",
+#         "-movflags", "+faststart",
+#         "-avoid_negative_ts", "make_zero",
+#         "-y", output_path,
+#     ]
+#     result = subprocess.run(crop_command, capture_output=True, text=True, timeout=300)
+
+#     # Cleanup
+#     if os.path.exists(raw_path):
+#         try:
+#             os.remove(raw_path)
+#         except Exception:
+#             pass
+
+#     if result.returncode != 0:
+#         raise RuntimeError(f"Crop failed:\n{result.stderr[-300:]}")
+
+#     return output_path
 # import cv2
 # import subprocess
 # import os

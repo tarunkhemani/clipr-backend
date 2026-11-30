@@ -1,0 +1,298 @@
+"""Render validated 1:1 timeline intervals on one rational frame/sample grid.
+
+Canonical source time is relative to the measured media origin, not the first
+packet of each stream. Video holds the first/last frame across media-only audio
+heads/tails. Audio retains its timestamps and fills uncovered intervals with
+silence. Neither -shortest nor timestamp shifting determines the edit duration.
+"""
+from fractions import Fraction
+import json
+import math
+from pathlib import Path
+
+from app.domain.base import new_id
+from app.domain.captions import TimedCaptionArea
+from app.domain.export import ExportSpec, seconds_text
+from app.domain.timeline import AudioItem, CropKeyframe, Interval, ProtectedArea, Sequence, SequenceItem
+from app.media.assets import AssetStore
+from app.media.errors import MediaError
+from app.media.framing import framing_filters, layout_mode, panel_filters, project_protected_area
+from app.media.probe import MediaStream, binary, probe_media, validate_image
+from app.media.process import run_process
+from app.media.render import render_media
+from app.media.speech_audio import measured_audio_origin
+
+EXPORT_VERSION = "ass-original-export-v4"
+
+
+def fail(code, message):
+    return MediaError(code, message, stage="export")
+
+
+def media_origin(path, media):
+    if media.start_us is not None:
+        return media.start_us
+    starts = [s.start_us for s in media.streams if s.kind in {"audio", "video"} and s.start_us is not None]
+    if starts:
+        return min(starts)
+    if media.audio:
+        return measured_audio_origin(path, media)
+    raise fail("missing_time_origin", "The source video has no measured timeline origin.")
+
+
+def _ratio(value):
+    return f"{value.numerator}/{value.denominator}"
+
+
+def _video_clock(video, offset, rate):
+    if video.time_base is None:
+        raise fail("missing_time_base", "Source video has no measured time base.")
+    denominator = math.lcm(video.time_base.denominator, offset.denominator, rate.numerator)
+    if denominator > 2_147_483_647:
+        raise fail("unsupported_time_base", "This source time base cannot represent the export grid exactly.")
+    return [f"settb=expr=1/{denominator}", f"setpts=PTS-({offset * denominator})"]
+
+
+def validate_export(path, media, spec, has_audio):
+    video, audio, rate = media.video, media.audio, spec.frame_rate.fraction()
+    if (video.width, video.height, video.codec, video.pixel_format) != (spec.width, spec.height, "h264", "yuv420p"):
+        raise fail("export_format_mismatch", "Encoded video does not match the export format.")
+    if video.rotation not in (None, 0) or video.sample_aspect_ratio != 1 or video.start_us != 0 or video.frame_rate != rate:
+        raise fail("export_video_timing", "Encoded video geometry or timestamps do not match the export.")
+    expected_duration = Fraction(spec.frame_count * 1_000_000, 1) / rate
+    if video.duration_us is None or abs(video.duration_us - expected_duration) > 2:
+        raise fail("export_video_timing", "Encoded video duration does not match its frame grid.")
+    counted = run_process([binary("ffprobe"), "-v", "error", "-threads", "2", "-select_streams", "v:0", "-count_frames",
+                          "-show_entries", "stream=nb_read_frames", "-of", "json", str(path)], timeout=600)
+    try:
+        count = int(json.loads(counted.stdout)["streams"][0]["nb_read_frames"])
+    except (ValueError, KeyError, IndexError, TypeError) as error:
+        raise fail("export_video_timing", "Encoded video frame count could not be verified.") from error
+    if count != spec.frame_count:
+        raise fail("export_video_timing", "Encoded video is missing expected timeline frames.")
+    if has_audio:
+        if not audio or (audio.codec, audio.sample_rate, audio.channels) != ("aac", spec.sample_rate, spec.channels):
+            raise fail("export_audio_format", "Encoded audio does not match the export format.")
+        # AAC priming is represented by MP4 edit lists; ffprobe's logical stream
+        # duration is checked separately from raw decoder padding (<=1023 samples).
+        if audio.start_us != 0 or audio.duration_us is None or abs(audio.duration_us - Fraction(spec.sample_count * 1_000_000, spec.sample_rate)) > 2:
+            raise fail("export_audio_timing", "Encoded audio does not cover the intended timeline.")
+    elif audio is not None:
+        raise fail("export_audio_format", "The export contains unrequested audio.")
+
+
+def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str, *, spec: ExportSpec | None = None,
+                    captions=None, fit="contain", loop_asset_ids=(), image_asset_ids=(), crop_x=None,
+                    caption_exclusions=(), caption_canvas=None, cancel=None, progress=None, capture_ass=None):
+    sequence = Sequence.model_validate(sequence.model_dump())
+    spec = ExportSpec.model_validate((spec or ExportSpec.from_sequence(sequence)).model_dump())
+    if (sequence.width, sequence.height, sequence.frame_rate.fraction(), sequence.duration_us) != (
+            spec.width, spec.height, spec.frame_rate.fraction(), spec.duration_us):
+        raise fail("export_spec_mismatch", "Export dimensions, rate and duration must match the sequence.")
+    if Path(output_path).suffix.lower() != ".mp4":
+        raise fail("unsupported_export", "Choose an MP4 export.")
+    default_mode = layout_mode(fit)
+    if len(sequence.items) > 64 or len(sequence.audio) > 64:
+        raise fail("export_track_limit", "This export exceeds the supported number of media intervals.")
+    if any(i.transition_in_us for i in sequence.items):
+        raise fail("unsupported_edit", "Transitions require the transition renderer.")
+    if crop_x is not None and (len(sequence.items) != 1 or sequence.items[0].intentional_black):
+        raise fail("invalid_framing", "A legacy crop position requires one source item.")
+    if sequence.captions_required and captions is None:
+        raise fail("missing_captions", "The required caption track is missing.")
+    if captions is not None and captions.duration_us != spec.duration_us:
+        raise fail("caption_duration_mismatch", "Caption and export timelines must match.")
+    if captions is not None:
+        caption_exclusions = list(caption_exclusions)
+        for item in sequence.items:
+            for panel in item.panels:
+                reserved = TimedCaptionArea(timeline=item.timeline, area=panel.destination)
+                if reserved not in caption_exclusions:
+                    caption_exclusions.append(reserved)
+    rate = spec.frame_rate.fraction()
+    args, filters, inputs, video_labels, audio_labels = [], [], [], [], []
+    input_index = 0
+    probes = {}
+
+    def source(asset_id, kind, interval, loop=False):
+        nonlocal input_index
+        if asset_id not in paths:
+            raise fail("export_asset_missing", "An export source is missing.")
+        path = str(paths[asset_id])
+        if path not in probes:
+            probes[path] = probe_media(path)
+        media = probes[path].require(kind)
+        if interval.end_us > media.duration_us and not loop:
+            raise fail("export_source_bounds", "An edit interval lies outside its source media.")
+        index = input_index
+        input_index += 1
+        if loop:
+            args.extend(["-stream_loop", "-1"])
+        if media.video:
+            args.extend(["-noautorotate", f"-display_rotation:{media.video.index}", "0"])
+        args.extend(["-i", path])
+        inputs.append(path)
+        return index, media, media_origin(path, media)
+
+    for item in sequence.items:
+        first, end = (spec.frame_boundary(t) for t in (item.timeline.start_us, item.timeline.end_us))
+        count = end - first
+        if not count:
+            raise fail("edit_shorter_than_frame", "An edit contains no output frame. Extend it or increase the frame rate.")
+        label = f"v{len(video_labels)}"
+        if item.intentional_black:
+            filters.append(f"color=c=black:s={spec.width}x{spec.height}:r={_ratio(rate)},trim=end_frame={count}[{label}]")
+        else:
+            if item.asset_id in image_asset_ids:
+                if item.source is not None:
+                    raise fail("image_time", "Still images have sequence time, not source time.")
+                if item.asset_id not in paths:
+                    raise fail("export_asset_missing", "An export source is missing.")
+                path = str(paths[item.asset_id])
+                width, height = validate_image(path)
+                video = MediaStream(index=0, kind="video", codec=None, duration_us=None, start_us=0,
+                                    width=width, height=height, rotation=0, sample_aspect_ratio=Fraction(1))
+                index, input_index = input_index, input_index + 1
+                args.extend(["-loop", "1", "-framerate", _ratio(rate), "-i", path])
+                inputs.append(path)
+                chain = [f"trim=end_frame={count}", f"settb=expr=1/{rate.numerator}", f"setpts=N*{rate.denominator}"]
+            else:
+                if item.source is None:
+                    raise fail("missing_source_interval", "An export item needs explicit source bounds.")
+                index, media, origin = source(item.asset_id, "video", item.source, item.asset_id in loop_asset_ids)
+                video = media.video
+                # Offset the source to the exact first eligible global frame.
+                # Separately rounding scene durations would accumulate frames.
+                offset = Fraction(origin + item.source.start_us - item.timeline.start_us, 1_000_000) + Fraction(first, 1) / rate
+                chain = _video_clock(video, offset, rate)
+                chain += [f"tpad=stop_mode=clone:stop_duration={seconds_text(item.source.end_us)}",
+                          f"fps=fps={_ratio(rate)}:start_time=0:round=up:eof_action=pass", f"trim=end_frame={count}",
+                          f"settb=expr=1/{rate.numerator}", f"setpts=N*{rate.denominator}"]
+            phase = Fraction(first, 1) / rate - Fraction(item.timeline.start_us, 1_000_000)
+            mode = item.framing or ("manual" if item.crop else default_mode)
+            if mode == "panels":
+                if crop_x is not None:
+                    raise fail("invalid_framing", "Synchronized panels use their saved source crops.")
+                timed_label = f"{label}_timed"
+                filters.append(f"[{index}:{video.index}]" + ",".join(chain) + f"[{timed_label}]")
+                filters.extend(panel_filters(video, spec, item.panels, timed_label, label, phase=phase))
+            else:
+                chain += framing_filters(video, spec, mode, crop=item.crop, crop_x=crop_x, phase=phase)
+                filters.append(f"[{index}:{video.index}]" + ",".join(chain) + f"[{label}]")
+        video_labels.append(f"[{label}]")
+    join = "".join(video_labels) + (f"concat=n={len(video_labels)}:v=1:a=0," if len(video_labels) > 1 else "")
+    # JPEG/RGB stills can carry full-range colour into H.264 even when the
+    # encoder requests yuv420p. Convert sample values and signal limited range.
+    filters.append(join + f"settb=expr=1/{rate.numerator},setpts=N*{rate.denominator},"
+                   "scale=iw:ih:in_range=auto:out_range=tv,format=yuv420p,setparams=range=limited[picture]")
+
+    layout = "mono" if spec.channels == 1 else "stereo"
+    for item in sequence.audio:
+        first, end = (spec.sample_boundary(t) for t in (item.timeline.start_us, item.timeline.end_us))
+        if first == end:
+            raise fail("edit_shorter_than_sample", "An audio edit contains no output sample.")
+        index, media, origin = source(item.asset_id, "audio", item.source)
+        offset = Fraction(origin + item.source.start_us - item.timeline.start_us, 1_000_000) + Fraction(first, spec.sample_rate)
+        label = f"a{len(audio_labels)}"
+        chain = [f"asetpts=PTS-({_ratio(offset)})/TB", f"aresample={spec.sample_rate}:async=1:first_pts=0",
+                 f"aformat=sample_fmts=fltp:channel_layouts={layout}", f"atrim=end_sample={end - first}",
+                 f"asetpts=N/{spec.sample_rate}/TB", f"volume={item.gain}", f"adelay={first}S:all=1"]
+        filters.append(f"[{index}:{media.audio.index}]" + ",".join(chain) + f"[{label}]")
+        audio_labels.append(f"[{label}]")
+    if audio_labels:
+        filters.append(f"anullsrc=r={spec.sample_rate}:cl={layout},atrim=end_sample={spec.sample_count}[silence]")
+        filters.append("[silence]" + "".join(audio_labels) + f"amix=inputs={len(audio_labels) + 1}:duration=first:normalize=0,"
+                       f"atrim=end_sample={spec.sample_count},asetpts=N/{spec.sample_rate}/TB[audio]")
+
+    with AssetStore().attempt() as attempt:
+        if captions is not None:
+            from app.media.framing_regions import project_sequence_regions
+            videos = {item.asset_id: probes[str(paths[item.asset_id])].video for item in sequence.items if item.protected_regions}
+            caption_exclusions.extend(project_sequence_regions(sequence, spec, videos, captions))
+            from app.core.settings import get_settings
+            from app.media.ass_captions import _filter_value, render_ass
+            subtitle = Path(attempt.path(".ass"))
+            width, height = caption_canvas or (spec.width, spec.height)
+            subtitle.write_text(render_ass(captions, width, height, exclusions=caption_exclusions), encoding="utf-8")
+            filters.append(f"[picture]ass=filename={_filter_value(subtitle)}:fontsdir={_filter_value(get_settings().font_path.parent)}:shaping=complex[captioned]")
+        # A script avoids command-line size limits for multi-item Windows exports.
+        graph = Path(attempt.path(".txt"))
+        graph.write_text(";\n".join(filters), encoding="utf-8")
+        options = ["-copyts", *args, "-filter_complex_script", str(graph), "-map", "[captioned]" if captions is not None else "[picture]",
+                   "-c:v", "libx264", "-preset", spec.preset, "-crf", str(spec.crf), "-pix_fmt", spec.pixel_format,
+                   "-fps_mode:v", "passthrough", "-enc_time_base:v", f"1/{rate.numerator}", "-video_track_timescale", str(rate.numerator)]
+        if audio_labels:
+            options += ["-map", "[audio]", "-c:a", "aac", "-ar", str(spec.sample_rate), "-ac", str(spec.channels), "-b:a", "128k"]
+        else:
+            options += ["-an"]
+        options += ["-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart",
+                    "-movie_timescale", str(spec.movie_timescale), "-avoid_negative_ts", "disabled"]
+        result = render_media(options, output_path, inputs=inputs, required=("video", "audio") if audio_labels else ("video",),
+                            timeout=600, cancel=cancel, progress=progress,
+                            validate=lambda path, media: validate_export(path, media, spec, bool(audio_labels)))
+        if capture_ass is not None and captions is not None:
+            capture_ass(subtitle.read_bytes())
+        from app.media.render_capture import record_render
+        record_render(output_path, sequence, paths, spec, captions=captions, fit=fit,
+            loop_asset_ids=loop_asset_ids, image_asset_ids=image_asset_ids, crop_x=crop_x, caption_exclusions=caption_exclusions)
+        return result
+
+
+def source_spec(media, duration_us, *, max_side=2048, **encoding):
+    """Square-pixel display canvas for a source-sized intermediate or caption pass."""
+    video = media.require("video").video
+    width = Fraction(video.width) * (video.sample_aspect_ratio or 1)
+    height = Fraction(video.height)
+    if (video.rotation or 0) % 180:
+        width, height = height, width
+    scale = min(Fraction(1), Fraction(max_side) / max(width, height))
+    def even(value):
+        return max(16, 2 * math.ceil(value * scale / 2))
+    return ExportSpec(width=even(width), height=even(height), duration_us=duration_us, **encoding)
+
+
+def render_source(video_path, output_path, spec: ExportSpec, *, source_start_us=0, audio_path=None,
+                  audio_start_us=0, original_audio=True, loop=False, fit="contain", crop_x=None, framing=None,
+                  crop=(), captions=None, cancel=None, shot_layouts=()):
+    """Compatibility adapter; all time and stream decisions become a sequence."""
+    video_id, audio_id = new_id(), new_id()
+    span = Interval(start_us=0, end_us=spec.duration_us)
+    source_span = Interval(start_us=source_start_us, end_us=source_start_us + spec.duration_us)
+    exclusions = []
+    protects_captions = captions is not None and any(layout.get("caption_regions") for layout in shot_layouts)
+    media = probe_media(video_path) if protects_captions or (original_audio and audio_path is None) else None
+    if shot_layouts:
+        items = []
+        for layout in shot_layouts:
+            source = Interval.model_validate(layout["source"])
+            timeline = Interval(start_us=source.start_us - source_start_us, end_us=source.end_us - source_start_us)
+            item = SequenceItem(id=new_id(), asset_id=video_id, source=source, timeline=timeline,
+                                framing=layout["framing"], crop=layout["crop"], panels=layout.get("panels", []),
+                                framing_review=layout.get("review"))
+            items.append(item)
+            if protects_captions:
+                for region in layout.get("caption_regions", ()):
+                    bounds = Interval.model_validate(region["source"])
+                    interval = Interval(start_us=item.source_to_sequence_us(bounds.start_us),
+                                        end_us=item.source_to_sequence_us(bounds.end_us))
+                    box = ProtectedArea.model_validate(region["box"])
+                    if item.panels:
+                        panel = item.panels[region["panel"]]
+                        area = project_protected_area(media.require("video").video, spec, "manual",
+                            [CropKeyframe(time_us=0, **panel.crop.model_dump())], box, destination=panel.destination)
+                    else:
+                        area = project_protected_area(media.require("video").video, spec, item.framing, item.crop, box)
+                    exclusions.append(TimedCaptionArea(timeline=interval, area=area))
+    else:
+        items = [SequenceItem(id=new_id(), asset_id=video_id, source=source_span, timeline=span, framing=framing, crop=list(crop))]
+    paths, audio = {video_id: str(video_path)}, []
+    if audio_path is not None:
+        paths[audio_id] = str(audio_path)
+        audio_span = Interval(start_us=audio_start_us, end_us=audio_start_us + spec.duration_us)
+        audio = [AudioItem(id=new_id(), asset_id=audio_id, source=audio_span, timeline=span, role="narration")]
+    elif original_audio and media.audio:
+        audio = [AudioItem(id=new_id(), asset_id=video_id, source=source_span, timeline=span, role="original")]
+    sequence = Sequence(id=new_id(), width=spec.width, height=spec.height, frame_rate=spec.frame_rate,
+                        duration_us=spec.duration_us, items=items, audio=audio)
+    return render_sequence(sequence, paths, output_path, spec=spec, fit=fit, crop_x=crop_x, captions=captions,
+                           caption_exclusions=exclusions, loop_asset_ids={video_id} if loop else (), cancel=cancel)

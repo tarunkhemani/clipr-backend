@@ -1,11 +1,8 @@
 import os
 import re
-from google import genai
-from google.genai import types
-from dotenv import load_dotenv
+from app.providers.text_generation import generate_text
+from app.providers.model_output import script_text, validated_generate
 
-load_dotenv()
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 # ─────────────────────────────────────────────────────────────
 # TEMPLATE PROMPTS — Each tuned for maximum engagement
@@ -114,18 +111,13 @@ def generate_script(template: str, topic: str) -> str:
 
     prompt = TEMPLATES[template].format(topic=topic)
 
-    response = client.models.generate_content(
-        model="gemini-3.1-flash-lite-preview",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.8,   # Higher = more creative scripts
-            max_output_tokens=500,
-        ),
-    )
+    def generate(contents):
+        return generate_text(contents, temperature=0.8, max_tokens=500)
+    return validated_generate(generate, prompt=prompt, stage="script", validate=lambda raw: script_text(raw, clean_script))
 
-    script = response.text.strip()
 
-    # Clean up any accidental markdown or stage directions
+def clean_script(script):
+    # The existing formatting policy is retained; spoken-text review is P11.
     script = re.sub(r'\*\*.*?\*\*', '', script)        # Remove **bold**
     script = re.sub(r'\*.*?\*', '', script)             # Remove *italic*
     script = re.sub(r'#.*?\n', '', script)              # Remove # headers

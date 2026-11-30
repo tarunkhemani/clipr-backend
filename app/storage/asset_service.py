@@ -1,0 +1,262 @@
+"""Validated import/publication and database-only artifact resolution."""
+import hashlib
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+import sqlalchemy as sa
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.domain.base import new_id, utc_now
+from app.domain.records import Asset, MediaMetadata, Provenance
+from app.media.probe import probe_media, validate_image, validate_media
+from app.media.import_limits import ImportLimits
+from app.storage.repository import StoreError
+from app.storage import tables as t
+from app.storage.resource_service import bounded_operation
+
+MAX_IMPORT_BYTES = 512 * 1024 * 1024
+VALIDATOR_VERSION = "probe-decode-sha256-v1"
+FRAME_MAP_VALIDATOR_VERSION = "frame-map-schema-sha256-v1"
+RAW_SPEECH_VALIDATOR_VERSION = "provider-body-sha256-v1"
+PLAYBACK_VALIDATOR_VERSION = "playback-schema-sha256-v1"
+SHOT_MAP_VALIDATOR_VERSION = "shot-map-schema-sha256-v1"
+CAPTION_SIDECAR_VALIDATOR_VERSION = "caption-sidecar-sha256-v1"
+ASSET_VALIDATORS = {VALIDATOR_VERSION, FRAME_MAP_VALIDATOR_VERSION, RAW_SPEECH_VALIDATOR_VERSION,
+                    PLAYBACK_VALIDATOR_VERSION, SHOT_MAP_VALIDATOR_VERSION, CAPTION_SIDECAR_VALIDATOR_VERSION}
+IMPORT_FORMATS = ("mov", "matroska", "avi", "mp3", "wav", "flac", "ogg", "aac")
+
+
+@dataclass(frozen=True)
+class PreparedImport:
+    temporary: Path
+    asset: Asset
+    suffix: str
+    limits: ImportLimits
+    started: float
+
+
+def sha256_file(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def inspect_asset(path, *, image=False, require_audio=False, limits=None, started=None):
+    if image:
+        from PIL import Image
+        width, height = validate_image(path)
+        with Image.open(path) as decoded:
+            media_type = Image.MIME.get(decoded.format, "application/octet-stream")
+        return MediaMetadata(kind="image", width=width, height=height), media_type
+    required = ("video", "audio") if require_audio else ()
+    if limits:
+        probe = probe_media(path, required=required, allowed_formats=IMPORT_FORMATS, timeout=min(30, limits.remaining(started)))
+        limits.check_duration(probe.duration_us)
+        if any(s.width and s.width * s.height > 33_554_432 for s in probe.streams):
+            raise StoreError("import_dimensions", "Import exceeds the supported 8K image area.", 413)
+        validate_media(path, required=required, allowed_formats=IMPORT_FORMATS, metadata=probe, timeout=limits.remaining(started))
+    else:
+        probe = validate_media(path, required=required)
+    video = probe.video
+    if not video and not probe.audio:
+        raise StoreError("unsupported_media", "Import a video, image or audio file.")
+
+    def ratio(value):
+        return {"numerator": value.numerator, "denominator": value.denominator} if value else None
+
+    streams = []
+    for stream in probe.streams:
+        record = asdict(stream)
+        for key in ("sample_aspect_ratio", "frame_rate", "nominal_frame_rate", "time_base"):
+            record[key] = ratio(record[key])
+        streams.append(record)
+
+    metadata = MediaMetadata(kind="video" if video else "audio", duration_us=probe.duration_us,
+        width=video.width if video else None, height=video.height if video else None,
+        frame_rate=ratio(video.frame_rate) if video else None, sample_aspect_ratio=ratio(video.sample_aspect_ratio) if video else None,
+        rotation=video.rotation if video else None, has_audio=probe.audio is not None, format_name=probe.format_name, start_us=probe.start_us, streams=streams)
+    formats = set(probe.format_name.split(","))
+    if "mp4" in formats:
+        media_type = "video/mp4" if video else "audio/mp4"
+    elif "matroska" in formats:
+        media_type = "video/x-matroska" if video else "audio/x-matroska"
+    elif "wav" in formats:
+        media_type = "audio/wav"
+    elif "mp3" in formats:
+        media_type = "audio/mpeg"
+    else:
+        media_type = "application/octet-stream"
+    return metadata, media_type
+
+
+def inspect_import(path, limits, started):
+    """Only content selects the decoder; extension/MIME never select a format."""
+    from PIL import Image, UnidentifiedImageError
+    try:
+        with Image.open(path) as decoded:
+            image_format = decoded.format
+            if decoded.width * decoded.height > 33_554_432:
+                raise StoreError("import_dimensions", "Import exceeds the supported 8K image area.", 413)
+    except UnidentifiedImageError:
+        image_format = None
+    except (OSError, Image.DecompressionBombError) as error:
+        raise StoreError("invalid_image", "The image could not be decoded.") from error
+    if image_format:
+        if image_format not in {"PNG", "JPEG", "WEBP"}:
+            raise StoreError("unsupported_media", "Supported image formats are PNG, JPEG and WebP.")
+        metadata, media_type = inspect_asset(path, image=True)
+        suffix = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}[image_format]
+    else:
+        metadata, media_type = inspect_asset(path, limits=limits, started=started)
+        formats = set(metadata.format_name.split(","))
+        suffix = next((extension for kind, extension in (("mp4", ".mp4"), ("matroska", ".mkv"),
+            ("avi", ".avi"), ("mp3", ".mp3"), ("wav", ".wav"), ("flac", ".flac"), ("ogg", ".ogg"), ("aac", ".aac")) if kind in formats), None)
+        if suffix is None:
+            raise StoreError("unsupported_media", "Choose a supported video, audio or image file.")
+        if "matroska" in formats:
+            with open(path, "rb") as source:
+                header = source.read(4096)
+            if b"\x42\x82\x84webm" in header:
+                suffix = ".webm"
+                media_type = "video/webm" if metadata.kind == "video" else "audio/webm"
+    limits.remaining(started)
+    return metadata, media_type, suffix
+
+
+class AssetService:
+    def __init__(self, repository):
+        self.repository, self.store = repository, repository.store
+
+    def _record(self, path, metadata, media_type, provenance, *, validator_version=VALIDATOR_VERSION):
+        now = utc_now()
+        return Asset(id=new_id(), sha256=sha256_file(path), size_bytes=Path(path).stat().st_size,
+                     metadata=metadata, media_type=media_type, provenance=provenance, created_at=now,
+                     validated_at=now, validator_version=validator_version,
+                     retain_original=provenance.origin != "derived")
+
+    @bounded_operation("import", resource="import", busy_code="imports_busy")
+    def import_stream(self, stream, filename=None):
+        limits, started = ImportLimits.configured(), time.monotonic()
+        with self.store.attempt() as attempt:
+            temporary = attempt.path(".bin")
+            size = 0
+            with open(temporary, "xb") as output:
+                while chunk := stream.read(1024 * 1024):
+                    size += len(chunk)
+                    limits.check_bytes(size)
+                    limits.check_disk(attempt.directory, len(chunk))
+                    limits.remaining(started)
+                    output.write(chunk)
+            return self.import_owned(attempt, temporary, filename, limits=limits, started=started)
+
+    @bounded_operation("import")
+    def import_source_path(self, path):
+        """Compatibility path import: reuse byte-identical, validated originals."""
+        path = Path(path)
+        ImportLimits.configured().check_bytes(path.stat().st_size)
+        existing = self.repository.find_source_asset(sha256_file(path))
+        if existing:
+            return self.resolve(existing.id)[0]
+        with path.open("rb") as stream:
+            return self.import_stream(stream, path.name)
+
+    @bounded_operation("import", resource="import", busy_code="imports_busy")
+    def import_owned(self, attempt, temporary, filename=None, *, limits=None, started=None, provenance=None, require_video=False):
+        prepared = self.prepare_import(attempt, temporary, filename, limits=limits, started=started,
+                                       provenance=provenance, require_video=require_video)
+        return self.publish_import(attempt, prepared)
+
+    def prepare_import(self, attempt, temporary, filename=None, *, limits=None, started=None, provenance=None, require_video=False):
+        limits, started = limits or ImportLimits.configured(), started if started is not None else time.monotonic()
+        temporary = attempt.owned(temporary)
+        limits.check_bytes(temporary.stat().st_size)
+        if not temporary.stat().st_size:
+            raise StoreError("empty_upload", "The uploaded file is empty.")
+        metadata, media_type, suffix = inspect_import(temporary, limits, started)
+        if require_video and metadata.kind != "video":
+            raise StoreError("no_video", "Choose a file containing a video stream.")
+        name = filename.replace("\\", "/").rsplit("/", 1)[-1][:255] if filename else None
+        asset = self._record(temporary, metadata, media_type, provenance or Provenance(origin="upload", original_name=name))
+        return PreparedImport(temporary, asset, suffix, limits, started)
+
+    def publish_import(self, attempt, prepared, *, connection=None):
+        temporary, asset, limits, started = prepared.temporary, prepared.asset, prepared.limits, prepared.started
+        destination = self.import_destination(prepared)
+        def validate(path):
+            if sha256_file(path) != asset.sha256:
+                raise StoreError("asset_changed", "Import changed during validation.", 409)
+            limits.remaining(started)
+        self.store.publish(attempt, temporary, destination, validate=validate)
+        try:
+            return self.repository.register_asset(asset, destination, connection=connection)
+        except BaseException:
+            self.discard_unregistered_import(prepared)
+            raise
+
+    def import_destination(self, prepared):
+        return self.store.check(self.store.root / "uploads" / f"{prepared.asset.id}{prepared.suffix}")
+
+    def discard_unregistered_import(self, prepared):
+        """An error is not proof of rollback: a committed source must survive."""
+        destination = self.import_destination(prepared)
+        try:
+            with self.repository.engine.connect() as connection:
+                registered = connection.execute(sa.select(t.assets.c.id).where(t.assets.c.id == prepared.asset.id)).first()
+            if registered is not None:
+                return False
+            destination.unlink(missing_ok=True)
+            return True
+        except (SQLAlchemyError, OSError):
+            # Unknown commit/cleanup outcome: preserve the owned file for
+            # recovery and later reference-aware retention, never guess.
+            return False
+
+    def register_legacy_output(self, path, kind, legacy_id, item=0):
+        from app.media.assets import safe_id
+        safe_id(legacy_id)
+        if kind not in {"clip", "short"} or not isinstance(item, int) or (kind == "clip" and not 1 <= item <= 1000) or (kind == "short" and item != 0):
+            raise StoreError("invalid_alias", "Invalid legacy artifact reference.")
+        path = self.store.check(path)
+        metadata, media_type = inspect_asset(path, require_audio=kind == "short")
+        if metadata.kind != "video":
+            raise StoreError("invalid_export", "Legacy outputs must be videos.")
+        record = self._record(path, metadata, media_type, Provenance(origin="legacy_output"))
+        return self.repository.register_asset(record, path, alias=(kind, legacy_id, item))
+
+    @bounded_operation("youtube_import", resource="import", busy_code="imports_busy")
+    def import_youtube(self, youtube_url):
+        from app.media.youtube import download_with_retry
+        limits, started = ImportLimits.configured(), time.monotonic()
+        with self.store.attempt() as attempt:
+            path, info, canonical = download_with_retry(attempt, youtube_url, limits=limits, started=started)
+            return self.import_owned(attempt, path, limits=limits, started=started, require_video=True,
+                provenance=Provenance(origin="provider", provider="youtube", source_identity=canonical))
+
+    def resolve(self, asset_id, *, connection=None):
+        if connection is None:
+            asset, path = self.repository.asset_path(asset_id)
+        else:
+            asset, key = self.repository._asset(connection, asset_id)
+            from app.storage.retention_service import assert_available
+            assert_available(self.repository, connection, asset_id)
+            path = self.repository._path(key)
+            if not path.is_file():
+                raise StoreError("asset_missing", "The stored asset is missing. Reimport the original.", 404)
+        if asset.validator_version not in ASSET_VALIDATORS or path.stat().st_size != asset.size_bytes or sha256_file(path) != asset.sha256:
+            raise StoreError("asset_changed", "The artifact no longer matches its validated bytes. Reimport it.", 409)
+        return asset, self.store.check(path)
+
+    def discard_unregistered_asset(self, asset, path):
+        """A lost commit acknowledgement cannot authorize deleting a checkpoint."""
+        path = self.store.check(path)
+        if path.stem != asset.id or path.parent.name not in {"uploads", "downloads", "clips", "shorts"}:
+            raise StoreError("unowned_temporary_path", "Only this newly generated artifact can be discarded.")
+        try:
+            with self.repository.engine.connect() as connection:
+                registered = connection.execute(sa.select(t.assets.c.id).where(
+                    sa.or_(t.assets.c.id == asset.id, t.assets.c.storage_key == path.relative_to(self.store.root).as_posix()))).first()
+        except SQLAlchemyError:
+            return False  # Unknown commit/storage outcomes preserve the owned file.
+        if registered:
+            return False
+        path.unlink(missing_ok=True)
+        return True

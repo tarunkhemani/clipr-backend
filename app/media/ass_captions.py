@@ -1,0 +1,215 @@
+"""ASS/libass captions painted on the final canvas; no intermediate overlay video."""
+from dataclasses import dataclass
+import math
+from pathlib import Path
+import re
+
+from PIL import ImageFont
+
+from app.core.settings import get_settings
+from app.domain.captions import CaptionGroup, CaptionTrack
+from app.media.assets import AssetStore
+from app.media.errors import MediaError
+from app.media.probe import probe_media
+from app.media.render import render_media
+
+RENDERER_VERSION = "ass-export-v2"
+
+
+def caption_font(size: int):
+    try:
+        return ImageFont.truetype(str(get_settings().font_path), size)
+    except OSError as exc:
+        raise MediaError("caption_font_unavailable", "The configured caption font is unavailable.", stage="captions") from exc
+
+
+def _check_glyphs(font, text):
+    missing = font.getmask("\U0010ffff")
+    sentinel = (missing.size, bytes(missing))
+    for char in set(text):
+        if char.isspace():
+            continue
+        mask = font.getmask(char)
+        if ord(char) < 32 or (mask.size, bytes(mask)) == sentinel:
+            raise MediaError("caption_glyph_unavailable", "The caption font does not support some characters. Choose a supported font or correct the text.", stage="captions")
+
+
+def _color(rgb):
+    return f"&H{rgb[5:7]}{rgb[3:5]}{rgb[1:3]}&"
+
+
+def _text(text):
+    # A zero-width word-joiner prevents literal backslashes becoming ASS commands.
+    return text.replace("\\", "\\\u2060").replace("{", "\\{").replace("}", "\\}")
+
+
+def _stamp(ticks: int):
+    seconds, fraction = divmod(ticks, 100)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:d}:{minutes:02d}:{seconds:02d}.{fraction:02d}"
+
+
+def _ticks(us):
+    # Absolute ceil, never cumulative rounding: no caption starts before its time.
+    return (us + 9_999) // 10_000
+
+
+@dataclass(frozen=True)
+class Layout:
+    lines: tuple[tuple[int, ...], ...]
+    x: int
+    y: int
+    width: int
+    height: int
+    font_size: int
+    stroke: float
+
+
+def layout_group(group: CaptionGroup, track: CaptionTrack, width: int, height: int, *, timed_areas=()) -> Layout:
+    style, scale = track.style, width / 1080
+    size = max(1, round(style.size * scale))
+    font = caption_font(size)
+    _check_glyphs(font, group.text)
+    padding = math.ceil((style.padding + style.stroke_width) * scale)
+    margin = math.ceil(style.margin_x * scale)
+    available = width - 2 * (margin + padding)
+    tokens = [w.text for w in group.words] if group.words else group.text.split()
+    lines, line = [], []
+    for index, token in enumerate(tokens):
+        candidate = " ".join(tokens[i] for i in [*line, index])
+        if line and (len(candidate) > style.chars_per_line or font.getlength(candidate) > available):
+            lines.append(tuple(line))
+            line = []
+        if font.getlength(token) > available:
+            raise MediaError("caption_layout_overflow", "A caption word is too wide for the safe area. Reduce the font size or adjust the text.", stage="captions")
+        line.append(index)
+    if line:
+        lines.append(tuple(line))
+    if len(lines) > style.max_lines or not lines:
+        raise MediaError("caption_layout_overflow", "The caption needs more lines than allowed. Reduce the font size or revise the grouping.", stage="captions")
+    ascent, descent = font.getmetrics()
+    box_h = (ascent + descent) * len(lines) + 2 * padding
+    box_w = math.ceil(max(font.getlength(" ".join(tokens[i] for i in row)) for row in lines)) + 2 * padding
+    x = (width - box_w) // 2
+    top, bottom = math.ceil(style.margin_top * scale), height - math.ceil(style.margin_bottom * scale)
+    preferred = {"top": top, "center": (height - box_h) // 2, "bottom": bottom - box_h}[style.position]
+    rectangles = [(r.x * width, r.y * height, (r.x + r.width) * width, (r.y + r.height) * height)
+                  for r in (*track.protected_areas, *timed_areas)]
+    candidates = [preferred, top, bottom - box_h]
+    for left, upper, right, lower in rectangles:
+        candidates.extend([math.floor(upper - box_h), math.ceil(lower)])
+
+    def fits(y):
+        return top <= y and y + box_h <= bottom and all(
+            x + box_w <= left or x >= right or y + box_h <= upper or y >= lower
+            for left, upper, right, lower in rectangles)
+
+    choices = sorted((y for y in candidates if fits(y)), key=lambda y: (abs(y - preferred), y))
+    if not choices or available <= 0:
+        if timed_areas:
+            raise MediaError("caption_safe_area_unavailable", "No safe caption band fits across this cue and the protected regions. Review the shot framing or caption position.", stage="captions")
+        raise MediaError("caption_safe_area_unavailable", "No caption position fits outside the protected areas.", stage="captions")
+    return Layout(tuple(lines), x, choices[0], box_w, box_h, size, style.stroke_width * scale)
+
+
+def render_ass(track: CaptionTrack, width: int, height: int, *, exclusions=()) -> str:
+    if type(width) is not int or type(height) is not int or not 16 <= width <= 8192 or not 16 <= height <= 8192:
+        raise MediaError("invalid_caption_canvas", "Caption canvas dimensions are unsupported.", stage="captions")
+    track = CaptionTrack.model_validate(track.model_dump())
+    family = caption_font(24).getname()[0]
+    if re.search(r"[,\r\n{}\\]", family):
+        raise MediaError("caption_font_unavailable", "The configured font name is unsupported.", stage="captions")
+    style = track.style
+    lines = ["[Script Info]", "ScriptType: v4.00+", f"; Clipr {RENDERER_VERSION}; timestamps quantized upward to 10 ms",
+        f"PlayResX: {width}", f"PlayResY: {height}", "ScaledBorderAndShadow: yes", "WrapStyle: 2",
+        "", "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Default,{family},72,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,3,0,5,0,0,0,1",
+        "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+
+    def event(layer, start, end, text):
+        if end > start:
+            lines.append(f"Dialogue: {layer},{_stamp(start)},{_stamp(end)},Default,,0,0,0,,{text}")
+
+    for group in track.groups:
+        start, end = _ticks(group.timeline.start_us), _ticks(group.timeline.end_us)
+        # Keep one position through the whole cue, including across shot cuts.
+        areas = [exclusion.area for exclusion in exclusions
+                 if exclusion.timeline.start_us < end * 10_000 and start * 10_000 < exclusion.timeline.end_us]
+        layout = layout_group(group, track, width, height, timed_areas=areas)
+        if any(_ticks(w.timeline.start_us) == _ticks(w.timeline.end_us) for w in group.words):
+            raise MediaError("caption_timing_too_short", "A word is shorter than the ASS timing precision. Review its timing.", stage="captions")
+        if start == end:
+            raise MediaError("caption_timing_too_short", "A caption is shorter than the ASS timing precision. Review its timing.", stage="captions")
+        x, y, w, h = layout.x, layout.y, layout.width, layout.height
+        if style.background_opacity:
+            alpha = round((1 - style.background_opacity) * 255)
+            box = (f"{{\\an7\\pos({x},{y})\\bord0\\shad0\\1c{_color(style.background_color)}"
+                   f"\\1a&H{alpha:02X}&\\p1}}m 0 0 l {w} 0 l {w} {h} l 0 {h}{{\\p0}}")
+            event(0, start, end, box)
+        tokens = [word.text for word in group.words] if group.words else group.text.split()
+        boundaries = sorted({start, end, *(_ticks(t) for word in group.words for t in (word.timeline.start_us, word.timeline.end_us))})
+        for left, right in zip(boundaries, boundaries[1:]):
+            rows = []
+            for row in layout.lines:
+                pieces = []
+                for index in row:
+                    active = bool(group.words) and _ticks(group.words[index].timeline.start_us) <= left < _ticks(group.words[index].timeline.end_us)
+                    color = style.highlight_color if active else style.color
+                    pieces.append(f"{{\\1c{_color(color)}}}" + _text(tokens[index]))
+                rows.append(" ".join(pieces))
+            text = (f"{{\\an5\\pos({x + w / 2:g},{y + h / 2:g})\\fs{layout.font_size}"
+                    f"\\bord{layout.stroke:g}\\3c{_color(style.stroke_color)}\\shad0\\q2}}" + r"\N".join(rows))
+            event(1, left, right, text)
+    return "\n".join(lines) + "\n"
+
+
+def render_srt(track: CaptionTrack) -> str:
+    def stamp(us):
+        milliseconds = (us + 999) // 1000
+        seconds, ms = divmod(milliseconds, 1000)
+        minutes, seconds = divmod(seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d},{ms:03d}"
+    return "\n\n".join(f"{i}\n{stamp(g.timeline.start_us)} --> {stamp(g.timeline.end_us)}\n{g.text}"
+                       for i, g in enumerate(track.groups, 1)) + "\n"
+
+
+def export_sidecar(track: CaptionTrack, output_path: str, *, width=1080, height=1920) -> str:
+    suffix = Path(output_path).suffix.lower()
+    if suffix not in {".ass", ".srt"}:
+        raise MediaError("invalid_caption_format", "Choose ASS or SRT captions.", stage="captions")
+    data = (render_ass(track, width, height) if suffix == ".ass" else render_srt(track)).encode("utf-8")
+    store = AssetStore()
+    store.output(output_path)
+    with store.attempt() as attempt:
+        temporary = attempt.path(suffix)
+        Path(temporary).write_bytes(data)
+        def validate(path):
+            if Path(path).read_bytes() != data:
+                raise MediaError("caption_write_failed", "The caption sidecar could not be validated.", stage="captions")
+        return store.publish(attempt, temporary, output_path, validate=validate)
+
+
+def _filter_value(path):
+    # Escape both levels: filter-option parsing, then the filtergraph parser.
+    value = Path(path).resolve().as_posix()
+    value = re.sub(r"([\\':])", r"\\\1", value)
+    return re.sub(r"([\\'\[\],;])", r"\\\1", value)
+
+
+def burn_captions(video_path: str, track: CaptionTrack, output_path: str, *, cancel=None) -> str:
+    metadata = probe_media(video_path, required=("video",))
+    video = metadata.video
+    if video.rotation or video.sample_aspect_ratio not in (None, 1):
+        raise MediaError("caption_source_not_normalized", "Normalize the video rotation and pixel aspect before adding captions.", stage="captions")
+    tolerance = 1_000_000 / float(video.frame_rate or 30)
+    if track.duration_us > metadata.duration_us + tolerance:
+        raise MediaError("caption_duration_mismatch", "The caption timeline exceeds the video duration.", stage="captions")
+    from app.domain.export import ExportSpec
+    from app.media.export import render_source
+    from app.media.normalization import rational
+    spec = ExportSpec(width=video.width, height=video.height, duration_us=track.duration_us,
+                      frame_rate=rational(video.frame_rate or 30))
+    return render_source(video_path, output_path, spec, captions=track, cancel=cancel)

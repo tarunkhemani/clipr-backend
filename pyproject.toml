@@ -1,0 +1,33 @@
+[project]
+name = "clipr-backend"
+version = "0.1.0"
+description = "Local Clipr API and media processing services"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "alembic==1.17.2",
+  "edge-tts==7.2.8",
+  "fastapi==0.136.1",
+  "google-genai==2.3.0",
+  "groq==1.2.0",
+  "numpy==2.4.5",
+  "opencv-python-headless==4.13.0.92",
+  "pillow==11.3.0",
+  "pydantic==2.13.4",
+  "python-dotenv==1.2.2",
+  "python-multipart==0.0.28",
+  "requests==2.34.2",
+  "sqlalchemy==2.0.44",
+  "uvicorn==0.47.0",
+  "yt-dlp[default]==2026.11.23",
+]
+
+[dependency-groups]
+dev = ["httpx==0.28.1", "pytest>=8.3,<9"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

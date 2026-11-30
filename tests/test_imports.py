@@ -1,0 +1,687 @@
+import asyncio
+from dataclasses import asdict, replace
+from functools import partial
+import io
+import json
+from pathlib import Path
+import shutil
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+import httpx
+from PIL import Image
+import pytest
+from starlette.requests import Request
+
+from app.api.uploads import receive_upload
+from app.core.settings import get_settings, initialize_storage
+from app.media.assets import AssetStore
+from app.media.errors import MediaError
+from app.media.import_limits import ImportLimits
+from app.media.probe import binary, probe_media
+from app.media.process import run_process
+from app.media.youtube import canonical_youtube_url, download_into, validate_youtube_metadata
+from app.storage.asset_service import AssetService
+from app.storage.repository import StoreError
+
+URL = "https://www.youtube.com/watch?v=AbCdEfGhI_1"
+INFO = {"id": "AbCdEfGhI_1", "title": "Synthetic test", "duration": 1.2, "live_status": "not_live"}
+
+
+@pytest.fixture
+def environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLIPR_ENV_FILE", "")
+    monkeypatch.setenv("CLIPR_DATA_DIR", str(tmp_path / "data"))
+    for name in ("GEMINI_API_KEY", "GROQ_API_KEY", "PEXELS_API_KEY", "PIXABAY_API_KEY"):
+        monkeypatch.setenv(name, "")
+    get_settings.cache_clear()
+    settings = get_settings()
+    initialize_storage(settings)
+    yield settings
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def api(environment, monkeypatch):
+    import main
+    monkeypatch.setattr(main, "settings", environment)
+    with TestClient(main.app) as client:
+        yield main, client
+
+
+@pytest.fixture(scope="module")
+def media(tmp_path_factory):
+    from tools.generate_fixtures import generate
+    folder = tmp_path_factory.mktemp("import-sources")
+    generate(folder)
+    source = folder / "landscape_audio.mp4"
+    run_process([binary("ffmpeg"), "-v", "error", "-i", str(source), "-c", "copy", str(folder / "source.mov")])
+    run_process([binary("ffmpeg"), "-v", "error", "-i", str(source), "-c:v", "libvpx-vp9", "-c:a", "libopus", "-threads", "1", str(folder / "source.webm")])
+    run_process([binary("ffmpeg"), "-v", "error", "-display_rotation:v:0", "90", "-i", str(source), "-c", "copy", str(folder / "rotated.mp4")])
+    run_process([binary("ffmpeg"), "-v", "error", "-i", str(source), "-c", "copy", "-vn", str(folder / "audio.m4a")])
+    run_process([binary("ffmpeg"), "-v", "error", "-i", str(source), "-vf", "select=not(mod(n\\,2))+not(mod(n\\,5))", "-fps_mode", "vfr", "-c:v", "libx264", "-threads", "1", "-an", str(folder / "variable.mp4")])
+    return folder
+
+
+def png():
+    stream = io.BytesIO()
+    Image.new("RGB", (48, 32), "blue").save(stream, format="PNG")
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize("name", [None, "", "wrong.MP4", "../../../image.exe"])
+def test_filename_independent_upload_persists_bytes(api, name):
+    app, client = api
+    result = client.post("/api/v1/assets/upload", files={"file": (name, png(), "application/octet-stream")})
+    assert result.status_code == 201, result.text
+    asset = result.json()
+    assert asset["media_type"] == "image/png"
+    assert client.get(f"/api/v1/assets/{asset['id']}/content").content == png()
+    _, path = app.app.state.repository.asset_path(asset["id"])
+    assert path.name == asset["id"] + ".png"
+    assert list(app.settings.directory("tmp").iterdir()) == []
+
+
+@pytest.mark.parametrize("source", ["landscape_audio.mp4", "source.mov", "source.webm", "rotated.mp4", "variable.mp4", "narrow_silent.mp4", "audio_only.wav"])
+def test_real_containers_rotation_vfr_and_no_audio_import_unchanged(api, media, source):
+    app, client = api
+    before = (media / source).read_bytes()
+    result = client.post("/api/v1/assets/import", content=before, headers={"content-type": "application/octet-stream"})
+    assert result.status_code == 201, result.text
+    asset = result.json()
+    assert client.get(f"/api/v1/assets/{asset['id']}/content").content == before
+    assert (media / source).read_bytes() == before
+    if source == "rotated.mp4":
+        assert asset["metadata"]["rotation"] == 90
+    if source in {"variable.mp4", "narrow_silent.mp4"}:
+        assert asset["metadata"]["has_audio"] is False
+    if source == "variable.mp4":
+        stream = asset["metadata"]["streams"][0]
+        assert stream["frame_rate"] != stream["nominal_frame_rate"]
+
+
+def raw_request(chunks, content_type="application/octet-stream", length=None):
+    headers = [(b"content-type", content_type.encode())]
+    if length is not None:
+        headers.append((b"content-length", str(length).encode()))
+    messages = iter(chunks)
+    async def receive():
+        return next(messages)
+    return Request({"type": "http", "method": "POST", "path": "/", "headers": headers}, receive)
+
+
+def test_length_is_rejected_without_reading_any_request_bytes(environment, monkeypatch):
+    monkeypatch.setattr(ImportLimits, "configured", classmethod(lambda cls: replace(ImportLimits(), max_bytes=10)))
+    async def check():
+        with pytest.raises(StoreError) as caught:
+            async with receive_upload(raw_request([], length=11), AssetStore()):
+                pytest.fail("Oversized import admitted")
+        assert caught.value.status == 413
+    asyncio.run(check())
+    assert not list(environment.directory("tmp").iterdir())
+
+
+@pytest.mark.parametrize("last,expected", [
+    ({"type": "http.request", "body": b"x" * 11, "more_body": True}, "import_too_large"),
+    ({"type": "http.disconnect"}, "import_disconnected"),
+    ({"type": "http.request", "body": b"", "more_body": False}, "empty_upload"),
+])
+def test_streamed_limits_disconnect_and_empty_upload_leave_no_files(environment, monkeypatch, last, expected):
+    monkeypatch.setattr(ImportLimits, "configured", classmethod(lambda cls: replace(ImportLimits(), max_bytes=10)))
+    async def check():
+        with pytest.raises(StoreError) as caught:
+            async with receive_upload(raw_request([last]), AssetStore()):
+                pytest.fail("Invalid upload admitted")
+        assert caught.value.code == expected
+    asyncio.run(check())
+    assert not list(environment.directory("tmp").iterdir())
+    assert not list(environment.directory("uploads").iterdir())
+
+
+def test_upload_deadline_and_low_disk_cleanup(environment, monkeypatch):
+    async def slow():
+        await asyncio.sleep(60)
+    async def check():
+        monkeypatch.setattr(ImportLimits, "configured", classmethod(lambda cls: replace(ImportLimits(), timeout_seconds=.05)))
+        request = Request({"type": "http", "method": "POST", "path": "/", "headers": [(b"content-type", b"application/octet-stream")]}, slow)
+        with pytest.raises(StoreError) as caught:
+            async with receive_upload(request, AssetStore()):
+                pytest.fail("Timeout admitted")
+        assert caught.value.code == "import_timeout"
+    asyncio.run(check())
+    assert not list(environment.directory("tmp").iterdir())
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+    with pytest.raises(StoreError) as caught:
+        ImportLimits().check_disk(environment.data_dir)
+    assert caught.value.status == 507
+
+
+@pytest.mark.parametrize("kind", ["truncated", "duplicate", "missing", "field_overflow"])
+def test_malformed_multipart_is_not_published(api, kind):
+    app, client = api
+    if kind == "duplicate":
+        result = client.post("/api/v1/assets/upload", files=[("file", ("a", png())), ("file", ("b", png()))])
+    elif kind == "missing":
+        result = client.post("/api/v1/assets/upload", files={"unexpected": ("a", png())})
+    elif kind == "field_overflow":
+        result = client.post("/create-short", files={"background_video": ("a", png())}, data={"topic": "x" * 66000, "template": "facts"})
+    else:
+        result = client.post("/api/v1/assets/upload", content=b'--test\r\nContent-Disposition: form-data; name="file"\r\n\r\n' + png(), headers={"content-type": "multipart/form-data; boundary=test"})
+    assert result.status_code in {413, 422}, result.text
+    assert not list(app.settings.directory("uploads").iterdir())
+    assert not list(app.settings.directory("tmp").iterdir())
+
+
+def test_duration_rejected_before_full_decode(api, media, monkeypatch):
+    import app.storage.asset_service as service
+    monkeypatch.setattr(ImportLimits, "configured", classmethod(lambda cls: replace(ImportLimits(), max_duration_seconds=1)))
+    monkeypatch.setattr(service, "validate_media", lambda *a, **kw: pytest.fail("Oversized source decoded"))
+    _, client = api
+    result = client.post("/api/v1/assets/upload", files={"file": ("wrong.png", (media / "landscape_audio.mp4").read_bytes())})
+    assert result.status_code == 413
+    assert result.json()["error"]["code"] == "import_too_long"
+
+
+def test_import_does_not_block_health_and_admission_is_bounded(api, monkeypatch):
+    app, client = api
+    entered, release = threading.Event(), threading.Event()
+    original = AssetService.import_owned
+    def delayed(self, *args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(AssetService, "import_owned", delayed)
+    monkeypatch.setenv("CLIPR_IMPORT_CONCURRENCY", "1")
+    get_settings.cache_clear()
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app.app), base_url="http://test") as browser:
+            uploading = asyncio.create_task(browser.post("/api/v1/assets/upload", files={"file": ("a", png())}))
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                health = await asyncio.wait_for(browser.get("/health"), .5)
+                assert health.status_code == 200
+                busy = await browser.post("/api/v1/assets/upload", files={"file": ("a", png())})
+                assert busy.status_code == 429
+                assert busy.json()["error"]["code"] == "imports_busy"
+            finally:
+                release.set()
+            assert (await uploading).status_code == 201
+    client.portal.call(scenario)
+    assert app.app.state.active_imports == 0
+
+
+def test_legacy_background_uses_content_import(api, media, monkeypatch):
+    app, client = api
+    import script_generator
+    def forbidden(*args):
+        raise AssertionError("Submission must not run a provider in the API process")
+    monkeypatch.setattr(script_generator, "generate_script", forbidden)
+    content = (media / "narrow_silent.mp4").read_bytes()
+    result = client.post("/create-short", data={"topic": "A topic", "template": "facts"}, files={"background_video": (None, content)})
+    assert result.status_code == 200, result.text
+    source = result.json()["source_asset_id"]
+    assert client.get(f"/api/v1/assets/{source}/content").content == content
+    assert result.json()["status"] == "pending"
+    from app.worker.queue import JobQueue
+    plan = JobQueue(app.app.state.repository).plan_for(result.json()["job_id"])
+    assert plan.parameters["source_asset_id"] == source and plan.stages == ["script", "narration", "render"]
+    assert "video_path" not in plan.parameters
+
+
+@pytest.mark.parametrize("url", [
+    "https://youtu.be/AbCdEfGhI_1?t=60", "http://m.youtube.com/watch?v=AbCdEfGhI_1&list=PLxyz",
+    "https://youtube.com/shorts/AbCdEfGhI_1", "https://www.youtube.com/embed/AbCdEfGhI_1", URL,
+])
+def test_youtube_canonicalization(url):
+    assert canonical_youtube_url(url) == URL
+
+
+@pytest.mark.parametrize("url", [
+    "https://youtube.com.evil.invalid/watch?v=AbCdEfGhI_1", "https://youtube.com@evil.invalid/watch?v=AbCdEfGhI_1",
+    "https://evil@youtube.com/watch?v=AbCdEfGhI_1", "https://youtu.be/AbCdEfGhI_1/extra", "file:///watch?v=AbCdEfGhI_1",
+    "https://youtube.com/playlist?list=PLxyz", "https://youtube.com/watch?v=short", "https://youtube.com/@channel",
+    "https://youtube.com/watch?v=AbCdEfGhI_1&v=AbCdEfGhI_2", "https://youtube.com:443/watch?v=AbCdEfGhI_1",
+])
+def test_invalid_youtube_sources_fail_before_work(url):
+    with pytest.raises(StoreError) as caught:
+        canonical_youtube_url(url)
+    assert caught.value.status == 400
+
+
+@pytest.mark.parametrize("change,code", [
+    ({"_type": "playlist"}, "unsupported_youtube_source"), ({"is_live": True}, "unsupported_live_video"),
+    ({"live_status": "post_live"}, "unsupported_live_video"), ({"duration": None}, "unknown_source_duration"),
+    ({"duration": float("nan")}, "unknown_source_duration"), ({"duration": 99999}, "import_too_long"),
+    ({"filesize": 10**12}, "import_too_large"),
+])
+def test_youtube_metadata_preflight_rejects_expensive_inputs(change, code):
+    with pytest.raises(StoreError) as caught:
+        validate_youtube_metadata({**INFO, **change}, URL, ImportLimits())
+    assert caught.value.code == code
+
+
+@pytest.mark.parametrize("kind", ["exact", "partial", "missing", "outside", "oversize"])
+def test_parent_accepts_only_exact_postprocessed_path(environment, media, monkeypatch, kind):
+    import app.media.youtube as youtube
+    def child(args, **kwargs):
+        payload = json.loads(Path(args[-1]).read_text())
+        folder = Path(payload["result_path"]).parent
+        path = folder / "actual-final.mov"
+        shutil.copyfile(media / "source.mov", path)
+        (folder / "first-prefix.part").write_bytes(b"incomplete")
+        if kind == "partial": path = folder / "first-prefix.part"
+        elif kind == "missing": path = folder / "missing.mp4"
+        elif kind == "outside": path = media / "source.mov"
+        elif kind == "oversize": path.write_bytes(b"x" * 200_001)
+        Path(payload["result_path"]).write_text(json.dumps({"filepath": str(path), "metadata": INFO}))
+    monkeypatch.setattr(youtube, "run_process", child)
+    with AssetStore().attempt() as attempt:
+        if kind == "exact":
+            path, info, canonical = download_into(attempt, URL)
+            assert path.name == "actual-final.mov" and path.read_bytes() == (media / "source.mov").read_bytes()
+        else:
+            with pytest.raises(MediaError):
+                download_into(attempt, URL, limits=replace(ImportLimits(), max_bytes=200_000))
+
+
+def test_youtube_api_persists_provenance_without_calling_network(api, media, monkeypatch):
+    import app.media.youtube as youtube
+    def download(attempt, url, **kwargs):
+        path = Path(attempt.path(".mp4"))
+        shutil.copyfile(media / "landscape_audio.mp4", path)
+        return path, INFO, URL
+    monkeypatch.setattr(youtube, "download_into", download)
+    app, client = api
+    result = client.post("/api/v1/assets/youtube", json={"url": "https://youtu.be/AbCdEfGhI_1?t=1"})
+    assert result.status_code == 201, result.text
+    asset = result.json()
+    assert asset["provenance"]["source_identity"] == URL
+    assert asset["provenance"]["provider"] == "youtube"
+    assert client.get(f"/api/v1/assets/{asset['id']}/content").content == (media / "landscape_audio.mp4").read_bytes()
+
+
+@pytest.mark.parametrize("entry", ["worker", "api", "legacy"])
+def test_youtube_download_can_outlast_provider_timeout(api, media, monkeypatch, entry):
+    from app.media import youtube
+    from app.storage.job_service import JobService
+    from app.worker.runtime import Worker
+
+    app, client = api
+    monkeypatch.setenv("CLIPR_PROVIDER_RETRY_TIMEOUT_SECONDS", "1")
+    monkeypatch.setenv("CLIPR_IMPORT_TIMEOUT_SECONDS", "15")
+    get_settings.cache_clear()
+    timeouts = []
+
+    def child(args, *, timeout, monitor):
+        timeouts.append(timeout)
+        # A successful transport must also pass the retry wrapper's post-call check.
+        time.sleep(1.1)
+        monitor()
+        payload = json.loads(Path(args[-1]).read_text())
+        path = Path(payload["result_path"]).with_suffix(".mp4")
+        shutil.copyfile(media / "landscape_audio.mp4", path)
+        Path(payload["result_path"]).write_text(json.dumps({"filepath": str(path), "metadata": INFO}))
+
+    monkeypatch.setattr(youtube, "run_process", child)
+    if entry == "worker":
+        repo = app.app.state.repository
+        job = JobService(repo).submit_creation("clip_extraction", {"url": URL})
+        assert Worker(repo).run_once()
+        stage = repo.get_job(job.id).stages[0]
+        assert stage.name == "import" and stage.state == "completed" and len(stage.artifact_ids) == 1
+    elif entry == "api":
+        result = client.post("/api/v1/assets/youtube", json={"url": URL})
+        assert result.status_code == 201, result.text
+    else:
+        result = youtube.download_video(URL)
+        assert Path(result["video_path"]).read_bytes() == (media / "landscape_audio.mp4").read_bytes()
+    assert len(timeouts) == 1 and 1 < timeouts[0] <= 15
+
+
+@pytest.mark.parametrize("entry,import_seconds,job_seconds,code", [
+    ("worker", 1, 30, "import_timeout"), ("api", 1, 30, "import_timeout"),
+    ("worker", 30, 1, "job_time_limit"),
+])
+def test_youtube_timeout_identifies_the_expired_budget(api, monkeypatch, entry, import_seconds, job_seconds, code):
+    from app.media import youtube
+    from app.storage.job_service import JobService
+    from app.worker.runtime import Worker
+
+    app, client = api
+    monkeypatch.setenv("CLIPR_IMPORT_TIMEOUT_SECONDS", str(import_seconds))
+    monkeypatch.setenv("CLIPR_JOB_TIMEOUT_SECONDS", str(job_seconds))
+    get_settings.cache_clear()
+
+    def slow_child(args, **kwargs):
+        run_process([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+
+    monkeypatch.setattr(youtube, "run_process", slow_child)
+    if entry == "api":
+        result = client.post("/api/v1/assets/youtube", json={"url": URL})
+        assert result.status_code == 408, result.text
+        detail = result.json()["error"]
+    else:
+        repo = app.app.state.repository
+        job = JobService(repo).submit_creation("clip_extraction", {"url": URL})
+        assert Worker(repo).run_once()
+        failed = repo.get_job(job.id)
+        assert failed.state == "failed" and not failed.artifact_ids
+        detail = failed.errors[0].model_dump()
+    assert detail["code"] == code
+    if code == "import_timeout":
+        assert detail["stage"] == "import" and detail["retryable"]
+        assert "YouTube download" in detail["message"] and "1-second" in detail["message"]
+    assert not list(get_settings().directory("tmp").iterdir())
+
+
+@pytest.mark.parametrize("merge", [False, True])
+@pytest.mark.parametrize("oversized", [False, True])
+def test_real_ytdlp_download_and_after_move_path(environment, media, merge, oversized):
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    import yt_dlp
+    from tools.download_source import perform
+    class QuietHandler(SimpleHTTPRequestHandler):
+        def log_message(self, *args): pass
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(media)))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        class LocalYouTube(yt_dlp.YoutubeDL):
+            def extract_info(self, url, download):
+                assert url == URL and download is False
+                if merge:
+                    formats = [
+                        {"format_id": "audio", "url": f"http://127.0.0.1:{server.server_port}/audio.m4a", "ext": "m4a", "vcodec": "none", "acodec": "aac"},
+                        {"format_id": "video", "url": f"http://127.0.0.1:{server.server_port}/narrow_silent.mp4", "ext": "mp4", "vcodec": "h264", "acodec": "none", "height": 400},
+                    ]
+                else:
+                    formats = [{"format_id": "local", "url": f"http://127.0.0.1:{server.server_port}/landscape_audio.mp4", "ext": "mp4", "height": 180}]
+                info = {**INFO, "extractor": "youtube", "webpage_url": URL, "formats": formats}
+                if oversized:
+                    # A preselected high-quality track with a known size; any
+                    # attempt to transfer this URL fails the local HTTP test.
+                    high = {**formats[-1], "format_id": "large", "url": f"http://127.0.0.1:{server.server_port}/absent",
+                            "height": 1080, "filesize": ImportLimits().max_bytes + 1}
+                    info.update(formats=[*formats, high], requested_formats=[high, *formats[:-1]])
+                return info
+        with AssetStore().attempt() as attempt:
+            result = perform({"url": URL, "output_template": str(attempt.directory / "source.%(ext)s"),
+                "ffmpeg": binary("ffmpeg"), "limits": asdict(ImportLimits())}, factory=LocalYouTube)
+            if not merge:
+                assert Path(result["filepath"]).read_bytes() == (media / "landscape_audio.mp4").read_bytes()
+            probe = probe_media(result["filepath"], required=("video", "audio"))
+            assert probe.video.height == (400 if merge else 180)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+
+
+def test_youtube_hls_selection_reserves_audio_and_keeps_the_best_estimated_fit():
+    from tools.download_source import smaller_source_formats
+
+    sound = {"vcodec": "none", "protocol": "m3u8_native"}
+    known_audio = {"vcodec": "none", "protocol": "https", "filesize": 2000}
+    video = {"height": 480, "vcodec": "h264", "acodec": "none", "protocol": "m3u8_native", "tbr": 32}
+    large = {**video, "height": 1080, "tbr": 64}
+    direct = {**large, "protocol": "https", "filesize": 5000}
+    info = {"duration": 1, "formats": [sound, known_audio, video, large, direct], "requested_formats": [large, sound]}
+    assert smaller_source_formats(info, 10_000) is None
+    assert smaller_source_formats(info, 9_999) == [video, sound]
+    assert smaller_source_formats(info, 1) is None
+
+
+def test_supervisor_resource_monitor_terminates_child(environment):
+    beat = environment.directory("uploads") / "heartbeat"
+    child = f"import time; from pathlib import Path; p=Path({str(beat)!r});\nwhile True:\n p.write_text(str(time.time())); time.sleep(.02)"
+    def monitor():
+        if beat.exists():
+            raise StoreError("import_disk_full", "Synthetic disk limit", 507)
+    with pytest.raises(StoreError):
+        run_process([sys.executable, "-c", child], timeout=5, monitor=monitor)
+    before = beat.read_bytes()
+    time.sleep(.1)
+    assert beat.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", ["none", "once_503", "short_read", "always_503", "missing", "rate_limited"])
+def test_youtube_import_uses_complete_hls_tracks_when_direct_download_is_forbidden(environment, media, tmp_path, monkeypatch, fault):
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    from app.media import youtube
+    from app.media.probe import validate_media
+    from app.providers.retry import ProviderError
+
+    for track, source in (("video", "narrow_silent.mp4"), ("audio", "audio.m4a")):
+        run_process([binary("ffmpeg"), "-v", "error", "-i", str(media / source), "-map", "0:0", "-c", "copy",
+                     "-f", "hls", "-hls_time", "0.35", "-hls_playlist_type", "vod", str(tmp_path / f"{track}.m3u8")])
+    target = "/audio1.ts"
+    paths = []
+
+    class MediaServer(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            if self.path == "/direct.mp4":
+                self.send_error(403)
+            elif self.path == target and fault == "rate_limited":
+                self.send_response(429)
+                self.send_header("Retry-After", "30")
+                self.end_headers()
+            elif self.path == target and fault == "missing":
+                self.send_error(404)
+            elif self.path == target and (fault == "always_503" or (fault == "once_503" and paths.count(target) == 1)):
+                self.send_error(503)
+            elif self.path == target and fault == "short_read" and paths.count(target) == 1:
+                data = (tmp_path / "audio1.ts").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data[:len(data) // 2])
+                self.close_connection = True
+            else:
+                super().do_GET()
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(MediaServer, directory=str(tmp_path))) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        info = {**INFO, "extractor": "youtube", "webpage_url": URL, "formats": [
+            {"format_id": "direct", "url": base + "/direct.mp4", "ext": "mp4", "height": 1080,
+             "vcodec": "h264", "acodec": "aac"},
+            {"format_id": "picture", "url": base + "/video.m3u8", "protocol": "m3u8_native",
+             "ext": "mp4", "height": 400, "vcodec": "h264", "acodec": "none"},
+            {"format_id": "sound", "url": base + "/audio.m3u8", "protocol": "m3u8_native",
+             "ext": "m4a", "acodec": "aac", "vcodec": "none"}]}
+
+        # Substitute only YouTube's metadata endpoint inside the real supervised child.
+        local_extractor = """
+import json, runpy, sys
+from yt_dlp import YoutubeDL
+info = json.loads(sys.argv.pop())
+YoutubeDL.extract_info = lambda self, url, download: info
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        def run_local_child(args, **kwargs):
+            return run_process([*args[:2], "-c", local_extractor, *args[2:], json.dumps(info)], **kwargs)
+
+        monkeypatch.setattr(youtube, "run_process", run_local_child)
+
+        try:
+            with AssetStore().attempt() as attempt:
+                if fault in {"missing", "always_503", "rate_limited"}:
+                    with pytest.raises(ProviderError) as caught:
+                        download_into(attempt, URL)
+                    code, status, count = {"missing": ("provider_source_unavailable", 404, 1),
+                                           "always_503": ("provider_unavailable", 503, 3),
+                                           "rate_limited": ("provider_rate_limited", 429, 1)}[fault]
+                    assert (caught.value.code, caught.value.status_code, paths.count(target)) == (code, status, count)
+                    assert caught.value.retryable == (status != 404)
+                    assert caught.value.retry_after_us == (30_000_000 if status == 429 else None)
+                    assert "/audio2.ts" not in paths
+                else:
+                    output, _, _ = download_into(attempt, URL)
+                    assert validate_media(output, required=("video", "audio")).video.height == 400
+                    def audio_hash(source):
+                        return run_process([binary("ffmpeg"), "-v", "error", "-i", str(source), "-map", "0:a:0",
+                                            "-c:a", "pcm_s16le", "-f", "hash", "-"]).stdout.strip()
+                    assert audio_hash(output) == audio_hash(tmp_path / "audio.m3u8")
+                    assert paths.count(target) == (1 if fault == "none" else 2)
+                assert paths.count("/audio0.ts") == paths.count("/video0.ts") == 1
+                assert "/direct.mp4" not in paths
+        finally:
+            server.shutdown()
+            thread.join(5)
+
+
+@pytest.mark.parametrize("kind", ["live", "bytes", "cookies"])
+def test_worker_preflight_runtime_limit_and_cookie_preservation(environment, monkeypatch, kind):
+    import yt_dlp
+    from tools.download_source import perform
+    cookie_source = environment.directory("uploads") / "user.cookies"
+    cookie_source.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    before = cookie_source.read_bytes()
+    class FixtureYouTube(yt_dlp.YoutubeDL):
+        def extract_info(self, url, download):
+            return {**INFO, **({"is_live": True} if kind == "live" else {})}
+        def process_ie_result(self, info, download):
+            assert kind != "live", "Live source reached downloading"
+            if kind == "bytes":
+                self.params["progress_hooks"][0]({"filename": "fixture", "downloaded_bytes": 101})
+            assert Path(self.params["cookiefile"]) != cookie_source
+            path = Path(self.params["outtmpl"]["default"].replace("%(ext)s", "mp4"))
+            path.write_bytes(b"test")
+            self.run_all_pps("after_move", {**info, "filepath": str(path)})
+            return info
+    with AssetStore().attempt() as attempt:
+        payload = {"url": URL, "output_template": str(attempt.directory / "source.%(ext)s"), "ffmpeg": binary("ffmpeg"),
+                   "cookie_file": str(cookie_source), "limits": asdict(replace(ImportLimits(), max_bytes=100))}
+        if kind in {"live", "bytes"}:
+            with pytest.raises(StoreError) as caught:
+                perform(payload, factory=FixtureYouTube)
+            assert caught.value.code == {"live": "unsupported_live_video", "bytes": "import_too_large"}[kind]
+        else:
+            assert Path(perform(payload, factory=FixtureYouTube)["filepath"]).is_file()
+    assert cookie_source.read_bytes() == before
+
+
+def test_youtube_access_error_names_the_source_without_exposing_the_stream_url(tmp_path, monkeypatch):
+    from urllib.error import HTTPError
+
+    from tools import download_source
+
+    request_path = tmp_path / "request.json"
+    result_path = tmp_path / "result.json"
+    request_path.write_text(json.dumps({"result_path": str(result_path)}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["download_source.py", str(request_path)])
+
+    def rejected(payload):
+        raise HTTPError("https://example.test/media?sig=private", 403, "Forbidden", None, None)
+
+    monkeypatch.setattr(download_source, "perform", rejected)
+    assert download_source.main() == 1
+    raw = result_path.read_text(encoding="utf-8")
+    detail = json.loads(raw)["error"]
+    assert detail["status"] == 403 and detail["stage"] == "import"
+    assert detail["retryable"] is False
+    assert detail["message"] == "YouTube denied the import request. Clipr could not download the source video."
+    assert "sig=private" not in raw
+
+
+@pytest.mark.parametrize("kind,expected_code", [
+    ("format", "provider_format_unavailable"), ("unavailable", "provider_source_unavailable"),
+    ("merge", "provider_media_merge_failed"), ("unknown", "provider_request_failed"),
+])
+def test_worker_records_youtube_failure_without_inventing_http_status(api, monkeypatch, kind, expected_code):
+    from yt_dlp.utils import DownloadError, ExtractorError, PostProcessingError
+    from app.media import youtube
+    from app.storage.job_service import JobService
+    from app.worker.runtime import Worker
+    from tools import download_source
+
+    def rejected(payload):
+        if kind == "format":
+            raise ExtractorError("Requested format is not available. sig=private", expected=True)
+        if kind == "unavailable":
+            raise ExtractorError("Private video. sig=private", expected=True)
+        if kind == "merge":
+            raise DownloadError("Postprocessing: sig=private") from PostProcessingError("sig=private")
+        raise DownloadError("sig=private")
+
+    def child(args, **kwargs):
+        monkeypatch.setattr(sys, "argv", args[2:])
+        assert download_source.main() == 1
+        payload = json.loads(Path(args[-1]).read_text())
+        raw = Path(payload["result_path"]).read_text()
+        assert json.loads(raw)["error"]["status"] is None and "sig=private" not in raw
+        raise MediaError("process_failed", "Downloader exited")
+
+    monkeypatch.setattr(download_source, "perform", rejected)
+    monkeypatch.setattr(youtube, "run_process", child)
+    app, _ = api
+    repo = app.app.state.repository
+    worker = Worker(repo)
+    job = JobService(repo).submit_creation("clip_extraction", {"url": URL})
+    assert worker.run_once()
+    failed = repo.get_job(job.id)
+    assert failed.state == "failed" and not failed.artifact_ids
+    assert failed.errors[0].code == expected_code and failed.errors[0].stage == "import"
+    assert "YouTube" in failed.errors[0].message
+    call, = worker.queue.usage(job.id).calls
+    assert (call.outcome, call.error_code) == ("unknown", "provider_outcome_unknown")
+
+
+def test_youtube_standalone_retry_starts_with_clean_download_space(environment, monkeypatch):
+    from app.media import youtube
+    from app.providers.retry import ProviderError
+
+    transfers = []
+    def download(attempt, url, **kwargs):
+        if transfers:
+            assert not transfers[0].exists()
+        transfers.append(attempt.directory)
+        if len(transfers) == 1:
+            Path(attempt.path(".part")).write_bytes(b"unfinished stream")
+            raise ProviderError("provider_unavailable", "Retry the transfer.", status=503, retryable=True)
+        path = Path(attempt.path(".mp4"))
+        path.write_bytes(b"finished stream")
+        return path, INFO, URL
+
+    monkeypatch.setattr(youtube, "download_into", download)
+    with AssetStore().attempt() as attempt:
+        path, _, _ = youtube.download_with_retry(attempt, URL, limits=ImportLimits(), started=time.monotonic())
+        assert attempt.owned(path).read_bytes() == b"finished stream"
+        assert len(set(transfers)) == 2 and all(not directory.exists() for directory in transfers)
+
+
+def test_cancelled_parser_waits_for_its_writer_before_cleanup(environment, monkeypatch):
+    from app.api.uploads import MultipartSink
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original = MultipartSink.on_part_data
+    def slow(self, *args):
+        entered.set()
+        assert release.wait(5)
+        original(self, *args)
+        finished.set()
+    monkeypatch.setattr(MultipartSink, "on_part_data", slow)
+    async def upload():
+        async with receive_upload(raw_request([{"type": "http.request", "body": b"data", "more_body": False}]), AssetStore()):
+            pytest.fail("Cancelled import published")
+    async def scenario():
+        task = asyncio.create_task(upload())
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        await asyncio.sleep(.02)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(scenario())
+    assert finished.is_set()
+    assert not list(environment.directory("tmp").iterdir())

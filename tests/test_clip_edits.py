@@ -1,0 +1,210 @@
+"""Review edits use the retained source across shot, caption and revision boundaries."""
+from contextlib import closing
+import json
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+
+from app.core.settings import get_settings
+from app.domain.base import new_id
+from app.domain.dialogue_discovery import wire
+from app.domain.timeline import CaptionCue, CaptionStyle, Interval, ReviewedCut, Sequence, SequenceItem, Transcript, Word
+from app.media.captions import track_from_sequence
+from app.media.clip_edit import retimed_cues, reviewed_shots
+from app.media.probe import validate_media
+from app.storage.asset_service import AssetService
+from app.storage.clip_review_service import ClipReviewService
+from app.storage.database import Database
+from app.storage.repository import Repository
+from app.worker.runtime import Worker
+from app.worker.whole_transcript import TRANSCRIPT_PROMPT
+from test_dialogue_discovery import LONG_ANSWER, QUALIFICATION, QUESTION, long_payload, long_source, wired
+from test_dialogue_ranking import BRIEF, saved_job
+from test_worker import finish, media, repo
+
+
+def test_uploaded_clip_reopens_without_speech_and_exports_original_streams(repo, media, monkeypatch):
+    import main
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Manual clip review must use only the uploaded video")
+
+    monkeypatch.setattr(main, "settings", get_settings())
+    monkeypatch.setattr(AssetService, "import_youtube", unexpected)
+    monkeypatch.setattr("app.storage.speech_service.SpeechService.create", unexpected)
+    with TestClient(main.app) as client:
+        for name, has_audio in (("landscape_audio.mp4", True), ("narrow_silent.mp4", False)):
+            project = client.post("/api/v1/projects", json={"name": name, "kind": "clips"}).json()
+            original = media / name
+            with original.open("rb") as stream:
+                response = client.post("/api/v1/assets/upload", files={"file": (name, stream)})
+            assert response.status_code == 201, response.json()
+            source = response.json()
+            path = f"/api/v1/projects/{project['id']}"
+            draft = client.put(path + "/draft", json={"name": name, "save_id": new_id(), "expected_revision": 1,
+                "draft": {"kind": "clips", "source_asset_id": source["id"]}})
+            assert draft.status_code == 200, draft.json()
+            request = {"expected_revision": 2, "idempotency_key": "prepare-upload"}
+            receipt = client.post(path + "/creations", json=request)
+            assert receipt.status_code == 202, receipt.json()
+            assert client.post(path + "/creations", json=request).json() == receipt.json()
+            worker = Worker(repo)
+            job = finish(worker, receipt.json()["id"])
+            assert job.state == "completed" and job.outcome == "manual_ready"
+            assert not job.transcription_ids and not worker.queue.usage(job.id).calls
+            review = f"/api/v1/jobs/{job.id}/clip-review"
+            before = client.get(review, params={"revision": job.revision}).json()
+            assert before["source_asset"] == source and before["analysis_id"] is None
+            interval = {"start_us": 40_000, "end_us": 760_000}
+            edit = {"revision": job.revision, "expected_revision": before["current_revision"], "interval": interval,
+                    "manual_framing": {"mode": "fit"}}
+            response = client.post(review + "/sequence", json=edit)
+            assert response.status_code == 200, response.json()
+            edited = response.json()
+            sequence = edited["sequence"]
+            assert sequence["reviewed_cut"]["source"] == interval and not sequence["reviewed_cut"]["captions_enabled"]
+            assert edited["captions"] is None and bool(sequence["audio"]) == has_audio
+            assert client.post(review + "/sequence", json=edit).json() == edited
+            with closing(Database(repo.store.root)) as db:
+                reopened = Repository(db)
+                assert ClipReviewService(reopened).read(job.id, job.revision).model_dump(mode="json") == edited
+                response = client.post("/api/v1/jobs", json={"kind": "export", "project_id": project["id"],
+                    "revision": edited["current_revision"], "sequence_id": sequence["id"], "idempotency_key": "export-upload"})
+                assert response.status_code == 202, response.json()
+                export = finish(Worker(reopened), response.json()["id"])
+                assert export.state == "completed", export.errors
+                record = reopened.get_export(export.export_ids[0])
+                assert not record.caption_sidecars
+                _, result_path = AssetService(reopened).resolve(record.asset_id)
+                video = validate_media(result_path, required=("video", "audio") if has_audio else ("video",))
+                assert (video.audio is not None) == has_audio
+                assert abs(video.duration_us - 720_000) < 1_000_000 / 30
+            assert client.get(f"/api/v1/assets/{source['id']}/content").content == original.read_bytes()
+from test_whole_transcript import DETAILS
+
+
+def test_measured_word_can_cross_the_split_between_proposal_and_extension():
+    source_id, sequence_id, word_id = new_id(), new_id(), new_id()
+    captured, source = Interval(start_us=0, end_us=400_000), Interval(start_us=0, end_us=800_000)
+    word = Word(id=word_id, text="winter", source=Interval(start_us=100_000, end_us=600_000))
+    transcript = Transcript(id=new_id(), asset_id=source_id, timing_granularity="word", text=word.text, words=[word])
+    prior = CaptionCue(id=new_id(), text="Winter.", word_ids=[word_id], timeline=Interval(start_us=100_000, end_us=400_000))
+    shot = SequenceItem(id=new_id(), asset_id=source_id, source=captured, timeline=captured, framing="fill")
+    items = reviewed_shots([shot], source, sequence_id, source_id)
+    cues = retimed_cues(transcript, source, sequence_id, CaptionStyle(), captured, [prior])
+    sequence = Sequence(id=sequence_id, duration_us=800_000, items=items, captions=cues,
+        reviewed_cut=ReviewedCut(job_id=new_id(), analysis_id=new_id(), source_asset_id=source_id,
+                                 source=source, captions_enabled=True))
+    track, warnings = track_from_sequence(sequence, [transcript])
+    assert len(items) == 2 and items[0] == shot and items[1].framing == "fit"
+    assert track.groups[0].id == prior.id and track.groups[0].text == "Winter."
+    assert track.groups[0].words[0].id == word.id and track.groups[0].words[0].timeline == word.source
+    assert not warnings and transcript.words[0].text == "winter"
+
+
+def test_trim_preserves_reviewed_phrase_splits_on_the_original_clock():
+    source_id, sequence_id = new_id(), new_id()
+    phrase = Interval(start_us=13_000_000, end_us=19_000_000)
+    transcript = Transcript(id=new_id(), asset_id=source_id, timing_granularity="segment",
+        text="Let it happen and you will see.", segments=[phrase], segment_texts=["Let it happen and you will see."])
+    previous = Interval(start_us=10_000_000, end_us=20_000_000)
+    first = CaptionCue(id=new_id(), text="Let it happen", timeline=Interval(start_us=3_000_000, end_us=6_100_000))
+    second = CaptionCue(id=new_id(), text="and you will see.", timeline=Interval(start_us=6_100_000, end_us=9_000_000))
+    for start, expected in ((14_000_000, [(first.id, first.text, 0, 2_100_000), (second.id, second.text, 2_100_000, 4_000_000)]),
+                            (17_000_000, [(second.id, second.text, 0, 1_000_000)])):
+        cues = retimed_cues(transcript, Interval(start_us=start, end_us=18_000_000), sequence_id,
+                            CaptionStyle(), previous, [first, second])
+        assert [(c.id, c.text, c.timeline.start_us, c.timeline.end_us) for c in cues] == expected
+        assert all(not c.word_ids for c in cues)
+
+
+def test_review_extends_a_captured_proposal_then_frames_and_previews_the_same_sequence(repo, wired, monkeypatch):
+    import main
+
+    client, source, speech = wired
+    sibling_text = "The second library put the returns bin outside the door so visitors could bring books back after closing time."
+    speech.body = wire(long_payload([(111, 118, QUESTION), (120, 145, LONG_ANSWER), (147, 153, QUALIFICATION),
+                                    (207, 241, sibling_text)])).encode()
+    monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr(main, "settings", get_settings())
+
+    def choose(contents, **kwargs):
+        payload = json.loads(contents[len(TRANSCRIPT_PROMPT):])
+        assert payload["lines"][2][-1] == QUALIFICATION
+        return SimpleNamespace(text=wire([
+            {**DETAILS, "setup": "L1", "anchor": "L2", "payoff": "L2"},
+            {**DETAILS, "title": "After-hours returns", "setup": "L4", "anchor": "L4", "payoff": "L4"},
+        ]))
+
+    monkeypatch.setattr("app.worker.dialogue_selection.generate_text", choose)
+    submitted = saved_job(client, audience=BRIEF, min_duration_seconds=30, max_duration_seconds=50, max_clips=2)
+    worker = Worker(repo)
+    job = finish(worker, submitted["id"])
+    assert job.state == "completed", job.errors
+    first, sibling = client.get(f"/status/{job.id}").json()["clips"]
+    original = client.get(first["download_url"]).content
+    sibling_bytes = client.get(sibling["download_url"]).content
+    review_path = f"/api/v1/jobs/{job.id}/clip-review"
+    identity = {"revision": job.revision, "output_asset_id": first["asset_id"]}
+    view = client.get(review_path, params=identity).json()
+    assert view["proposed"] == {"start_us": 111_000_000, "end_us": 145_000_000}
+    assert view["after"]["text"] == QUALIFICATION
+    proposal = view["proposed"]
+    extension = {"start_us": proposal["start_us"], "end_us": view["after"]["source"]["end_us"]}
+    first_cue = view["captions"]["groups"][0]
+    updated_text = first_cue["text"].upper()
+    update = {**identity, "expected_revision": view["current_revision"], "interval": extension,
+              "caption_text": {first_cue["id"]: updated_text},
+              "caption_style": {**view["captions"]["style"], "position": "top", "size": 64}}
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Captured review must not reacquire the source or run selection")
+
+    monkeypatch.setattr(AssetService, "import_youtube", unexpected)
+    monkeypatch.setattr("app.worker.dialogue_selection.generate_text", unexpected)
+    edited = client.post(review_path + "/sequence", json=update)
+    assert edited.status_code == 200, edited.json()
+    result = edited.json()
+    sequence = result["sequence"]
+    assert result["proposed"] == proposal and sequence["reviewed_cut"]["source"] == extension
+    assert sequence["captured_clip"]["source"] == proposal and sequence["audio"][0]["source"] == extension
+    assert len(sequence["items"]) == 2
+    assert result["captions"]["groups"][0]["text"] == updated_text and result["captions"]["style"]["position"] == "top"
+    transcript = repo.get_speech_analysis(job.transcription_ids[0]).transcript
+    displayed = {word["id"]: word["timeline"] for group in result["captions"]["groups"] for word in group["words"]}
+    words = [word for word in transcript.words if extension["start_us"] <= word.source.start_us < extension["end_us"]]
+    assert displayed == {word.id: {"start_us": word.source.start_us - extension["start_us"],
+                                  "end_us": word.source.end_us - extension["start_us"]} for word in words}
+    assert client.post(review_path + "/sequence", json=update).json() == result
+    rejected = client.post(review_path + "/sequence", json={**update, "interval": proposal})
+    assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "revision_conflict"
+    overflow = client.post(review_path + "/sequence", json={**update, "expected_revision": result["current_revision"],
+        "caption_text": {first_cue["id"]: "W" * 1000}})
+    assert overflow.status_code == 422 and repo.get_project(job.project_id).current_revision == result["current_revision"]
+
+    framing_path = f"/api/v1/jobs/{job.id}/outputs/{first['asset_id']}/framing"
+    framing = client.get(framing_path, params={"revision": job.revision, "cut_id": result["cut_id"]}).json()
+    changed = client.post(framing_path, json={"revision": job.revision, "expected_revision": framing["current_revision"],
+        "recipe_hash": framing["recipe_hash"], "cut_id": framing["cut_id"], "item_id": sequence["items"][-1]["id"],
+        "override": {"mode": "fill"}, "save_id": new_id()})
+    assert changed.status_code == 200, changed.json()
+    corrected = changed.json()
+    assert corrected["sequence"]["id"] == sequence["id"]
+    assert corrected["sequence"]["items"][-1]["framing"] == "fill"
+    assert corrected["sequence"]["audio"] == sequence["audio"] and corrected["sequence"]["captions"] == sequence["captions"]
+    assert client.get(first["download_url"]).content == original and client.get(sibling["download_url"]).content == sibling_bytes
+    assert client.get(review_path, params={**identity, "output_asset_id": sibling["asset_id"]}).json()["sequence"] is None
+
+    with closing(Database(repo.store.root)) as db:
+        reopened = Repository(db)
+        persisted = reopened.get_revision(job.project_id, corrected["edit_revision"])
+        assert persisted.snapshot.sequences[0].reviewed_cut.source.model_dump() == extension
+        earlier = reopened.get_revision(job.project_id, result["current_revision"])
+        assert earlier.snapshot.sequences[0].items[-1].framing == "fit"
+    created = client.post(f"/api/v1/projects/{job.project_id}/previews", json={"revision": corrected["edit_revision"],
+        "sequence_id": sequence["id"], "mode": "exact"})
+    assert created.status_code == 201, created.json()
+    _, location = AssetService(repo).resolve(created.json()["asset_id"])
+    media = validate_media(location, required=("video", "audio"))
+    assert media.duration_us == 42_000_000 and len(speech.calls) == 1
