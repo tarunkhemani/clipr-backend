@@ -711,6 +711,15 @@ class JobQueue:
             if (export.project_id, export.revision, export.sequence_id, export.kind) != (
                     claim.job.project_id, claim.job.revision, claim.job.sequence_id, claim.job.kind) or export.asset_id not in output.artifact_ids:
                 raise StoreError("invalid_job_export", "Export does not belong to this job's captured revision.")
+        checkpoint_hash = None
+        if claim.stage == "transcription" and not output.errors:
+            # A long transcript can require hashing a full HD source and every
+            # speech response. These records are immutable. A WAL read snapshot
+            # leaves the writer available for heartbeats and cancellation.
+            with self.engine.connect() as reader:
+                reader.exec_driver_sql("BEGIN")
+                _, stage, _ = self._active(reader, claim)
+                checkpoint_hash = self._checkpoint_hash(stage, output, connection=reader)
         with self.transaction() as connection:
             job, stage, row = self._active(connection, claim)
             self._check_execution(connection, claim)
@@ -732,7 +741,9 @@ class JobQueue:
             attempt.state, attempt.finished_at = ("failed" if output.errors else "completed"), now
             attempt.error = output.errors[0] if output.errors else None
             stage.state, stage.progress, stage.artifact_ids = ("failed" if output.errors else "completed"), 1, output.artifact_ids
-            stage.checkpoint_hash = None if output.errors else self._checkpoint_hash(stage, output, connection=connection)
+            if not output.errors and checkpoint_hash is None:
+                checkpoint_hash = self._checkpoint_hash(stage, output, connection=connection)
+            stage.checkpoint_hash = None if output.errors else checkpoint_hash
             stage.checkpoint_version = None if output.errors else CHECKPOINT_VERSION
             for field in ("export_ids", "transcription_ids", "narration_ids"):
                 setattr(job, field, list(dict.fromkeys([*getattr(job, field), *getattr(output, field)])))

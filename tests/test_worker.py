@@ -17,7 +17,7 @@ from app.core.settings import get_settings, initialize_storage, load_settings
 from app.domain.base import new_id, utc_now
 from app.domain.records import JobRequest, ProjectCreate
 from app.domain.timeline import AudioItem, EditSnapshot, Interval, Sequence, SequenceItem
-from app.media.errors import MediaError
+from app.media.errors import JobCancelled, MediaError
 from app.media.probe import probe_media, validate_media
 from app.media.process import run_process
 from app.storage import tables as t
@@ -28,7 +28,7 @@ from app.storage.narration_service import NarrationService
 from app.storage.repository import Repository, StoreError
 from app.worker.contracts import StageOutput, WorkPlan
 from app.worker.queue import JobQueue, LeaseLost
-from app.worker.runtime import Worker
+from app.worker.runtime import Worker, failure_cause
 from app.worker.workflows import creation_status
 
 
@@ -113,6 +113,46 @@ def test_competing_independent_claimers_have_one_winner(repo):
         assert [e.kind for e in queues[0].events(job.id)] == ["queued", "claimed"]
     finally:
         other.close()
+
+
+def test_slow_transcription_checkpoint_allows_heartbeat_and_cancellation(repo, monkeypatch):
+    queue = JobQueue(repo)
+    job = queued(repo, ("transcription", "selection"), queue=queue)
+    claim = queue.claim(new_id())
+    started, release = threading.Event(), threading.Event()
+    checkpoint_hash = queue._checkpoint_hash
+
+    def slow_check(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return checkpoint_hash(*args, **kwargs)
+
+    monkeypatch.setattr(queue, "_checkpoint_hash", slow_check)
+    other = Database(repo.store.root)
+    try:
+        with other.engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA busy_timeout=200")
+        observer = JobQueue(Repository(other))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(queue.complete, claim, StageOutput())
+            try:
+                assert started.wait(5)
+                observer.heartbeat(claim)
+                assert observer.cancel(job.id).cancel_requested_at
+            finally:
+                release.set()
+            with pytest.raises(JobCancelled):
+                pending.result(5)
+        assert not queue.results(job.id)
+    finally:
+        other.close()
+
+
+def test_database_failure_diagnostic_uses_sqlite_result_name(repo):
+    with repo.engine.connect() as connection, pytest.raises(sa.exc.OperationalError) as caught:
+        connection.exec_driver_sql("SELECT * FROM missing_fixture_table")
+    assert failure_cause(caught.value) == "SQLITE_ERROR"
+    assert failure_cause(RuntimeError("private details")) == "RuntimeError"
 
 
 def test_one_global_stage_slot_bounds_different_jobs(repo):

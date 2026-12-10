@@ -1,4 +1,5 @@
 """One synchronous stage at a time, with an independently renewed execution lease."""
+import sqlite3
 import threading
 import time
 
@@ -10,6 +11,16 @@ from app.providers.usage import usage_scope
 from app.storage.resource_service import current_execution, operation
 from app.storage.retention_service import RetentionService
 from app.worker.queue import JobQueue, LeaseLost
+
+
+def failure_cause(error):
+    # SQLite's result name distinguishes contention from storage failures
+    # without logging SQL, parameters or the exception message.
+    original = getattr(error, "orig", error)
+    if isinstance(original, sqlite3.Error) and getattr(original, "sqlite_errorname", None):
+        return original.sqlite_errorname
+    return type(error).__name__
+
 
 class StageContext:
     def __init__(self, queue, claim, lost):
@@ -88,7 +99,7 @@ class Worker:
                     lost.set()
                     stage = next(s for s in claim.job.stages if s.name == claim.stage)
                     log_event("worker_heartbeat_lost", job_id=claim.job.id, attempt_id=claim.attempt_id,
-                              trace_id=stage.attempts[-1].trace_id or claim.attempt_id, cause=type(error).__name__, outcome="stale")
+                              trace_id=stage.attempts[-1].trace_id or claim.attempt_id, cause=failure_cause(error), outcome="stale")
                     return
 
         heartbeat = threading.Thread(target=renew, name="clipr-stage-heartbeat", daemon=True)
@@ -117,7 +128,7 @@ class Worker:
                 failed = self.queue.fail(claim, error)
                 detail = next(s for s in failed.stages if s.name == claim.stage).attempts[-1].error
                 log_event("worker_stage_failed", outcome=failed.state, trace_id=detail.trace_id,
-                          code=detail.code, cause=type(error).__name__)
+                          code=detail.code, cause=failure_cause(error))
             except JobCancelled:
                 cancelled = True
             except LeaseLost:
