@@ -12,7 +12,9 @@ from pydantic import Field, model_validator
 BOUNDARY_VERSION = "dialogue-boundaries-v1"
 SELECTOR_VERSION = "dialogue-selector-v1"
 PROMPT_VERSION = "dialogue-selection-prompt-v1"
-PASSAGE_PROMPT_VERSION = "dialogue-shortlist-passages-v2"
+LEGACY_PASSAGE_PROMPT_VERSION = "dialogue-shortlist-passages-v2"
+PASSAGE_PROMPT_VERSION = "dialogue-shortlist-lines-v3"
+PASSAGE_PROMPTS = {LEGACY_PASSAGE_PROMPT_VERSION, PASSAGE_PROMPT_VERSION}
 TRANSCRIPT_SELECTOR_VERSION = "dialogue-whole-transcript-v1"
 LEGACY_TRANSCRIPT_PROMPT_VERSION = "dialogue-whole-transcript-prompts-v1"
 TRANSCRIPT_PROMPT_VERSION = "dialogue-whole-transcript-prompts-v2"

@@ -25,7 +25,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                       independent_review=True, audience_ranking=True, shot_analysis=True, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True,
-                      passage_shortlist=None, phrase_review=True):
+                      passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
     if passage_shortlist is None:
         passage_shortlist = settings.single_pass_clips
@@ -60,7 +60,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                           clip_prompt=TRANSCRIPT_PROMPT_VERSION if transcript_payoffs else LEGACY_TRANSCRIPT_PROMPT_VERSION)
         else:
             result.update(clip_selector=SELECTOR_VERSION,
-                          clip_prompt=PASSAGE_PROMPT_VERSION if passage_shortlist else PROMPT_VERSION)
+                          clip_prompt=passage_prompt if passage_shortlist else PROMPT_VERSION)
             if passage_shortlist and phrase_review:
                 result["clip_phrase_review"] = "covered-phrases-v1"
         if shot_analysis and (result["clip_selector"] == RANK_VERSION or

@@ -213,7 +213,8 @@ def test_compatibility_options_reopen_and_count_is_an_upper_bound(repo, wired, m
     for changes in ({"max_clips": 6}, {"max_duration_seconds": True}, {"audience": "a" * 501}):
         assert client.post("/process", json={**body, **changes}).status_code == 422
     draft = client.get(f"/api/v1/projects/{project_id}/draft").json()["draft"]
-    assert draft == {"kind": "clips", "url": URL, **SETTINGS, "max_clips": 1, "include_gameplay": True}
+    assert draft == {"kind": "clips", "url": URL, **SETTINGS, "max_clips": 1,
+                     "include_gameplay": True, "include_captions": True}
     worker = Worker(repo)
     assert finish(worker, job_id).state == "completed"
     report = collect(client, worker, job_id)["report"]
@@ -236,10 +237,9 @@ def test_single_pass_uses_captured_preferences_and_delivers_a_clip(repo, wired, 
         if limited:
             raise MediaError("provider_rate_limited", "Account quota reached.", stage="model")
         passage = json.loads(contents.split("\nPassages:\n", 1)[1])[0]["lines"]
-        start, end = next((a[0], b[1]) for i, a in enumerate(passage) for b in passage[i:]
-                          if a[0] is not None and b[1] is not None and 2 <= b[1] - a[0] <= 8)
-        return SimpleNamespace(text=wire([{"clip_number": 1, "start_time": start, "end_time": end,
-            "title": "Shortlist pick", "hook": "First line", "why_viral": "A specific change", "viral_score": 8, "content_type": "fact"}]))
+        start, bounds, _ = next(line for line in passage if line[1])
+        return SimpleNamespace(text=wire([{"start_line": start, "end_line": bounds[0],
+            "title": "Shortlist pick", "why_viral": "A specific change", "viral_score": 8, "content_type": "fact"}]))
 
     monkeypatch.setattr("analyzer.generate_text", generate)
     saved = saved_job(client, **{**SETTINGS, "max_clips": 1})
@@ -290,8 +290,8 @@ def test_partial_shortlist_result_and_saved_selection_retry(repo, wired, monkeyp
             if first_result != "abstain":
                 raise MediaError("provider_unavailable", "Provider unavailable.", stage="selection")
             return SimpleNamespace(text="[]")
-        return SimpleNamespace(text=wire([{"clip_number": 1, "start_time": 12, "end_time": 19,
-            "title": "Why the room went cold", "hook": lines[1][2], "why_viral": "Visitors explain what changed.",
+        return SimpleNamespace(text=wire([{"start_line": passage["lines"][1][0], "end_line": passage["lines"][2][0],
+            "title": "Why the room went cold", "why_viral": "Visitors explain what changed.",
             "viral_score": 7, "content_type": "fact"}]))
 
     monkeypatch.setattr("analyzer.generate_text", generate)
@@ -362,8 +362,9 @@ def test_fresh_bilingual_url_renders_and_downloads_in_one_job_with_a_disputed_ov
         passages = json.loads(contents.split("\nPassages:\n", 1)[1])
         offered = [row[2] for passage in passages for row in passage["lines"]]
         assert offered == ["The entrance was closed.", question, answer]
-        return SimpleNamespace(text=wire([{"clip_number": 1, "start_time": 205, "end_time": 212,
-            "title": "The closed door", "hook": question, "why_viral": "A direct answer to the question.",
+        refs = {text: number for passage in passages for number, _, text in passage["lines"]}
+        return SimpleNamespace(text=wire([{"start_line": refs[question], "end_line": refs[answer],
+            "title": "The closed door", "why_viral": "A direct answer to the question.",
             "viral_score": 7, "content_type": "fact"}]))
 
     monkeypatch.setattr("analyzer.generate_text", rank)
@@ -384,6 +385,86 @@ def test_fresh_bilingual_url_renders_and_downloads_in_one_job_with_a_disputed_ov
     assert recipe["sequence"]["arcade_loop"] and recipe["sequence"]["audio"][0]["source"] == {
         "start_us": 205_000_000, "end_us": 212_000_000}
     assert [group["text"] for group in recipe["captions"]["groups"]] == [question, answer]
+
+
+@pytest.mark.parametrize("correction", ["fixed", "mixed", "malformed", "none"])
+def test_saved_timestamp_failure_recovers_verified_comedy_choices(repo, wired, monkeypatch, correction):
+    from app.domain.dialogue import LEGACY_PASSAGE_PROMPT_VERSION, PASSAGE_PROMPT_VERSION
+    from app.worker.versions import workflow_versions
+
+    client, _, speech = wired
+    audience = "Viewers looking for quick comebacks and funny exchanges"
+    lines = [(8.125003, 11.250007, "Did you finally fix the clock?"),
+             (12.250013, 15.775121, "Twice a day it works perfectly."),
+             (21.000017, 24.125023, "Why bring two umbrellas?"),
+             (25.250033, 27.300041, "The first one was under the weather.")]
+    speech.body = wire({"language": "en", "text": " ".join(line[2] for line in lines),
+                        "segments": [{"start": start, "end": end, "text": text} for start, end, text in lines]}).encode()
+    monkeypatch.setenv("CLIPR_SINGLE_PASS_CLIPS", "true")
+    monkeypatch.setenv("CLIPR_MODEL_REPAIR_ATTEMPTS", "1")
+    get_settings.cache_clear()
+    details = {"title": "The clock", "why_viral": "The reply turns a broken clock into a success.",
+               "viral_score": 8, "content_type": "humor"}
+    calls = []
+
+    def choose(contents, **kwargs):
+        repair = contents.startswith("Return a corrected response")
+        request = json.loads(contents.split("\n", 1)[1]) if repair else {}
+        original = request.get("original_request", contents)
+        assert audience in original
+        if "allowed ending range" not in original:
+            calls.append("seconds")
+            return SimpleNamespace(text=wire([{**details, "clip_number": 1, "hook": lines[0][2],
+                                               "start_time": 8.12, "end_time": 15.78}]))
+        calls.append("lines")
+        rows = json.loads(original.split("\nPassages:\n", 1)[1])[0]["lines"]
+        assert [row[2] for row in rows] == [line[2] for line in lines]
+        good = {**details, "start_line": rows[0][0], "end_line": rows[1][0]}
+        bad = {**details, "start_line": rows[2][0], "end_line": 987654}
+        if repair:
+            assert "Choice" in request["validation_issue"] and "through" in request["validation_issue"]
+            if correction == "fixed":
+                return SimpleNamespace(text=wire([{**bad, "title": "Two umbrellas", "end_line": rows[3][0]}]))
+            if correction == "malformed":
+                return SimpleNamespace(text="[")
+            return SimpleNamespace(text=wire([bad]))
+        return SimpleNamespace(text=wire([bad] if correction == "none" else [good, bad]))
+
+    monkeypatch.setattr("analyzer.generate_text", choose)
+    with monkeypatch.context() as before:
+        before.setattr("app.storage.job_service.workflow_versions", lambda workflow, settings:
+            workflow_versions(workflow, settings, passage_prompt=LEGACY_PASSAGE_PROMPT_VERSION))
+        old = saved_job(client, audience=audience, min_duration_seconds=2, max_duration_seconds=12, max_clips=2,
+                        include_gameplay=False, include_captions=False)
+    worker = Worker(repo)
+    failed = finish(worker, old["id"])
+    assert failed.state == "failed" and failed.errors[0].code == "invalid_model_output"
+    assert "offered line start" in failed.errors[0].message
+    monkeypatch.setattr(AssetService, "import_youtube", lambda *a: pytest.fail("Downloaded the source again"))
+    retry = client.post(f"/api/v1/projects/{failed.project_id}/creations", json={"expected_revision": failed.revision,
+        "source_job_id": failed.id, "idempotency_key": "line-reference-recovery"})
+    assert retry.status_code == 202
+    job = finish(worker, retry.json()["id"])
+    plan = worker.queue.plan_for(job.id)
+    assert plan.versions["clip_prompt"] == PASSAGE_PROMPT_VERSION and plan.parameters["clip_audience"] == audience
+    assert job.transcription_ids == failed.transcription_ids and len(speech.calls) == 1
+    assert calls == ["seconds", "seconds", "lines", "lines"] and repo.get_job(failed.id) == failed
+    cuts = worker.queue.results(job.id)["selection"].data["candidates"]
+    status = client.get(f"/status/{job.id}").json()
+    if correction == "none":
+        assert not cuts and job.state == "completed" and job.outcome == "no_candidates"
+        assert "proposed clips" in status["message"] and "manual interval" in status["message"]
+        return
+    clock = next(cut for cut in cuts if cut["title"] == "The clock")
+    assert (clock["start_us"], clock["end_us"], clock["hook"]) == (8_125_003, 15_775_121, lines[0][2])
+    if correction == "fixed":
+        assert len(cuts) == 2 and job.state == "completed"
+        other = next(cut for cut in cuts if cut["title"] == "Two umbrellas")
+        assert (other["start_us"], other["end_us"]) == (21_000_017, 27_300_041)
+    else:
+        assert len(cuts) == 1 and job.state == "partial" and job.errors[0].code == "unverified_clip_suggestions"
+    for card in status["clips"]:
+        assert card["selection_method"] == "model_shortlist" and client.get(card["download_url"]).status_code == 200
 
 
 def test_openrouter_free_model_selects_and_renders_a_clip(repo, wired, monkeypatch):

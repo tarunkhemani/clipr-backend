@@ -149,9 +149,9 @@ def public_worker_inputs(wired, monkeypatch):
 
     def choose(contents, **kwargs):
         passages = json.loads(contents.split("\nPassages:\n", 1)[1])
-        start, end, text = next(line for p in passages for line in p["lines"] if line[2] == NEIGHBOR)
-        return SimpleNamespace(text=json.dumps([{"clip_number": 1, "start_time": start,
-            "end_time": end, "title": "The library", "hook": text, "why_viral": "A specific result",
+        line = next(row[0] for p in passages for row in p["lines"] if row[2] == NEIGHBOR)
+        return SimpleNamespace(text=json.dumps([{"start_line": line,
+            "end_line": line, "title": "The library", "why_viral": "A specific result",
             "viral_score": 8, "content_type": "fact"}]))
 
     monkeypatch.setattr("analyzer.generate_text", choose)

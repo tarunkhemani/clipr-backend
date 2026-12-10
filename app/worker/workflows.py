@@ -3,7 +3,8 @@ from itertools import chain
 from uuid import UUID, uuid5
 
 from app.domain.dialogue import (
-    DialogueOptions, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION, dialogue_boundaries,
+    DialogueOptions, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPTS, PASSAGE_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION,
+    dialogue_boundaries,
 )
 from app.domain.dialogue_discovery import RANK_VERSION, REVIEW_VERSIONS, SOURCE_SCAN_VERSIONS
 from app.domain.narration import NarrationRequest
@@ -162,7 +163,8 @@ def select_clips(context, source, path):
         data["candidates"] = find_viral_clips(caption_segments(analysis.transcript), duration, str(path),
             dialogue=dialogue, options=options, audio_evidence=audio_evidence,
             **({"audience": plan.parameters["clip_audience"]} if single_pass else {}),
-            **({"passage_shortlist": True} if plan.versions["clip_prompt"] == PASSAGE_PROMPT_VERSION else {}),
+            **({"passage_shortlist": True} if plan.versions["clip_prompt"] in PASSAGE_PROMPTS else {}),
+            **({"numbered_passages": True} if plan.versions["clip_prompt"] == PASSAGE_PROMPT_VERSION else {}),
             **({"review_coverage": data.setdefault("passage_review", {})} if phrase_review else {}))
     except MediaError as error:
         stage = next(s for s in context.claim.job.stages if s.name == "selection")
@@ -178,6 +180,10 @@ def select_clips(context, source, path):
     if single_pass and "selection_method" not in data:
         for candidate in data["candidates"]:
             candidate.update(selection_method="model_shortlist", hook=candidate["units"][0]["text"])
+        if data.get("passage_review", {}).get("unverified_choices"):
+            data["selection_warning"] = MediaError("unverified_clip_suggestions",
+                "Some proposed clips could not be verified against the offered transcript lines.",
+                stage="selection").public()
         if dialogue.coverage.gaps:
             gaps = dialogue.coverage.gaps
             seconds = sum(gap.interval.end_us - gap.interval.start_us for gap in gaps) / 1_000_000
@@ -335,7 +341,8 @@ def _execute(context):
             source_scan=plan.versions.get("clip_selector") in SOURCE_SCAN_VERSIONS,
             whole_transcript=plan.versions.get("clip_selector") == TRANSCRIPT_SELECTOR_VERSION,
             transcript_payoffs=plan.versions.get("clip_prompt") != LEGACY_TRANSCRIPT_PROMPT_VERSION,
-            passage_shortlist=plan.versions.get("clip_prompt") == PASSAGE_PROMPT_VERSION,
+            passage_shortlist=plan.versions.get("clip_prompt") in PASSAGE_PROMPTS,
+            passage_prompt=plan.versions.get("clip_prompt"),
             phrase_review="clip_phrase_review" in plan.versions,
             independent_review=plan.versions.get("clip_selector") in REVIEW_VERSIONS,
             audience_ranking=plan.versions.get("clip_selector") == RANK_VERSION,
@@ -465,6 +472,8 @@ def _execute(context):
         result = clip_results(context, processed, shot_analysis=evidence)
         if selection.get("coverage_warning"):
             result.upstream_errors.append(ErrorDetail.model_validate(selection["coverage_warning"]))
+        if selection.get("selection_warning"):
+            result.upstream_errors.append(ErrorDetail.model_validate(selection["selection_warning"]))
         if evidence is not None:
             result.data["shot_analysis"] = evidence
         return result
@@ -508,7 +517,9 @@ def creation_status(queue, job):
             message += " No timed speech was found for captions."
     elif job.outcome == "no_candidates":
         review = data.get("passage_review") or {}
-        if review.get("mode") == "no_eligible_interval":
+        if review.get("unverified_choices"):
+            message = "None of the proposed clips had verifiable selections. Run selection again or choose a manual interval."
+        elif review.get("mode") == "no_eligible_interval":
             message = "No continuous passage with verified timing fits the requested clip length."
         elif review.get("mode") == "shortlist":
             message = f"No self-contained clip met your settings in the {review['offered_lines']} shortlisted lines."
@@ -522,6 +533,8 @@ def creation_status(queue, job):
         message = f"{len(data.get('clips', []))} clips ready." if job.kind == "clip_extraction" else "Your video is ready!"
         if job.state == "partial" and data.get("failures"):
             message += f" {len(data.get('failures', []))} clips failed."
+        if data.get("selection_warning"):
+            message += " " + data["selection_warning"]["message"]
         if data.get("coverage_warning"):
             message += " " + data["coverage_warning"]["message"]
         if data.get("caption_timing") == "phrase":

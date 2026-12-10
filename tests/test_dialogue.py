@@ -136,7 +136,34 @@ def test_no_eligible_passage_reports_why_before_ranking(monkeypatch, all_dispute
         "offered_lines": 0, "offered_intervals_us": [], "input_data_bytes": 0}
 
 
-def test_oversized_shortlist_spans_the_recording_and_respects_the_byte_limit(monkeypatch):
+def test_numbered_menu_matches_every_permitted_pair_even_with_internal_unclear_edges():
+    from analyzer import covered_passages, passage_text
+    from app.domain.dialogue_discovery import valid_cut_edges
+
+    segments = [span(*pair) for pair in [(100_003, 1_300_007), (1_400_009, 2_900_011),
+        (2_600_017, 4_100_021), (4_700_003, 6_000_007), (6_300_001, 7_900_023),
+        (8_500_019, 10_000_011), (11_000_013, 13_100_033), (13_500_001, 14_500_013)]]
+    lines = ["setup", "overlap", "reply", "punchline", "disputed", "setup", "other reply", "ending"]
+    analysis = transcript_fixture(timing="segment", text=" ".join(lines), segments=segments, segment_texts=lines)
+    analysis.coverage = SpeechCoverage(covered_intervals=[span(0, segments[4].start_us),
+        span(segments[4].end_us, analysis.source_interval.end_us)],
+        gaps=[CoverageGap(interval=segments[4], reason="boundary_conflict")])
+    dialogue = dialogue_boundaries(analysis, phrase_edges=True)
+    options = DialogueOptions(min_duration_us=1_200_004, max_duration_us=5_900_004)
+    duration = analysis.source_interval.end_us
+    menu = json.loads(passage_text(covered_passages(dialogue), dialogue, numbered_options=options, duration_us=duration))
+    assert [row[0] for passage in menu for row in passage["lines"]] == [1, 2, 3, 4, 6, 7, 8]
+    assert menu[0]["unusable_ends"] == [2] and menu[0]["lines"][2][1] is None
+    for passage in menu:
+        for first, ending_range, _ in passage["lines"]:
+            for last in range(1, len(lines) + 1):
+                offered = bool(ending_range and ending_range[0] <= last <= ending_range[1]
+                               and last not in passage.get("unusable_ends", []))
+                assert offered == valid_cut_edges(dialogue, options, first - 1, last - 1, duration)
+
+
+@pytest.mark.parametrize("numbered", [False, True], ids=["captured-timestamps", "numbered-lines"])
+def test_oversized_shortlist_spans_the_recording_and_respects_the_byte_limit(monkeypatch, numbered):
     import analyzer
 
     texts = [f"Topic {i} " + "अलग चर्चा " * 12 for i in range(60)]
@@ -149,11 +176,42 @@ def test_oversized_shortlist_spans_the_recording_and_respects_the_byte_limit(mon
     monkeypatch.setattr(analyzer, "PASSAGE_DATA_BYTES", 18_000)
     monkeypatch.setattr(analyzer, "generate_text", lambda *a, **kw: SimpleNamespace(text="[]"))
     assert not analyzer.find_viral_clips([], 240, dialogue=dialogue, options=options, audience="Newcomers",
-                                         passage_shortlist=True, review_coverage=coverage)
+                                         passage_shortlist=True, review_coverage=coverage, numbered_passages=numbered)
     assert coverage["mode"] == "shortlist" and 0 < coverage["input_data_bytes"] <= 18_000
     spans = sorted(coverage["offered_intervals_us"])
     assert 1 < len(spans) <= 15 and all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
     assert spans[0][0] < 20_000_000 and spans[-1][1] > 220_000_000
+
+
+@pytest.mark.parametrize("repair", ["overlap", "abstain", "provider_error"])
+def test_numbered_repair_respects_shortlist_overlap_count_and_provider_errors(repair):
+    from app.worker.passage_choices import numbered_lines, select_passage_choices
+
+    texts = [f"Joke {i}." for i in range(8)]
+    segments = [span(i * 1_000_000, (i + 1) * 1_000_000) for i in range(8)]
+    analysis = transcript_fixture(timing="segment", text=" ".join(texts), segments=segments, segment_texts=texts)
+    dialogue = dialogue_boundaries(analysis, phrase_edges=True)
+    options = DialogueOptions(min_duration_us=1_000_000, max_duration_us=4_000_000, max_choices=2)
+    offered = [numbered_lines(dialogue.units[:3], 0, options, 8_000_000),
+               numbered_lines(dialogue.units[5:], 5, options, 8_000_000)]
+    def pick(first, last, score):
+        return {"start_line": first, "end_line": last, "title": "Setup and payoff", "why_viral": "An unexpected reply",
+                "viral_score": score, "content_type": "humor"}
+    first_reply = [pick(1, 2, 7), pick(2, 3, 8), pick(6, 7, 9), pick(4, 4, 10)]
+    responses = iter([first_reply, [] if repair == "abstain" else first_reply])
+    def generate(contents):
+        if repair == "provider_error" and contents.startswith("Return a corrected response"):
+            raise MediaError("provider_unavailable", "Provider unavailable.", stage="selection")
+        return SimpleNamespace(text=json.dumps(next(responses)))
+    review = {}
+    if repair == "provider_error":
+        with pytest.raises(MediaError) as raised:
+            select_passage_choices(generate, "Choose the jokes.", offered, dialogue, options, 8_000_000, review)
+        assert raised.value.code == "provider_unavailable" and not review
+    else:
+        choices = select_passage_choices(generate, "Choose the jokes.", offered, dialogue, options, 8_000_000, review)
+        assert [(c.start_line, c.end_line) for c in choices] == ([] if repair == "abstain" else [(6, 7), (2, 3)])
+        assert bool(review.get("unverified_choices")) == (repair == "overlap")
 
 
 def test_coarse_segment_refs_stay_whole_and_transcription_gaps_partition_cuts():

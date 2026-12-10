@@ -9,6 +9,7 @@ from app.providers.model_output import ModelOutputRuleError, clip_choices, valid
 from app.domain.dialogue import ending
 from app.domain.dialogue_discovery import valid_cut_edges
 from app.domain.timeline import Interval
+from app.worker.passage_choices import PROMPT as NUMBERED_PASSAGE_PROMPT, numbered_lines, select_passage_choices
 from audio_analyzer import (
     DialogueAudioEvidence,
     analyze_audio,
@@ -137,17 +138,20 @@ def shortlist_passages(scored, limit=15):
     return selected
 
 
-def passage_text(candidates, dialogue):
+def passage_text(candidates, dialogue, *, numbered_options=None, duration_us=None):
     passages = []
     for candidate in candidates:
         units = dialogue.units[candidate["start_seg_idx"]:candidate["end_seg_idx"] + 1]
-        rows = [[unit.source.start_us / 1e6 if unit.start_clear else None,
-                 unit.source.end_us / 1e6 if unit.end_clear else None, unit.text] for unit in units]
         first, last = candidate["start_seg_idx"], candidate["end_seg_idx"]
+        if numbered_options is not None:
+            passage = numbered_lines(units, first, numbered_options, duration_us)
+        else:
+            passage = {"lines": [[unit.source.start_us / 1e6 if unit.start_clear else None,
+                                  unit.source.end_us / 1e6 if unit.end_clear else None, unit.text] for unit in units]}
         sections = dialogue.coverage_sections
         before = dialogue.units[first - 1] if first and sections[first - 1] == sections[first] else None
         after = dialogue.units[last + 1] if last + 1 < len(sections) and sections[last + 1] == sections[last] else None
-        passages.append({"lines": rows, "context_before": before.text[:180] if before else None,
+        passages.append({**passage, "context_before": before.text[:180] if before else None,
             "context_after": after.text[:180] if after else None,
             **({"audio": candidate["audio_evidence"]} if "audio_evidence" in candidate else {})})
     return json.dumps(passages, ensure_ascii=False, separators=(",", ":"))
@@ -182,6 +186,15 @@ def has_eligible_cut(dialogue, passages, options):
     return False
 
 
+def passage_cut(dialogue, first, last):
+    units = dialogue.units[first:last + 1]
+    start_us, end_us = units[0].source.start_us, units[-1].source.end_us
+    text = " ".join(unit.text for unit in units)
+    return {"start": start_us / 1e6, "end": end_us / 1e6, "start_us": start_us, "end_us": end_us,
+            "duration": (end_us - start_us) / 1e6, "start_seg_idx": first, "end_seg_idx": last, "text": text,
+            "first_segment": units[0].text, "last_segment": units[-1].text, "word_count": len(text.split())}
+
+
 def cut_from_passages(start, end, passages, dialogue, options, duration_us):
     for passage in passages:
         if not passage["start"] <= start < end <= passage["end"]:
@@ -190,11 +203,7 @@ def cut_from_passages(start, end, passages, dialogue, options, duration_us):
         first = next((i for i in indices if dialogue.units[i].start_clear and dialogue.units[i].source.start_us / 1e6 == start), None)
         last = next((i for i in indices if dialogue.units[i].end_clear and dialogue.units[i].source.end_us / 1e6 == end), None)
         if first is not None and last is not None and valid_cut_edges(dialogue, options, first, last, duration_us):
-            units = dialogue.units[first:last + 1]
-            text = " ".join(unit.text for unit in units)
-            return {"start": start, "end": end, "start_us": units[0].source.start_us, "end_us": units[-1].source.end_us,
-                    "duration": end - start, "start_seg_idx": first, "end_seg_idx": last, "text": text,
-                    "first_segment": units[0].text, "last_segment": units[-1].text, "word_count": len(text.split())}
+            return passage_cut(dialogue, first, last)
     raise ModelOutputRuleError("Use an offered line start and line end from one passage, within the requested length.")
 
 
@@ -652,19 +661,30 @@ def snap_to_boundaries(start: float, end: float, segments: list,
 def find_viral_clips(segments: list, video_duration: int,
                      video_path: str = None, *, dialogue=None, options=None,
                      audio_evidence: DialogueAudioEvidence | None = None, audience=None, passage_shortlist=False,
-                     review_coverage=None) -> list:
+                     review_coverage=None, numbered_passages=False) -> list:
     """Build, shortlist, and validate cuts using the captured evidence mode."""
 
     from app.core.observability import log_event
+    duration_us = round(video_duration * 1e6)
+    if numbered_passages and review_coverage is None:
+        review_coverage = {}
+
+    def format_passages(candidates):
+        return passage_text(candidates, dialogue, numbered_options=options if numbered_passages else None,
+                            duration_us=duration_us)
+
     full = []
+    candidates_text = None
     if review_coverage is not None:
         full = covered_passages(dialogue)
         if not has_eligible_cut(dialogue, full, options):
             review_coverage.update(mode="no_eligible_interval", source_lines=len(dialogue.units),
                                    offered_lines=0, offered_intervals_us=[], input_data_bytes=0)
             return []
-        if len(passage_text(full, dialogue).encode("utf-8")) > PASSAGE_DATA_BYTES:
+        candidates_text = format_passages(full)
+        if len(candidates_text.encode("utf-8")) > PASSAGE_DATA_BYTES:
             full = []
+            candidates_text = None
     if dialogue is not None and not full:
         windows = create_dialogue_windows(dialogue, options)
         if not windows and audience is not None:
@@ -712,13 +732,13 @@ def find_viral_clips(segments: list, video_duration: int,
             candidate["audio_evidence"] = audio_evidence.for_interval(interval)
     log_event("candidate_review_started", item_count=len(top_candidates))
 
-    # Step 4: Gemini final selection
-    candidates_text = (passage_text(top_candidates, dialogue) if passage_shortlist
-                       else format_candidates(top_candidates, dialogue, full_cuts=audience is not None))
+    if candidates_text is None:
+        candidates_text = (format_passages(top_candidates) if passage_shortlist
+                           else format_candidates(top_candidates, dialogue, full_cuts=audience is not None))
     if review_coverage is not None:
         while top_candidates and len(candidates_text.encode("utf-8")) > PASSAGE_DATA_BYTES:
             top_candidates.remove(max(top_candidates, key=lambda cut: len(cut["text"].encode("utf-8"))))
-            candidates_text = passage_text(top_candidates, dialogue)
+            candidates_text = format_passages(top_candidates)
         review_coverage.update(mode="covered_transcript" if full else "shortlist", source_lines=len(dialogue.units),
             offered_lines=sum(c["end_seg_idx"] - c["start_seg_idx"] + 1 for c in top_candidates),
             offered_intervals_us=[[c["start_us"], c["end_us"]] for c in top_candidates],
@@ -730,8 +750,9 @@ def find_viral_clips(segments: list, video_duration: int,
         choice_options = {}
     else:
         if passage_shortlist:
-            prompt = PASSAGE_PROMPT.format(max_choices=options.max_choices, minimum=options.min_duration_us / 1e6,
-                                           maximum=options.max_duration_us / 1e6) + "\nPassages:\n" + candidates_text
+            template = NUMBERED_PASSAGE_PROMPT if numbered_passages else PASSAGE_PROMPT
+            prompt = template.format(max_choices=options.max_choices, minimum=options.min_duration_us / 1e6,
+                                     maximum=options.max_duration_us / 1e6) + "\nPassages:\n" + candidates_text
         else:
             prompt = DIALOGUE_SELECTION_PROMPT.format(max_choices=options.max_choices, candidates=candidates_text)
         if audience is not None:
@@ -745,14 +766,17 @@ def find_viral_clips(segments: list, video_duration: int,
         return generate_text(contents, temperature=0.15, max_tokens=2000, json_output=True)
     by_bounds = {} if full else {(c["start"], c["end"]): c for c in top_candidates}
 
-    def resolve_passage(start, end):
-        cut = cut_from_passages(start, end, top_candidates, dialogue, options, round(video_duration * 1e6))
+    def score_passage(cut):
+        start, end = cut["start"], cut["end"]
         if (start, end) not in by_bounds:
             scored_cut = score_window(cut, [cut], audio_data)
             if audio_evidence is not None:
                 scored_cut["audio_evidence"] = audio_evidence.for_interval(Interval(start_us=cut["start_us"], end_us=cut["end_us"]))
             by_bounds[(start, end)] = scored_cut
         return by_bounds[(start, end)]
+
+    def resolve_passage(start, end):
+        return score_passage(cut_from_passages(start, end, top_candidates, dialogue, options, duration_us))
 
     def validate(raw):
         choices = clip_choices(raw, top_candidates, video_duration,
@@ -766,7 +790,16 @@ def find_viral_clips(segments: list, video_duration: int,
                 raise ValueError("Choose one opening for the same answer")
         return choices
 
-    clips = validated_generate(generate, prompt=prompt, stage="selection", validate=validate)
+    if numbered_passages:
+        choices = select_passage_choices(generate, prompt, json.loads(candidates_text), dialogue, options, duration_us,
+                                         review_coverage)
+        clips = []
+        for choice in choices:
+            cut = score_passage(passage_cut(dialogue, choice.start_line - 1, choice.end_line - 1))
+            clips.append({**choice.model_dump(), "start_time": cut["start"], "end_time": cut["end"],
+                          "hook": cut["first_segment"]})
+    else:
+        clips = validated_generate(generate, prompt=prompt, stage="selection", validate=validate)
 
     # Step 5: Validate + snap to sentence boundaries
     validated = []
