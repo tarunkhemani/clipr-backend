@@ -95,9 +95,12 @@ def download_with_retry(attempt, youtube_url, *, limits, started):
 def downloaded_video(attempt, youtube_url):
     """Start the full-file validation budget only after a complete transfer."""
     from app.storage.resource_service import current_execution
+    from app.providers.usage import current_recorder
 
     limits = ImportLimits.configured(youtube=True)
     path, info, url = download_with_retry(attempt, youtube_url, limits=limits, started=time.monotonic())
+    if recorder := current_recorder():
+        recorder.report_progress(0.7)
     limits = replace(limits, timeout_seconds=get_settings().youtube_validation_timeout_seconds)
     try:
         yield path, info, url, limits, time.monotonic()
@@ -114,6 +117,7 @@ def downloaded_video(attempt, youtube_url):
 
 def download_into(attempt, youtube_url, *, limits=None, started=None):
     from app.providers.retry import ProviderError, retry_timeout
+    from app.providers.usage import current_recorder
     url = canonical_youtube_url(youtube_url)
     limits, settings = limits or ImportLimits.configured(youtube=True), get_settings()
     started = started if started is not None else time.monotonic()
@@ -125,17 +129,30 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
     payload = {"url": url, "output_template": template, "result_path": str(result_path),
                "ffmpeg": binary("ffmpeg"), "cookie_file": str(settings.cookie_file) if settings.cookie_file else None,
                "limits": asdict(limits)}
+    recorder = current_recorder()
+    progress_path = Path(attempt.path(".json")) if recorder else None
+    if progress_path:
+        payload["progress_path"] = str(progress_path)
     request_path.write_text(json.dumps(payload), encoding="utf-8")
     last_check = last_advance = None
+    reported_percent = 0
     media_sizes = {}
     def monitor():
-        nonlocal last_check, last_advance, media_sizes
+        nonlocal last_check, last_advance, media_sizes, reported_percent
         now = time.monotonic()
         if last_check is not None and now - last_check < .2:
             return
         last_check = now
         limits.remaining(started)
         limits.check_disk(attempt.directory)
+        if progress_path:
+            try:
+                percent = int(progress_path.read_text(encoding="ascii"))
+            except (FileNotFoundError, ValueError):
+                percent = 0
+            if reported_percent < percent < 100:
+                recorder.report_progress(0.7 * percent / 100)
+                reported_percent = percent
         # Streams plus the merged file can coexist. The child's progress hook
         # separately enforces the sum of received stream bytes.
         size = 0

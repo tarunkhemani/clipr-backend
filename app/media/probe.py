@@ -168,13 +168,14 @@ def probe_media(path: str | Path, *, required: tuple[str, ...] = (), allowed_for
 
 
 def validate_media(path: str | Path, *, required: tuple[str, ...] = ("video",), timeout: float = 300,
-                   allowed_formats: tuple[str, ...] = (), metadata: MediaProbe | None = None) -> MediaProbe:
+                   allowed_formats: tuple[str, ...] = (), metadata: MediaProbe | None = None, progress=None) -> MediaProbe:
     metadata = (metadata or probe_media(path, required=required, allowed_formats=allowed_formats)).require(*required)
     restrictions = ["-protocol_whitelist", "file,pipe", "-format_whitelist", ",".join(allowed_formats)] if allowed_formats else []
     try:
         decode_threads = min(8, os.cpu_count() or 1)
         run_process([binary("ffmpeg"), "-v", "error", "-xerror", "-err_detect", "explode", "-nostdin", "-threads", str(decode_threads), *restrictions, "-i", str(Path(path).resolve()),
-                     "-map", "0:v?", "-map", "0:a?", "-threads", "2", "-f", "null", "-"], timeout=timeout)
+                     "-map", "0:v?", "-map", "0:a?", "-threads", "2", *(["-nostats", "-progress", "pipe:1"] if progress else []),
+                     "-f", "null", "-"], timeout=timeout, **({"progress": progress} if progress else {}))
     except MediaError as error:
         if error.code == "process_failed":
             raise MediaError("media_decode_failed", "The media file could not be fully decoded.", stage="validation") from error

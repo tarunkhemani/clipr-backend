@@ -49,6 +49,11 @@ def youtube_failure(error, *, transferring=False):
     elif any(isinstance(item, ExtractorError) and "requested format is not available" in item.orig_msg.lower() for item in chain):
         code = "provider_format_unavailable"
         message = "YouTube did not offer a video format Clipr could import. Upload the video file."
+    elif any(isinstance(item, ExtractorError) and "confirm you're not a bot" in
+             item.orig_msg.casefold().replace("’", "'") for item in chain):
+        return ProviderError("provider_verification_required",
+            "YouTube asked this server to verify it is human. Upload a copy of the video to find clips with your saved settings.",
+            stage="import")
     elif any(isinstance(item, ExtractorError) and item.expected for item in chain):
         code = "provider_source_unavailable"
         message = "YouTube did not make this video available. Check that the link opens or upload the video file."
@@ -70,8 +75,11 @@ def picture_encoding(track):
     codec = (track.get("vcodec") or "").split(".")[0]
     if not all(track.get(key) for key in ("width", "height", "fps")) or codec in {"", "none", "images"}:
         return None
+    # Enhanced-bitrate playlists can be much larger than the regular encode
+    # at the same resolution. yt-dlp labels these variants "Premium".
+    premium = "premium" in (track.get("format_note") or "").casefold()
     return (track["width"], track["height"], round(track["fps"]), "vp9" if codec == "vp09" else codec,
-            track.get("dynamic_range") or "SDR")
+            track.get("dynamic_range") or "SDR", premium)
 
 
 def source_formats(info, max_bytes, *, hls_only=False):
@@ -139,11 +147,27 @@ def perform(payload, factory=None):
     limits = ImportLimits(**payload["limits"])
     directory = Path(payload["output_template"]).parent
     received, finished = {}, []
+    fractions = {}
+    track_count, reported_percent = 1, 0
+    progress_path = payload.get("progress_path")
     def progress(event):
+        nonlocal reported_percent
         key = event.get("filename") or event.get("tmpfilename")
         if key:
             received[key] = max(received.get(key, 0), event.get("downloaded_bytes") or 0)
             limits.check_bytes(sum(received.values()))
+            if progress_path:
+                total = event.get("total_bytes") or event.get("total_bytes_estimate")
+                if event.get("status") == "finished":
+                    fractions[key] = 1
+                elif total and total > 0:
+                    fractions[key] = min(1, received[key] / total)
+                elif event.get("fragment_count") and event.get("fragment_index") is not None:
+                    fractions[key] = event["fragment_index"] / event["fragment_count"]
+                percent = min(99, int(100 * sum(fractions.values()) / track_count))
+                if percent >= reported_percent + 2:
+                    Path(progress_path).write_text(str(percent), encoding="ascii")
+                    reported_percent = percent
         limits.check_disk(directory)
 
     class CaptureResult(PostProcessor):
@@ -193,7 +217,9 @@ def perform(payload, factory=None):
         shutil.copyfile(payload["cookie_file"], cookie_copy)
         options["cookiefile"] = str(cookie_copy)
     def download(ydl, info, tracks):
-        nonlocal transferring, last_http_failure
+        nonlocal transferring, last_http_failure, track_count
+        track_count = len(tracks or info.get("requested_formats") or [info])
+        fractions.clear()
         preflight = {**info, "requested_formats": tracks} if tracks else info
         validate_youtube_metadata(preflight, payload["url"], limits)
         if tracks:

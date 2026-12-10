@@ -160,8 +160,8 @@ def upload_body(file_field="file", fields=()):
 
 
 @asynccontextmanager
-async def receive_upload(request, store, *, file_field="file", fields=()):
-    limits, started = ImportLimits.configured(), time.monotonic()
+async def receive_upload(request, store, *, file_field="file", fields=(), limits=None):
+    limits, started = limits or ImportLimits.configured(), time.monotonic()
     content_type, options = parse_options_header(request.headers.get("content-type", ""))
     raw = content_type == b"application/octet-stream" and file_field == "file"
     boundary = options.get(b"boundary")

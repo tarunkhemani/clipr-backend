@@ -433,7 +433,12 @@ def test_advancing_youtube_download_survives_the_old_transfer_and_job_cutoffs(ap
             path = picture if index < 10 else folder / ("audio.part" if index < 13 else "merged.temp.mp4")
             with path.open("ab") as output:
                 output.write(b"x" * (1024 if index < 10 else 1))
+            if entry == "worker" and index == 3:
+                Path(payload["progress_path"]).write_text("50")
             monitor()
+            if entry == "worker" and index == 3:
+                status = client.get(f"/status/{job.id}").json()
+                assert status["progress"] == 8 and status["message"] == "Downloading video from YouTube."
         path = folder / "final.mp4"
         shutil.copyfile(source, path)
         Path(payload["result_path"]).write_text(json.dumps({"filepath": str(path), "metadata": INFO}))
@@ -441,6 +446,11 @@ def test_advancing_youtube_download_survives_the_old_transfer_and_job_cutoffs(ap
     def decode(*args, timeout, **kwargs):
         nonlocal now
         assert timeout == 7200
+        if entry == "worker":
+            status = client.get(f"/status/{job.id}").json()
+            assert status["progress"] == 17 and "Download complete" in status["message"]
+            kwargs["progress"]("out_time_us=600000")
+            assert client.get(f"/status/{job.id}").json()["progress"] > 17
         now += 1800
         return full_decode(*args, timeout=timeout, **kwargs)
 
@@ -660,6 +670,69 @@ def test_peak_playlist_bandwidth_does_not_downgrade_an_hd_source():
     assert source_formats(info, 3200 * mib) == [ultra, sound]
 
 
+def test_enhanced_bitrate_playlist_does_not_borrow_the_regular_tracks_size():
+    from tools.download_source import source_formats
+
+    direct = {"format_id": "248", "width": 1920, "height": 1080, "fps": 25, "vcodec": "vp9",
+              "acodec": "none", "protocol": "https", "filesize": 702057527}
+    regular = {**direct, "format_id": "614", "vcodec": "vp09.00.40.08", "protocol": "m3u8_native",
+               "tbr": 2414.797, "filesize": None}
+    premium = {**regular, "format_id": "616", "format_note": "Premium", "tbr": 4040.427}
+    audio = {"format_id": "234", "vcodec": "none", "acodec": "aac", "protocol": "m3u8_native"}
+    info = {"formats": [audio, regular, direct, premium], "duration": 4909}
+    assert [f["format_id"] for f in source_formats(info, 1024 ** 3)] == ["614", "234"]
+    assert source_formats(info, 3 * 1024 ** 3)[0]["format_id"] == "616"
+
+
+def test_failed_import_accepts_original_with_saved_clip_settings(api, media, monkeypatch):
+    from app.domain.base import new_id
+    from app.worker.runtime import Worker
+    from test_dialogue_ranking import saved_job
+
+    app, client = api
+    repo = app.app.state.repository
+    def blocked(self, url):
+        raise StoreError("provider_verification_required", "YouTube requested verification.", 403)
+    monkeypatch.setattr(AssetService, "import_youtube", blocked)
+    worker = Worker(repo)
+    failed = saved_job(client, audience="Comedy", include_captions=False, max_clips=2)
+    upload = f"/api/v1/jobs/{failed['id']}/source-upload"
+    path = f"/api/v1/projects/{failed['project_id']}/creations"
+    body = (media / "landscape_audio.mp4").read_bytes()
+    raw = {"Content-Type": "application/octet-stream"}
+    assert client.post(upload, content=body, headers=raw).status_code == 409
+    assert worker.run_once() and repo.get_job(failed["id"]).state == "failed"
+    monkeypatch.setenv("CLIPR_IMPORT_MAX_BYTES", str(len(body) - 1))
+    monkeypatch.setenv("CLIPR_YOUTUBE_MAX_BYTES", str(len(body)))
+    get_settings.cache_clear()
+    assert client.post("/api/v1/assets/upload", content=body, headers=raw).status_code == 413
+    assert client.post(upload, content=body + b"x", headers=raw).status_code == 413
+    assert client.post(upload, content=png(), headers=raw).status_code == 422
+    result = client.post(upload, files={"file": ("original.mp4", body, "video/mp4")})
+    assert result.status_code == 201, result.text
+    asset = result.json()
+    assert asset["provenance"]["source_identity"] == URL and asset["provenance"]["origin"] == "upload"
+    request = {"expected_revision": failed["revision"], "idempotency_key": "replacement", "source_job_id": failed["id"],
+               "replacement_asset_id": asset["id"]}
+    assert client.post(path, json={**request, "source_job_id": None}).status_code == 409
+    other = client.post("/api/v1/assets/upload", content=png(), headers=raw).json()
+    assert client.post(path, json={**request, "replacement_asset_id": other["id"]}).status_code == 409
+    accepted = client.post(path, json=request)
+    assert accepted.status_code == 202, accepted.text
+    job = accepted.json()
+    assert client.post(path, json=request).json()["id"] == job["id"]
+    plan = worker.queue.plan_for(job["id"])
+    assert plan.parameters["url"] == URL and plan.parameters["source_asset_id"] == asset["id"]
+    assert (plan.parameters["audience"], plan.parameters["include_captions"], plan.parameters["max_clips"]) == ("Comedy", False, 2)
+    assert plan.stages == ["import", "transcription", "selection", "render"]
+    assert worker.run_once() and repo.get_job(job["id"]).stages[0].artifact_ids == [asset["id"]]
+    draft_url = f"/api/v1/projects/{job['project_id']}/draft"
+    draft = client.get(draft_url).json()["draft"]
+    assert client.put(draft_url, json={"expected_revision": job["revision"], "save_id": new_id(), "name": "Edited source",
+                                      "draft": {**draft, "url": "https://www.youtube.com/watch?v=Different_1"}}).status_code == 200
+    assert client.post(path, json={**request, "expected_revision": job["revision"] + 1, "idempotency_key": "edited"}).status_code == 409
+
+
 def test_youtube_byte_limit_inherits_explicit_import_caps():
     from app.core.settings import load_settings
 
@@ -852,6 +925,7 @@ def test_youtube_access_error_names_the_source_without_exposing_the_stream_url(t
 
 @pytest.mark.parametrize("kind,expected_code", [
     ("format", "provider_format_unavailable"), ("unavailable", "provider_source_unavailable"),
+    ("verification", "provider_verification_required"),
     ("merge", "provider_media_merge_failed"), ("unknown", "provider_request_failed"),
 ])
 def test_worker_records_youtube_failure_without_inventing_http_status(api, monkeypatch, kind, expected_code):
@@ -866,6 +940,9 @@ def test_worker_records_youtube_failure_without_inventing_http_status(api, monke
             raise ExtractorError("Requested format is not available. sig=private", expected=True)
         if kind == "unavailable":
             raise ExtractorError("Private video. sig=private", expected=True)
+        if kind == "verification":
+            raise DownloadError("YouTube refused the request") from ExtractorError(
+                "Sign in to confirm you’re not a bot. sig=private", expected=True)
         if kind == "merge":
             raise DownloadError("Postprocessing: sig=private") from PostProcessingError("sig=private")
         raise DownloadError("sig=private")

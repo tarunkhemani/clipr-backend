@@ -108,6 +108,8 @@ class JobService:
                 raise StoreError("invalid_script", "Write at least 20 words before creating a video.")
             workflow, parameters = "script_video", {"script": draft.script, "voice": draft.voice}
         retained_source, retained_analysis, retained_selection_job_id = None, None, None
+        if request.replacement_asset_id and not request.source_job_id:
+            raise StoreError("clip_source_job_mismatch", "Choose the clip job whose YouTube import failed.", 409)
         if request.source_job_id is not None:
             prior_job = self.repository.get_job(request.source_job_id)
             prior_plan = self.queue.plan_for(prior_job.id)
@@ -121,7 +123,14 @@ class JobService:
             if prior_job.state == "failed" or retry_render:
                 self.queue._validate_checkpoints(prior_job, results)
             retry_selection = states.get("selection") == "failed" and states.get("transcription") == "completed"
-            if prior_job.state == "failed" and not (retry_selection or retry_render):
+            if request.replacement_asset_id:
+                if prior_job.state != "failed" or states.get("import") != "failed":
+                    raise StoreError("clip_source_job_mismatch", "Choose a clip job whose YouTube import failed.", 409)
+                retained_source = self.repository.get_asset(request.replacement_asset_id)
+                if (retained_source.provenance.origin != "upload" or retained_source.metadata.kind != "video"
+                        or retained_source.provenance.source_identity != prior_plan.parameters["url"]):
+                    raise StoreError("clip_source_job_mismatch", "Upload the video for this failed YouTube link.", 409)
+            elif prior_job.state == "failed" and not (retry_selection or retry_render):
                 imported = results.get("import")
                 source_id = imported.data.get("source_asset_id") if imported else None
                 if (states.get("import") != "completed" or states.get("transcription") != "failed"

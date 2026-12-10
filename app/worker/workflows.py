@@ -545,6 +545,13 @@ def creation_status(queue, job):
         message = "Waiting before retrying " + current.name.replace("_", " ") + ". Completed earlier work is preserved."
     elif job.state == "queued" and not queue.status()["running"]:
         message = "Queued. Start the local processing worker to continue."
+    elif current.name == "import" and current.state == "running":
+        if plan.parameters.get("source_asset_id"):
+            message = "Checking the saved video."
+        elif current.progress >= 0.7:
+            message = "Download complete. Checking the video and audio."
+        else:
+            message = "Downloading video from YouTube."
     else:
         message = ("Queued for " if job.state == "queued" else "Processing ") + current.name.replace("_", " ") + "."
     if job.waiting_for and not job.cancel_requested_at:
@@ -552,7 +559,8 @@ def creation_status(queue, job):
     return {"job_id": job.id, "project_id": job.project_id, "revision": job.revision, "status": state,
         "client_id": job.client_id, "idempotency_key": job.idempotency_key,
         "usage_url": f"/api/v1/jobs/{job.id}/usage",
-        "progress": 100 if terminal and job.state in {"completed", "partial"} else int(100 * sum(s.state == "completed" for s in job.stages) / max(1, len(job.stages))),
+        "progress": 100 if terminal and job.state in {"completed", "partial"} else int(100 * sum(
+            1 if s.state == "completed" else s.progress if s.state == "running" else 0 for s in job.stages) / max(1, len(job.stages))),
         "message": message, "stage": current.name, "clips": data.get("clips", []),
         "waiting_for": job.waiting_for,
         "retry_at": current.retry_at.isoformat() if current.retry_at else None,

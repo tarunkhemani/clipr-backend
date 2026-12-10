@@ -10,15 +10,15 @@ The site serves the React workspace, including the Clips tool and project histor
 
 ## When YouTube declines an import
 
-During the launch check, YouTube requested human verification when the Mumbai host tried to download a NASA video. The worker completed the project using the publisher's original video file.
+YouTube sometimes asks the Mumbai server for human verification before it will supply a public video. In the failed project, choose the corresponding original under **Source video**. After the upload finishes, select **Find clips from this file**. Freeclip checks the video and starts a new revision with the project's audience, clip lengths, gameplay and caption choices.
 
-If you have the corresponding original video and permission to process it, open the failed job and copy its project URL, including `?job=`. From the workspace root, run the following with your actual project link and file path.
+For command-line recovery, open the failed job and copy its project URL, including `?job=`. From the workspace root, pass that link and the path to a video you have permission to process.
 
 ```powershell
 backend/.venv/Scripts/python.exe backend/deploy/owner/recover.py "<failed Freeclip project URL>" "D:\Videos\original.mp4"
 ```
 
-The tool uploads the file over authenticated HTTPS and checks its SHA-256. Through AWS Systems Manager it queues a new revision in the same project using the existing saved-source workflow and the project's current clip preferences. It prints the results link. Repeating the command for the same job and file returns the same recovery. The site's **Review video** button continues to open manual review. [Recovery command](recover.py) · [Saved-source submission](resume_source.py)
+The tool uses the site's authenticated upload and submission endpoints, verifies the file's SHA-256 and prints the results link. Repeating the command for the same failed job and file returns the accepted recovery. [Recovery command](recover.py)
 
 ## Server operations
 

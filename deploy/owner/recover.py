@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 from urllib.parse import parse_qs, urlsplit
 
 import requests
@@ -27,28 +26,6 @@ def job_id(value):
     if not re.fullmatch("[a-f0-9]{32}", value):
         raise argparse.ArgumentTypeError("Use the failed job ID or its Freeclip project URL.")
     return value
-
-
-def submit_saved_source(failed, asset, checksum, revision):
-    if not re.fullmatch("[a-f0-9]{32}", asset) or not re.fullmatch("[a-f0-9]{64}", checksum):
-        raise ValueError("Invalid source asset or checksum")
-    stacks = aws("cloudformation", "describe-stacks", "--stack-name", "freeclip-owner")["Stacks"]
-    instance = next(o["OutputValue"] for o in stacks[0]["Outputs"] if o["OutputKey"] == "InstanceId")
-    script = Path(__file__).with_name("resume_source.py").read_text(encoding="utf-8")
-    command = (f"docker exec -i freeclip-api-1 python -B - {failed} {asset} {checksum} {int(revision)} "
-               f"<<'FREECLIP_PY'\n{script}\nFREECLIP_PY")
-    request = {"DocumentName": "AWS-RunShellScript", "InstanceIds": [instance],
-               "Comment": "Recover a Freeclip owner source", "Parameters": {"commands": [command]}}
-    with tempfile.TemporaryDirectory() as scratch:
-        path = Path(scratch) / "request.json"
-        path.write_text(json.dumps(request), encoding="utf-8")
-        sent = aws("ssm", "send-command", "--cli-input-json", "file://" + str(path))
-    target = ["--command-id", sent["Command"]["CommandId"], "--instance-id", instance]
-    subprocess.run([*AWS, "ssm", "wait", "command-executed", *target], capture_output=True)
-    reply = aws("ssm", "get-command-invocation", *target)
-    if reply["Status"] != "Success":
-        raise RuntimeError(reply["StandardErrorContent"].strip() or reply["Status"])
-    return json.loads(reply["StandardOutputContent"].strip().splitlines()[-1])
 
 
 def recover(failed, source):
@@ -78,14 +55,23 @@ def recover(failed, source):
         draft.raise_for_status()
         revision = draft.json()["project"]["current_revision"]
         video.seek(0)
-        upload = site.post(ORIGIN + "/api/v1/assets/upload", data=video,
+        limits = get("/api/v1/capabilities")
+        limits.raise_for_status()
+        budgets = limits.json()
+        upload = site.post(f"{ORIGIN}/api/v1/jobs/{failed}/source-upload", data=video,
                            headers={"Content-Type": "application/octet-stream", "Origin": ORIGIN},
-                           timeout=(15, 1200), allow_redirects=False)
+                           timeout=(15, 30 + budgets["youtube_download_timeout_seconds"] + budgets["youtube_validation_timeout_seconds"]),
+                           allow_redirects=False)
         upload.raise_for_status()
         asset = upload.json()
         if asset["sha256"] != checksum:
             raise ValueError("The hosted upload checksum differs from the local file.")
-        return submit_saved_source(failed, asset["id"], checksum, revision)
+        submission = site.post(f"{ORIGIN}/api/v1/projects/{project}/creations", headers={"Origin": ORIGIN},
+            json={"source_job_id": failed, "replacement_asset_id": asset["id"], "expected_revision": revision,
+                  "client_id": "owner-file-recovery", "idempotency_key": failed + ":" + checksum},
+            timeout=120, allow_redirects=False)
+        submission.raise_for_status()
+        return submission.json()
 
 
 if __name__ == "__main__":

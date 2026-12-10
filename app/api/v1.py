@@ -1,4 +1,6 @@
+from dataclasses import replace
 import logging
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
@@ -14,9 +16,10 @@ from app.domain.retention import AssetLifecycle, RetentionStatus
 from app.domain.drafts import DraftSave, ProjectCreationRequest, ProjectWorkspace
 from app.domain.export import ExportSpec
 from app.domain.retry import JobRetryRequest
-from app.domain.records import (Asset, AssetReference, CaptionSidecarFormat, ErrorResponse, Export, Job, JobEvent,
+from app.domain.records import (Asset, AssetReference, CaptionSidecarFormat, ErrorResponse, Export, Job, JobEvent, Provenance,
                                 JobKind, JobRequest, Project, ProjectCreate, ProjectRevision, ProjectUpdate, RevisionSave)
 from app.media.errors import MediaError
+from app.media.import_limits import ImportLimits
 from app.media.youtube import canonical_youtube_url
 from app.storage.asset_service import AssetService, MAX_IMPORT_BYTES
 from app.storage.repository import StoreError
@@ -221,6 +224,24 @@ async def upload_asset(request: Request, repo: Repo):
     async with import_slot(request.app), receive_upload(request, repo.store) as upload:
         return await offload(AssetService(repo).import_owned, upload.attempt, upload.path, upload.filename,
                              limits=upload.limits, started=upload.started)
+
+
+@router.post("/jobs/{job_id}/source-upload", response_model=Asset, status_code=201, tags=["jobs"],
+             description="Supply the original video for a failed YouTube import. Submit its asset ID with the failed job ID to resume automatic clip selection.",
+             openapi_extra=upload_body())
+async def upload_job_source(job_id: Id, request: Request, repo: Repo):
+    job = repo.get_job(job_id)
+    plan = JobQueue(repo).plan_for(job_id)
+    if (job.kind != "clip_extraction" or job.state != "failed" or not plan or not plan.parameters.get("url")
+            or not any(stage.name == "import" and stage.state == "failed" for stage in job.stages)):
+        raise StoreError("clip_source_job_mismatch", "Choose a clip job whose YouTube import failed.", 409)
+    limits = ImportLimits.configured(youtube=True)
+    async with import_slot(request.app, operation="youtube_import"), receive_upload(request, repo.store, limits=limits) as upload:
+        name = upload.filename.replace("\\", "/").rsplit("/", 1)[-1][:255] if upload.filename else None
+        provenance = Provenance(origin="upload", original_name=name, source_identity=plan.parameters["url"])
+        return await offload(AssetService(repo).import_owned, upload.attempt, upload.path, require_video=True,
+                             provenance=provenance, started=time.monotonic(),
+                             limits=replace(limits, timeout_seconds=get_settings().youtube_validation_timeout_seconds))
 
 
 class YouTubeImport(Versioned):
