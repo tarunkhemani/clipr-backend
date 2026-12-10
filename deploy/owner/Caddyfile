@@ -1,0 +1,42 @@
+{
+	admin off
+}
+
+freeclip.studio {
+	route {
+		basic_auth {
+			owner __OWNER_HASH__
+		}
+		@crossSite {
+			not method GET HEAD OPTIONS
+			header Sec-Fetch-Site cross-site
+		}
+		respond @crossSite 403
+		@foreignOrigin {
+			not method GET HEAD OPTIONS
+			header Origin *
+			not header Origin https://freeclip.studio
+		}
+		respond @foreignOrigin 403
+		header {
+			X-Content-Type-Options nosniff
+			X-Frame-Options DENY
+			Referrer-Policy same-origin
+		}
+		handle /api/v1/* {
+			reverse_proxy 127.0.0.1:8000 {
+				header_up -Authorization
+			}
+		}
+		handle_path /api/* {
+			reverse_proxy 127.0.0.1:8000 {
+				header_up -Authorization
+			}
+		}
+		handle {
+			root * /srv/site
+			try_files {path} /index.html
+			file_server
+		}
+	}
+}

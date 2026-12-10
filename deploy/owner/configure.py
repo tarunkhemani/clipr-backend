@@ -1,0 +1,41 @@
+"""Render the personal workspace configuration from its two encrypted parameters."""
+import os
+from pathlib import Path
+import subprocess
+
+import boto3
+
+
+def main():
+    os.umask(0o077)
+    store = boto3.client("ssm", region_name="ap-south-1")
+
+    def parameter(name):
+        value = store.get_parameter(Name=f"/freeclip/owner/{name}", WithDecryption=True)["Parameter"]["Value"]
+        if not value or len(value.splitlines()) != 1 or value != value.strip():
+            raise ValueError(f"Invalid {name} parameter")
+        return value
+
+    def write(path, contents):
+        staged = path.with_name(path.name + ".new")
+        staged.write_text(contents, encoding="utf-8")
+        staged.replace(path)
+
+    directory = Path("/etc/freeclip")
+    gateway = directory / "gateway"
+    gateway.mkdir(parents=True, exist_ok=True)
+    password = parameter("site-password")
+    hashed = subprocess.run(["htpasswd", "-niBC", "12", "owner"], input=password + "\n",
+                            text=True, capture_output=True, check=True).stdout.strip().split(":", 1)[1]
+    template = Path(__file__).with_name("Caddyfile").read_text(encoding="utf-8")
+    write(gateway / "Caddyfile", template.replace("__OWNER_HASH__", hashed))
+    write(directory / "workspace.env", "\n".join([
+        "CLIPR_DATA_DIR=/data", "CLIPR_TEXT_PROVIDER=codex", "CLIPR_SINGLE_PASS_CLIPS=true",
+        "CLIPR_CODEX_MODEL=gpt-6-luna", "CLIPR_CORS_ORIGINS=https://freeclip.studio",
+        "CLIPR_LOCAL_MAX_PENDING_JOBS=4", "CLIPR_LOCAL_DAILY_JOB_LIMIT=24",
+        "CLIPR_IMPORT_DISK_RESERVE_BYTES=1073741824", "GROQ_API_KEY=" + parameter("groq"), "",
+    ]))
+
+
+if __name__ == "__main__":
+    main()

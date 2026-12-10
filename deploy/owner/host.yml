@@ -1,0 +1,95 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Single-owner Clipr workspace with HTTPS ingress and Systems Manager administration
+Parameters:
+  Vpc:
+    Type: AWS::EC2::VPC::Id
+  Subnet:
+    Type: AWS::EC2::Subnet::Id
+  UbuntuImage:
+    Type: AWS::EC2::Image::Id
+  AddressAllocation:
+    Type: String
+    AllowedPattern: 'eipalloc-[0-9a-f]+'
+Resources:
+  Ingress:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Freeclip web traffic and TLS certificate validation
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: LimitParameterReads
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Deny
+                Action: [ssm:GetParameter, ssm:GetParameters]
+                NotResource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/freeclip/owner/site-password
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/freeclip/owner/groq
+  HostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref HostRole]
+  Configuration:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        InstanceType: t3.small
+        ImageId: !Ref UbuntuImage
+        CreditSpecification: {CpuCredits: standard}
+        MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1}
+        IamInstanceProfile: {Name: !Ref HostProfile}
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {VolumeType: gp3, VolumeSize: 48, Encrypted: true, DeleteOnTermination: false}
+        TagSpecifications:
+          - ResourceType: volume
+            Tags: [{Key: Project, Value: freeclip}, {Key: Name, Value: freeclip-owner-data}]
+        UserData:
+          Fn::Base64: |
+            #!/bin/bash
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            umask 077
+            fallocate -l 3G /freeclip.swap
+            chmod 600 /freeclip.swap
+            mkswap /freeclip.swap
+            swapon /freeclip.swap
+            echo '/freeclip.swap none swap sw 0 0' >> /etc/fstab
+            umask 022
+            apt-get -o Acquire::Retries=4 update
+            apt-get -o Acquire::Retries=4 install -y --no-install-recommends docker.io git ca-certificates apache2-utils python3-boto3
+            systemctl enable --now docker
+            install -d -m 0755 /opt/freeclip
+            touch /opt/freeclip/host-ready
+  Host:
+    Type: AWS::EC2::Instance
+    Properties:
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref Ingress]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Configuration
+        Version: !GetAtt Configuration.LatestVersionNumber
+      Tags: [{Key: Name, Value: freeclip-owner}, {Key: Project, Value: freeclip}]
+  PublicAddress:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !Ref AddressAllocation
+      InstanceId: !Ref Host
+Outputs:
+  InstanceId:
+    Value: !Ref Host
