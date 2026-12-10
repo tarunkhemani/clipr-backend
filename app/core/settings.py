@@ -46,6 +46,7 @@ class Settings:
     scene_concurrency: int = 3
     job_timeout_seconds: int = 30 * 60
     youtube_job_timeout_seconds: int = youtube_download_timeout_seconds + youtube_validation_timeout_seconds + job_timeout_seconds
+    saved_youtube_job_min_seconds: int = 0
     job_max_bytes: int = 2 * 1024 * 1024 * 1024
     job_max_provider_calls: int = 256
     worker_poll_ms: int = 500
@@ -188,6 +189,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         scene_concurrency=positive("CLIPR_SCENE_CONCURRENCY", 3),
         job_timeout_seconds=job_timeout,
         youtube_job_timeout_seconds=youtube_job_timeout,
+        saved_youtube_job_min_seconds=nonnegative("CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS"),
         job_max_bytes=positive("CLIPR_JOB_MAX_BYTES", 2 * 1024 * 1024 * 1024),
         job_max_provider_calls=positive("CLIPR_JOB_MAX_PROVIDER_CALLS", 256),
         worker_poll_ms=positive("CLIPR_WORKER_POLL_MS", 500),

@@ -196,6 +196,56 @@ def test_ranked_form_options_and_sparse_retry_keep_published_clip(repo, wired, t
             max_duration_us=8_000_000, max_choices=2), ranking_settings={"audience": BRIEF, "profile": "dialogue"})
 
 
+@pytest.mark.parametrize("change_captions", [False, True])
+def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, monkeypatch, change_captions):
+    client, _, speech = wired
+    speech.body = wire(long_payload(SOURCE)).encode()
+    calls, renders = [], []
+    monkeypatch.setattr("app.providers.text_generation.get_genai_client", ranked_model(calls))
+    extract = clipper.extract_clip
+
+    def interrupted(path, start, end, output, **kwargs):
+        renders.append((start, end))
+        if len(renders) == 2:
+            raise MediaError("job_time_limit", "The render reached its deadline.", stage="render")
+        return extract(path, start, end, output, **kwargs)
+
+    monkeypatch.setattr(clipper, "extract_clip", interrupted)
+    saved = saved_job(client, **SETTINGS, include_gameplay=False, include_captions=False)
+    worker = Worker(repo)
+    first = finish(worker, saved["id"])
+    assert first.state == "partial" and first.stages[-1].state == "failed"
+    status = client.get("/status/" + first.id).json()
+    old, = status["clips"]
+    original = client.get(old["download_url"]).content
+    count = len(calls)
+    project = "/api/v1/projects/" + first.project_id
+    revision = first.revision
+    if change_captions:
+        workspace = client.get(project + "/draft").json()
+        updated = client.put(project + "/draft", json={"expected_revision": revision, "save_id": new_id(),
+            "name": workspace["project"]["name"], "draft": {**workspace["draft"], "include_captions": True}})
+        assert updated.status_code == 200
+        revision = updated.json()["project"]["current_revision"]
+    retry = client.post(project + "/creations", json={"expected_revision": revision,
+        "source_job_id": first.id, "idempotency_key": "resume-render"})
+    assert retry.status_code == 202, retry.json()
+    second = finish(worker, retry.json()["id"])
+    assert second.state == "completed" and second.transcription_ids == first.transcription_ids
+    assert len(speech.calls) == 1 and len(calls) == count
+    first_cut, second_cut = renders[:2]
+    assert renders[2:] == ([first_cut, second_cut] if change_captions else [second_cut])
+    cards = client.get("/status/" + second.id).json()["clips"]
+    assert [card["clip_number"] for card in cards] == [1, 2]
+    assert cards[0]["asset_id"] != old["asset_id"]
+    assert client.get(old["download_url"]).content == original
+    current = client.get(cards[0]["download_url"]).content
+    assert (current == original) is (not change_captions)
+    for job, card in ((first, old), (second, cards[0])):
+        response = client.get(f"/api/v1/jobs/{job.id}/outputs/{card['asset_id']}/playback?revision={job.revision}")
+        assert response.status_code == 200 and response.json()["job_id"] == job.id
+
+
 def test_compatibility_options_reopen_and_count_is_an_upper_bound(repo, wired, monkeypatch):
     client, _, speech = wired
     speech.body = wire(long_payload(SOURCE)).encode()

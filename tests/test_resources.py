@@ -229,6 +229,9 @@ def test_job_deadline_survives_stage_changes_and_a_worker_restart(repo):
     (None, {"CLIPR_JOB_TIMEOUT_SECONDS": "900"}, 900), ("long", {"CLIPR_JOB_TIMEOUT_SECONDS": "900"}, 900),
     (None, {"CLIPR_JOB_TIMEOUT_SECONDS": "900", "CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
     ("long", {"CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
+    ("long", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200"}, 16200),
+    ("short", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200", "CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
+    ("different_url", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200"}, 1800),
 ])
 def test_youtube_clip_deadline_covers_the_captured_source_and_survives_restart(repo, saved, config, expected):
     settings = load_settings({"CLIPR_ENV_FILE": "", "CLIPR_DATA_DIR": str(repo.store.root), **config})

@@ -133,7 +133,7 @@ class ResourceService:
                     if (asset.metadata.kind == "video" and (asset.provenance.provider == "youtube" or asset.provenance.origin == "upload")
                             and asset.provenance.source_identity == plan.parameters["url"]):
                         duration = ((asset.metadata.duration_us or 0) + 999_999) // 1_000_000
-                        timeout = min(ceiling, max(timeout, duration))
+                        timeout = min(ceiling, max(timeout, duration, self.settings.saved_youtube_job_min_seconds))
         return self._new(connection, job.id, job.kind, now, job_id=job.id, timeout=timeout)
 
     def bind(self, context):

@@ -193,21 +193,21 @@ def select_clips(context, source, path):
     return StageOutput(data=data, no_candidates=not data["candidates"])
 
 
-def creation_cache_hash(context, item=0):
-    stage = next(s for s in context.claim.job.stages if s.name == context.claim.stage)
+def creation_cache_hash(context, item=0, *, job=None):
+    stage = next(s for s in (job or context.claim.job).stages if s.name == context.claim.stage)
     return digest({"stage_input": stage.input_hash, "versions": context.claim.plan.versions,
                    "renderer": "creation-publication-v1", "item": item})
 
 
-def cached_creation(context, kind, item=0):
-    job = context.claim.job
+def cached_creation(context, kind, item=0, *, job=None):
+    job = job or context.claim.job
     try:
         existing = context.repository.resolve_alias(kind, job.id, item)
     except StoreError as error:
         if error.code != "asset_missing":
             raise
         return None
-    cached = CacheService(context.repository).find("creation", creation_cache_hash(context, item), scope=job.id)
+    cached = CacheService(context.repository).find("creation", creation_cache_hash(context, item, job=job), scope=job.id)
     if cached is None or cached.id != existing:
         # Never repeat provider work or serve a damaged/unversioned alias while
         # pretending it matches the current immutable render request.
@@ -216,7 +216,7 @@ def cached_creation(context, kind, item=0):
     return cached
 
 
-def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=None):
+def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=None, saved_recipe=None):
     context.check()
     assets = AssetService(context.repository)
     job = context.claim.job
@@ -231,7 +231,11 @@ def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=
                       for aid in result.artifact_ids})
     asset = assets._record(path, metadata, media_type, Provenance(origin="derived", parent_asset_ids=parents))
     from app.storage.playback_service import captured_recipe, write_playback_data
-    recipe = captured_recipe(context.repository, job, asset.id, getattr(context, "render_recipes", {}), path)
+    if saved_recipe is None:
+        recipe = captured_recipe(context.repository, job, asset.id, getattr(context, "render_recipes", {}), path)
+    else:
+        recipe = saved_recipe.model_copy(update={"job_id": job.id, "project_id": job.project_id,
+                                                 "revision": job.revision, "output_asset_id": asset.id})
     if recipe:
         from app.storage.playback_service import source_ids
         asset = asset.model_copy(update={"provenance": asset.provenance.model_copy(update={
@@ -258,7 +262,8 @@ def clip_results(context, processed, *, shot_analysis=None):
                     "duration": clip["duration"], "download_url": f"/download/clip/{context.claim.job.id}/{clip['clip_number']}",
                     **({"selection_method": clip["selection_method"]} if "selection_method" in clip else {}),
                     **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})}
-                asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"], card, shot_analysis)
+                asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"], card, shot_analysis,
+                                         saved_recipe=clip.get("saved_recipe"))
                 clips.append({**card, "asset_id": asset.id})
                 continue
             except Exception as error:
@@ -270,6 +275,70 @@ def clip_results(context, processed, *, shot_analysis=None):
             **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})})
     clips.sort(key=lambda card: card["clip_number"])
     return StageOutput(artifact_ids=[card["asset_id"] for card in clips], errors=errors, data={"clips": clips, "failures": failures})
+
+
+def recover_rendered_clips(context, candidates, directory):
+    """Carry checked MP4s into a saved-selection retry with revision-bound playback."""
+    from shutil import copyfile
+    from app.media.export import EXPORT_VERSION
+    from app.media.versions import render_fingerprints
+    from app.storage.asset_service import sha256_file
+    from app.storage.playback_service import PlaybackService
+    from app.storage.resource_service import before_write
+
+    repo, plan = context.repository, context.claim.plan
+    prior = repo.get_job(plan.parameters["retained_selection_job_id"])
+    prior_plan = context.queue.plan_for(prior.id)
+    render = next((s for s in prior.stages if s.name == "render"), None)
+    if (prior.project_id != context.claim.job.project_id or prior.kind != "clip_extraction" or prior.state != "partial"
+            or not render or render.state != "failed" or not prior_plan or prior_plan.versions != plan.versions):
+        return {}, None
+    # The retained source and transcript are verified through their stage outputs.
+    # Compare every other plan input, including captions, framing and gameplay.
+    bindings = {"source_asset_id", "retained_analysis_id", "retained_selection_job_id", "transcription_model"}
+    def preferences(parameters):
+        return {k: v for k, v in parameters.items() if k not in bindings}
+    if preferences(prior_plan.parameters) != preferences(plan.parameters):
+        return {}, None
+    previous = context.queue.results(prior.id)
+    if (not previous.get("render") or any(previous.get(stage) != context.result(stage)
+            for stage in ("import", "transcription", "selection"))):
+        return {}, None
+    output = previous["render"].data
+    cards = {card["clip_number"]: card for card in output.get("clips", [])
+             if isinstance(card, dict) and isinstance(card.get("clip_number"), int) and card.get("asset_id")}
+    restored = {}
+    for candidate in candidates:
+        number = candidate["clip_number"]
+        card = cards.get(number, {})
+        asset_id = card.get("asset_id")
+        if asset_id not in prior.artifact_ids or asset_id not in render.artifact_ids:
+            continue
+        try:
+            asset = cached_creation(context, "clip", number, job=prior)
+            if asset is None or asset.id != asset_id:
+                continue
+            recipe = PlaybackService(repo)._recipe(prior, asset_id)
+            if recipe.renderer_version != EXPORT_VERSION or recipe.dependency_versions != render_fingerprints():
+                continue
+            _, path = repo.asset_path(asset_id)
+        except StoreError as error:
+            if error.code in {"asset_changed", "asset_missing", "asset_expired", "cache_result_unvalidated",
+                              "playback_unavailable", "playback_invalid", "playback_output_mismatch"}:
+                continue
+            raise
+        destination = directory / f"{context.claim.job.id}_clip{number}.mp4"
+        with repo.store.attempt() as attempt:
+            temporary = attempt.path(".mp4")
+            before_write(temporary, asset.size_bytes)
+            copyfile(path, temporary)
+            def validate(copy):
+                if sha256_file(copy) != asset.sha256:
+                    raise StoreError("asset_changed", "The saved clip changed while it was being recovered.", 409)
+            repo.store.publish(attempt, temporary, destination, validate=validate, inputs=(path,))
+        restored[number] = {**candidate, "output_path": str(destination), "status": "success",
+                            "duration": card.get("duration", asset.metadata.duration_us / 1_000_000), "saved_recipe": recipe}
+    return restored, (output.get("shot_analysis") if restored else None)
 
 
 def execute(context):
@@ -452,6 +521,11 @@ def _execute(context):
                                   else cached.metadata.duration_us / 1_000_000})
         evidence = context.claim.results.get("render")
         evidence = evidence.data.get("shot_analysis") if evidence else None
+        if pending and parameters.get("retained_selection_job_id"):
+            restored, prior_evidence = recover_rendered_clips(context, pending, directory)
+            processed.extend(restored.values())
+            pending = [item for item in pending if item["clip_number"] not in restored]
+            evidence = evidence or prior_evidence
         if pending:
             layouts = {}
             if "shot_detection" in plan.versions and (not draft_selection or "transcript_framing" in plan.versions):

@@ -14,6 +14,10 @@ YouTube sometimes asks the Mumbai server for human verification before it will s
 
 When you paste the same link again, the private owner site first asks YouTube for the video. If YouTube again requests human verification, Freeclip can use a source previously accepted for that exact video in the owner's workspace. It checks the stored file and SHA-256 before reuse. This cross-project lookup is enabled in the authenticated single-owner deployment with `CLIPR_REUSE_SAVED_YOUTUBE_SOURCES`. Shared deployments default to off.
 
+The owner worker allows up to 4½ hours for a saved-video retry, the same ceiling as a fresh link. HD rendering on its standard-credit EC2 instance can take longer than the source video's running time after its burst credits run out. `CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS` applies to new jobs with a verified import for the same URL. Its default is zero, and `CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS` caps the resulting deadline.
+
+If a render stops after publishing some clips, **Retry from saved video** can carry those MP4s into the new revision. It verifies each file and its saved playback settings. It renders missing clips, and renders fresh outputs when you change options such as captions or gameplay.
+
 For command-line recovery, open the failed job and copy its project URL, including `?job=`. From the workspace root, pass that link and the path to a video you have permission to process.
 
 ```powershell
