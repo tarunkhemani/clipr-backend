@@ -8,7 +8,7 @@ from app.media.speech_audio import WAV_HEADER_BUDGET
 from app.providers.speech_normalization import text_key
 
 CHUNK_VERSION = "speech-chunks-v1"
-MERGE_VERSION = "speech-occurrence-merge-v1"
+MERGE_VERSION = "speech-occurrence-merge-v2"
 MAX_BOUNDARY_PAIRS = 250_000
 
 
@@ -25,6 +25,21 @@ def plan_chunks(duration_us, limits):
     if count > limits.max_chunks:
         raise MediaError("transcription_too_many_chunks", "This recording exceeds the local transcription chunk budget.", stage="transcription")
     return [Interval(start_us=i * (window - overlap), end_us=min(duration_us, i * (window - overlap) + window)) for i in range(count)]
+
+
+def tail_repair_window(chunk, following, overlap_us):
+    """Put an unmeasured ending inside a short request with audio on both sides."""
+    if not chunk.has_only_boundary_conflicts:
+        return None
+    window, after = chunk.source_interval, following.source_interval
+    tail = next((g.interval for g in chunk.coverage.gaps if g.interval.end_us == window.end_us), None)
+    if tail is None or tail.start_us >= after.start_us:
+        return None
+    start = max(window.start_us + 1, tail.start_us - overlap_us)
+    end = min(after.end_us - 1, window.end_us + overlap_us)
+    if end <= window.end_us or end - start > window.end_us - window.start_us:
+        return None
+    return Interval(start_us=start, end_us=end)
 
 
 def union(intervals):
@@ -49,9 +64,23 @@ def complement(interval, intervals):
 
 
 def coverage_for(interval, chunks, conflicts):
-    analyzed = union(c.source_interval for c in chunks if c.outcome in {"speech", "no_speech"})
+    partials = [c for c in chunks if c.has_only_boundary_conflicts]
+    complete = [c.source_interval for c in chunks if c.outcome in {"speech", "no_speech"}]
+    analyzed = union(complete + [c.source_interval for c in partials])
     gaps = [CoverageGap(interval=i, reason="untranscribed") for i in complement(interval, analyzed)]
-    gaps += [CoverageGap(interval=i, reason="boundary_conflict") for i in union(conflicts)]
+    unmeasured = complement(interval, complete + [i for c in partials for i in c.coverage.covered_intervals])
+    disputed = list(conflicts)
+    for chunk in partials:
+        for gap in chunk.coverage.gaps:
+            if gap.interval.end_us == chunk.source_interval.end_us:
+                # A second measured window can supply missing tail audio. Actual
+                # disagreements between observations still come from merge_chunks.
+                disputed.extend(Interval(start_us=max(gap.interval.start_us, part.start_us),
+                                         end_us=min(gap.interval.end_us, part.end_us))
+                                for part in unmeasured if _overlap(gap.interval, part) > 0)
+            else:
+                disputed.append(gap.interval)
+    gaps += [CoverageGap(interval=i, reason="boundary_conflict") for i in union(disputed)]
     gaps.sort(key=lambda g: g.interval.start_us)
     return SpeechCoverage(covered_intervals=complement(interval, [g.interval for g in gaps]), gaps=gaps)
 

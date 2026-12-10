@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import sqlalchemy as sa
 
 from app.domain.base import Rational
+from app.domain.clip_review import clip_picture_and_sound_hash
 from app.domain.framing import FramingSave, FramingSubject, FramingWorkspace
 from app.domain.hashing import digest
 from app.domain.playback import RenderRecipe
@@ -18,9 +19,10 @@ from app.domain.export import ExportSpec
 from app.domain.timeline import (CapturedClip, CropKeyframe, FramingRegion, FramingSaveReceipt,
                                  Interval, ProtectedArea, Sequence, SequenceItem, Transcript, Word)
 from app.media.ass_captions import render_ass
+from app.media.arcade_split import picture_spec
 from app.media.captions import track_from_sequence
 from app.media.clip_edit import caption_cues, reviewed_shots
-from app.media.framing import framing_filters, layout_mode, panel_filters
+from app.media.framing import framing_filters, layout_mode, panel_filters, resized_crop_x
 from app.media.framing_regions import project_sequence_regions
 from app.media.probe import probe_media
 from app.media.shot_framing import compose_faces, face_regions, full_height_width, panel_crop, union_boxes
@@ -33,7 +35,8 @@ from app.worker.queue import JobQueue
 
 def matches(sequence, capture):
     saved = sequence.captured_clip
-    return saved is not None and saved.model_dump(exclude={"receipts"}) == capture.model_dump(exclude={"receipts"})
+    identity = {"receipts", "original_sequence_hash"}
+    return saved is not None and saved.model_dump(exclude=identity) == capture.model_dump(exclude=identity)
 
 
 def geometry_for_asset(asset):
@@ -64,13 +67,13 @@ def _reset_sequence(automatic, saved):
     return saved.model_copy(update={"items": items, "captured_clip": automatic.captured_clip})
 
 
-def validate_clip_layout(sequence, spec, path, captions):
+def validate_clip_layout(sequence, spec, video, captions):
+    spec = picture_spec(spec, sequence.arcade_loop)
     if len(sequence.items) > 64:
         raise StoreError("export_track_limit", "This edit contains more than 64 picture intervals.", 422)
     for item in sequence.items:
         if spec.frame_boundary(item.timeline.start_us) == spec.frame_boundary(item.timeline.end_us):
             raise StoreError("edit_shorter_than_frame", "An edited shot has no output frame. Move the boundary by a frame.", 422)
-    video = probe_media(path).require("video").video
     for item in sequence.items:
         if item.panels:
             panel_filters(video, spec, item.panels, "video", "picture")
@@ -139,6 +142,7 @@ class FramingService:
         sequence = Sequence.model_validate(recipe.sequence.model_copy(deep=True, update={"items": items, "captured_clip": capture,
             "captions": cues, "captions_required": bool(cues),
             **({"caption_style": recipe.captions.style, "protected_areas": recipe.captions.protected_areas} if recipe.captions else {})}).model_dump())
+        sequence.captured_clip.original_sequence_hash = clip_picture_and_sound_hash(sequence)
         transcript = None
         speech = results.get("transcription")
         if speech and speech.data.get("analysis_id"):
@@ -263,7 +267,7 @@ class FramingService:
                 if original is None:
                     raise StoreError("framing_item_mismatch", "This correction belongs to another captured shot.", 409)
                 spec = ExportSpec.from_sequence(sequence)
-                resolved = self._resolve(original, request.override, asset, _subjects(reset.items, samples), samples, spec)
+                resolved = self._resolve(original, request.override, asset, _subjects(reset.items, samples), samples, picture_spec(spec, sequence.arcade_loop))
                 # Resolve from the automatic shot, never from an accumulating crop.
                 sequence.items = [resolved if item.id == original.id else item for item in sequence.items]
                 receipts = [*sequence.captured_clip.receipts, FramingSaveReceipt(save_id=request.save_id, client_id=client_id,
@@ -297,7 +301,8 @@ class FramingService:
                     needed.add(transcript.raw_asr_asset_id)
                 snapshot.asset_ids = sorted(set(snapshot.asset_ids) | needed)
                 captions, _ = track_from_sequence(sequence, snapshot.transcripts)
-                validate_clip_layout(sequence, spec, self.assets.resolve(asset.id)[1], captions)
+                video = probe_media(self.assets.resolve(asset.id)[1], required=("video",)).video
+                validate_clip_layout(sequence, spec, video, captions)
                 saved_revision = self.repository.save(job.project_id, current.revision, snapshot, connection=connection).revision
         return self._workspace(data, saved_revision)
 
@@ -314,5 +319,10 @@ def captured_render_options(repository, sequence):
         raise StoreError("framing_recipe_mismatch", "The saved framing does not match its captured recipe.", 409)
     if (len(sequence.items) == 1 and sequence.items[0].framing_override is None
             and sequence.items[0].source == capture.source):
-        return {"fit": recipe.fit, "crop_x": recipe.crop_x}
+        crop_x = recipe.crop_x
+        if crop_x is not None and bool(sequence.arcade_loop) != bool(recipe.sequence.arcade_loop):
+            original = picture_spec(recipe.spec, recipe.sequence.arcade_loop)
+            target = picture_spec(ExportSpec.from_sequence(sequence), sequence.arcade_loop)
+            crop_x = resized_crop_x(repository.asset_path(capture.source_asset_id)[1], crop_x, original, target, changed_aperture=True)
+        return {"fit": recipe.fit, "crop_x": crop_x}
     return {"fit": recipe.fit}

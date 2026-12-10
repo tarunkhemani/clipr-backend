@@ -11,7 +11,8 @@ from app.domain.export import ExportSpec
 from app.domain.hashing import digest
 from app.domain.proxy import round_fraction
 from app.domain.timeline import AudioItem, CaptionStyle, ClipReviewDecision, Interval, ReviewedCut, Sequence
-from app.media.captions import fit_clip_phrases, seconds_us, track_from_sequence
+from app.media.captions import captions_for_fit_clip, fit_clip_phrases, reflow_fit_captions, seconds_us, track_from_sequence
+from app.media.arcade_split import loop_identity, picture_spec
 from app.media.clip_edit import caption_cues, retimed_cues, reviewed_shots, saved_shots
 from app.media.export import media_origin
 from app.media.import_limits import ImportLimits
@@ -60,7 +61,7 @@ class ClipReviewService:
         self.queue = JobQueue(repository)
 
     def _source(self, job, results):
-        source = results.get("import")
+        source = results.get("import") or results.get("prepare_source")
         speech = results.get("transcription")
         source_id = source.data.get("source_asset_id") if source else None
         analysis_id = speech.data.get("analysis_id") if speech else None
@@ -128,7 +129,13 @@ class ClipReviewService:
             raise StoreError("clip_review_job_mismatch", "Choose a finished clip job and its saved revision.", 409)
         results = self.queue.results(job_id)
         uploaded = job.outcome == "manual_ready"
-        asset, analysis = (self._uploaded_source(job, results), None) if uploaded else self._source(job, results)
+        if uploaded:
+            asset, analysis = self._uploaded_source(job, results), None
+            speech = results.get("transcription")
+            if speech and speech.data.get("outcome") not in {"no_audio", "no_speech"}:
+                asset, analysis = self._source(job, results)
+        else:
+            asset, analysis = self._source(job, results)
         analysis_id = analysis.id if analysis else None
         proposed = cut_id = recipe = None
         method = "manual"
@@ -163,10 +170,21 @@ class ClipReviewService:
                 group.model_copy(update={"id": cue.id}) for group, cue in zip(recipe.captions.groups, cues, strict=True)]})
         else:
             captions = None
+        if recipe:
+            original_loop = recipe.sequence.arcade_loop
+            include_captions = bool(recipe.captions)
+        else:
+            plan = self.queue.plan_for(job_id)
+            original_loop = plan.parameters.get("arcade_loop") if plan else None
+            include_captions = analysis is not None and (not plan or plan.parameters.get("include_captions", True))
+        if sequence and sequence.reviewed_cut:
+            include_captions = sequence.reviewed_cut.captions_enabled
+        include_gameplay = bool(sequence.arcade_loop if sequence else original_loop)
         before, after = _neighboring_turns(analysis, proposed or (decision.source if decision else None))
         return ClipReview(project_id=job.project_id, job_id=job_id, job_revision=revision, current_revision=current.revision,
             source_asset=asset, analysis_id=analysis_id, output_asset_id=output_id, cut_id=cut_id, selection_method=method,
-            proposed=proposed, before=before, after=after, decision=decision, sequence=sequence, captions=captions), current, analysis, recipe
+            proposed=proposed, before=before, after=after, decision=decision, sequence=sequence, captions=captions,
+            include_gameplay=include_gameplay, include_captions=include_captions), current, analysis, recipe, original_loop
 
     def read(self, job_id, revision, output_id=None):
         return self._workspace(job_id, revision, output_id)[0]
@@ -175,7 +193,7 @@ class ClipReviewService:
         if request.choice == "manual":
             return self.edit(job_id, ClipReviewEdit(revision=request.revision, expected_revision=request.expected_revision,
                                                    interval=request.interval))
-        workspace, current, _, _ = self._workspace(job_id, request.revision, request.output_asset_id)
+        workspace, current, *_ = self._workspace(job_id, request.revision, request.output_asset_id)
         decision = ClipReviewDecision(job_id=job_id, source_asset_id=workspace.source_asset.id, analysis_id=workspace.analysis_id,
             output_asset_id=workspace.output_asset_id,
             cut_id=workspace.cut_id, source=workspace.proposed, choice=request.choice)
@@ -194,9 +212,29 @@ class ClipReviewService:
         return workspace.model_copy(update={"decision": decision, "current_revision": saved.revision})
 
     def edit(self, job_id, request):
+        return self._edit(job_id, request, self._workspace(job_id, request.revision, request.output_asset_id))
+
+    def change_options(self, job, output_id, options):
+        context = self._workspace(job.id, job.revision, output_id)
+        review = context[0]
+        changes = options.model_dump(exclude={"expected_revision"}, exclude_none=True)
+        if all(getattr(review, field) == value for field, value in changes.items()):
+            return review
+        if options.expected_revision != review.current_revision:
+            previous = self.repository.get_revision(job.project_id, options.expected_revision)
+            prior = next((s for s in previous.snapshot.sequences if s.captured_clip and
+                          s.captured_clip.output_asset_id == output_id), None)
+            if prior != review.sequence:
+                raise StoreError("revision_conflict", "This clip has newer edits. Check its saved version and try again.",
+                                 409, current_revision=review.current_revision)
+        interval = review.sequence.reviewed_cut.source if review.sequence and review.sequence.reviewed_cut else review.proposed
+        return self._edit(job.id, ClipReviewEdit(revision=job.revision, expected_revision=review.current_revision,
+                                                 output_asset_id=output_id, interval=interval, **changes), context)
+
+    def _edit(self, job_id, request, context):
         from app.storage.framing_service import FramingService, validate_clip_layout
 
-        workspace, current, analysis, recipe = self._workspace(job_id, request.revision, request.output_asset_id)
+        workspace, current, analysis, recipe, original_loop = context
         source, asset = request.interval, workspace.source_asset
         if source.end_us > asset.metadata.duration_us:
             raise StoreError("clip_review_interval_outside_source", "Use a start and end within the saved source duration.", 422)
@@ -207,35 +245,47 @@ class ClipReviewService:
         elif previous is None or previous.reviewed_cut and previous.reviewed_cut.source != source:
             _, _, automatic, *_ = framing._capture(job_id, request.output_asset_id, request.revision, workspace.cut_id)
         base = previous or automatic
+        enabled = workspace.include_captions if request.include_captions is None else request.include_captions
+        if enabled and analysis is None:
+            raise StoreError("clip_captions_unavailable", "This video has no timed transcript for captions.", 422)
         cut = ReviewedCut(job_id=job_id, analysis_id=workspace.analysis_id, source_asset_id=asset.id, source=source,
-            captions_enabled=(previous.reviewed_cut.captions_enabled if previous and previous.reviewed_cut else
-                              bool(recipe.captions) if recipe else analysis is not None))
+                          captions_enabled=enabled)
         previous_source = (previous.reviewed_cut.source if previous and previous.reviewed_cut else workspace.proposed)
         sequence_id = base.id if base else _manual_sequence_id(job_id, asset.id)
         duration = source.end_us - source.start_us
+        arcade_loop = base.arcade_loop if base else original_loop
+        if request.include_gameplay is False:
+            arcade_loop = None
+        elif request.include_gameplay and not arcade_loop:
+            arcade_loop = original_loop or loop_identity()
         style = request.caption_style or (base.caption_style if base else CaptionStyle())
         cues = base.captions if base else []
         try:
+            spec = ExportSpec.from_sequence(base).model_copy(update={"duration_us": duration}) if base else ExportSpec(duration_us=duration)
+            picture = picture_spec(spec, arcade_loop)
             if set(request.caption_text) - {cue.id for cue in cues}:
                 raise StoreError("clip_caption_changed", "The selected caption changed. Reload the review before editing its text.", 409)
             cues = [cue.model_copy(update={"text": request.caption_text.get(cue.id, cue.text)}) for cue in cues]
             same_bounds = previous_source == source
-            if not same_bounds:
-                cues = retimed_cues(analysis.transcript, source, sequence_id, style, previous_source, cues) if cut.captions_enabled else []
+            new_cues = enabled and not cues
+            if analysis and (new_cues or (not same_bounds and (enabled or cues))):
+                cues = retimed_cues(analysis.transcript, source, sequence_id, style, previous_source, cues)
+            if request.include_captions is True and not cues:
+                raise StoreError("clip_captions_unavailable", "There is no timed speech in this interval.", 422)
             items = base.items if base and same_bounds else reviewed_shots(automatic.items if automatic else [], source, sequence_id, asset.id)
             if not same_bounds and previous:
                 items = saved_shots(items, previous.items, source.start_us)
             if request.manual_framing:
                 items = [framing._resolve(items[0], request.manual_framing, asset, [], [],
-                                          ExportSpec(duration_us=duration))]
+                                          picture)]
             timeline = Interval(start_us=0, end_us=duration)
             original = base.audio[0] if base and base.audio else None
             audio = [AudioItem(id=original.id if original else digest({"sequence": sequence_id, "audio": asset.id})[:32],
                 asset_id=asset.id, source=source, timeline=timeline, role="original", gain=original.gain if original else 1)
                 ] if asset.metadata.has_audio else []
             values = base.model_dump() if base else {"id": sequence_id}
-            sequence = Sequence.model_validate({**values, "reviewed_cut": cut, "items": items, "duration_us": duration,
-                "audio": audio, "captions": cues, "caption_style": style, "captions_required": bool(cues)})
+            sequence = Sequence.model_validate({**values, "reviewed_cut": cut, "items": items, "duration_us": duration, "arcade_loop": arcade_loop,
+                "audio": audio, "captions": cues, "caption_style": style, "captions_required": enabled and bool(cues)})
             transcripts = current.snapshot.transcripts
             if analysis:
                 prior = next((entry for entry in transcripts if entry.id == analysis.transcript.id), None)
@@ -244,10 +294,6 @@ class ClipReviewService:
                 elif prior != analysis.transcript:
                     raise StoreError("clip_review_transcript_mismatch", "The measured transcript changed. Reopen the captured source.", 409)
             captions, _ = track_from_sequence(sequence, transcripts)
-            if not base and not request.caption_style and captions:
-                captions = fit_clip_phrases(captions, sequence.width, sequence.height)
-                sequence = sequence.model_copy(update={"caption_style": captions.style})
-            spec = ExportSpec.from_sequence(sequence)
         except ValidationError as error:
             raise StoreError("invalid_clip_edit", "The trim, crop or captions exceed the supported timeline limits.", 422) from error
         decision = workspace.decision
@@ -261,7 +307,16 @@ class ClipReviewService:
             raise StoreError("revision_conflict", "Newer edits exist. Reload the review before saving.", 409,
                              current_revision=current.revision)
         _, path = self.assets.resolve(asset.id)
-        validate_clip_layout(sequence, spec, path, captions)
+        video = probe_media(path, required=("video",)).video
+        if captions and request.caption_style is None and new_cues and style == CaptionStyle():
+            captions = (captions_for_fit_clip(captions, video, picture) if all(item.framing == "fit" for item in items)
+                        else fit_clip_phrases(captions, picture.width, picture.height))
+            sequence = sequence.model_copy(update={"caption_style": captions.style})
+        elif (base and base.arcade_loop != arcade_loop and captions and request.caption_style is None
+              and all(item.framing == "fit" for item in sequence.items)):
+            captions = reflow_fit_captions(captions, video, picture_spec(spec, base.arcade_loop), picture)
+            sequence = sequence.model_copy(update={"caption_style": captions.style})
+        validate_clip_layout(sequence, spec, video, captions)
         needed = {asset.id}
         if sequence.captured_clip:
             needed.update((sequence.captured_clip.output_asset_id, sequence.captured_clip.recipe_asset_id))
@@ -273,7 +328,8 @@ class ClipReviewService:
         saved = self.repository.save(workspace.project_id, current.revision, snapshot)
         before, after = (workspace.before, workspace.after) if recipe else _neighboring_turns(analysis, source)
         return workspace.model_copy(update={"current_revision": saved.revision, "decision": decision, "before": before,
-                                            "after": after, "sequence": sequence, "captions": captions})
+                                            "after": after, "sequence": sequence, "captions": captions,
+                                            "include_gameplay": bool(arcade_loop), "include_captions": enabled})
 
     @bounded_operation("proxy")
     def frames(self, job_id, revision, output_id, at_us):

@@ -204,7 +204,8 @@ def test_saved_project_and_compatibility_reuse_validated_shot_map(repo, original
         markers = []
         try:
             while (frame := capture.read())[0]:
-                b, g, r = cv2.split(frame[1][640:1280:12, ::12])
+                # Classify the central third of the source panel, above the game.
+                b, g, r = cv2.split(frame[1][384:768:8, ::8])
                 red = np.count_nonzero((r > 170) & (g < 100) & (b < 100))
                 green = np.count_nonzero((g > 170) & (r < 100) & (b < 100))
                 markers.append("reaction" if green > 1800 else "speaker" if red > 1800 else "flash")

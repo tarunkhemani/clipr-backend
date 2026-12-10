@@ -20,6 +20,7 @@ from app.domain.preview import PreviewRequest
 from app.domain.records import JobRequest, ProjectCreate
 from app.domain.timeline import CaptionStyle, CropKeyframe, EditSnapshot, FramingOverride, FramingRegion, Interval, ProtectedArea, Sequence, SequenceItem
 from app.media.ass_captions import layout_group, render_ass, render_srt
+from app.media.arcade_split import LEGACY_ID
 from app.media.captions import track_from_entries, track_from_sequence
 from app.media.errors import MediaError
 from app.media.export import render_sequence, render_source
@@ -326,6 +327,28 @@ def test_older_ranked_recipe_keeps_its_captured_crop_on_reset(repo, framing_job)
     assert repo.get_asset(reset_export.asset_id).sha256 == repo.get_asset(first["asset_id"]).sha256
     both = service.save(job.id, first["asset_id"], save_request(reset, item, FramingOverride(mode="both")))
     assert both.sequence.items[0].framing == "fit" and "unavailable" in both.sequence.items[0].framing_review
+
+
+@pytest.mark.parametrize("framing_job", [{"captions": False, "legacy": True}], indirect=True)
+def test_switched_gameplay_reopens_the_exported_legacy_crop(repo, framing_job):
+    job, clips, _, _ = framing_job
+    first = clips[0]
+    workspace = FramingService(repo).read(job.id, first["asset_id"], job.revision, first["recommendation"]["cut_id"])
+    sequence = workspace.sequence.model_copy(update={"arcade_loop": LEGACY_ID})
+    current = repo.get_revision(job.project_id)
+    snapshot = current.snapshot.model_copy(update={"sequences": [sequence], "asset_ids": list(dict.fromkeys([
+        *current.snapshot.asset_ids, first["asset_id"], sequence.captured_clip.recipe_asset_id]))})
+    saved = repo.save(job.project_id, current.revision, snapshot)
+    render = JobService(repo).submit(JobRequest(kind="export", project_id=job.project_id,
+        revision=saved.revision, sequence_id=sequence.id, idempotency_key="legacy-gameplay"))
+    done = finish(Worker(repo), render.id)
+    assert done.state == "completed", done.errors
+    output = repo.get_export(done.export_ids[0]).asset_id
+    service = PlaybackService(repo)
+    recipe = service._recipe(done, output)
+    assert recipe.crop_x and recipe.crop_x != "500" and recipe.sequence.arcade_loop == LEGACY_ID
+    preview = service.prepare(done.id, output, saved.revision)
+    assert preview.clean_asset_id and preview.sequence.id == sequence.id
 
 
 def test_decoded_zoom_keeps_timed_region_and_captions_clear(repo, tmp_path):

@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 
+from app.core.settings import Settings
 from app.domain.base import ClientId, Contract, Id, PositiveInt, TimeUs, Versioned
 from app.domain.records import Usage
 from app.domain.execution import ExecutionUsage
@@ -75,6 +76,7 @@ class LocalLimits(Versioned):
     max_concurrent_imports: PositiveInt = 2
     max_scene_threads: PositiveInt = 3
     execution_timeout_seconds: PositiveInt = 1800
+    youtube_job_timeout_seconds: PositiveInt = Settings.youtube_job_timeout_seconds
     execution_max_generated_bytes: Count = 2147483648
     execution_max_provider_calls: PositiveInt = 256
     retry_policy: RetryPolicy | None = None

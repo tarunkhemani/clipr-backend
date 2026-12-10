@@ -341,24 +341,224 @@ def test_youtube_download_can_outlast_provider_timeout(api, media, monkeypatch, 
     assert len(timeouts) == 1 and 1 < timeouts[0] <= 15
 
 
+@pytest.mark.parametrize("entry", ["worker", "api", "legacy"])
+def test_completed_youtube_transfer_leaves_a_full_validation_budget(api, media, monkeypatch, entry):
+    from app.media import import_limits, youtube
+    from app.storage import asset_service
+    from app.storage.job_service import JobService
+    from app.storage.resource_service import current_execution
+    from app.worker.runtime import Worker
+
+    app, client = api
+    monkeypatch.setenv("CLIPR_IMPORT_TIMEOUT_SECONDS", "600")
+    monkeypatch.setenv("CLIPR_YOUTUBE_VALIDATION_TIMEOUT_SECONDS", "1200")
+    monkeypatch.setenv("CLIPR_JOB_TIMEOUT_SECONDS", "2400")
+    get_settings.cache_clear()
+    now = time.monotonic()
+    phase_clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (youtube, import_limits, asset_service):
+        monkeypatch.setattr(module, "time", phase_clock)
+    source = media / "landscape_audio.mp4"
+    full_decode = asset_service.validate_media
+    phases = []
+
+    def download(attempt, url, *, limits, started):
+        nonlocal now
+        now += 400
+        assert limits.remaining(started) == 200
+        if entry == "api":
+            assert current_execution().record.timeout_seconds == 1800
+        path = Path(attempt.path(".mp4"))
+        shutil.copyfile(source, path)
+        phases.append("transfer")
+        return path, INFO, URL
+
+    def decode(*args, timeout, **kwargs):
+        nonlocal now
+        assert timeout == 1200
+        now += 850
+        phases.append("validation")
+        return full_decode(*args, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(youtube, "download_into", download)
+    monkeypatch.setattr(asset_service, "validate_media", decode)
+    if entry == "worker":
+        repo = app.app.state.repository
+        job = JobService(repo).submit_creation("clip_extraction", {"url": URL})
+        assert Worker(repo).run_once()
+        stage = repo.get_job(job.id).stages[0]
+        assert stage.state == "completed"
+        _, stored = repo.asset_path(stage.artifact_ids[0])
+    elif entry == "api":
+        response = client.post("/api/v1/assets/youtube", json={"url": URL})
+        assert response.status_code == 201, response.text
+        _, stored = app.app.state.repository.asset_path(response.json()["id"])
+    else:
+        stored = Path(youtube.download_video(URL)["video_path"])
+    assert phases == ["transfer", "validation"] and stored.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("entry", ["worker", "api", "legacy"])
+def test_advancing_youtube_download_survives_the_old_transfer_and_job_cutoffs(api, media, monkeypatch, entry):
+    from app.media import import_limits, youtube
+    from app.providers import retry
+    from app.storage import asset_service
+    from app.storage.job_service import JobService
+    from app.storage.resource_service import current_execution
+    from app.worker.runtime import Worker
+
+    app, client = api
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (import_limits, youtube, retry, asset_service):
+        monkeypatch.setattr(module, "time", clock)
+    source = media / "landscape_audio.mp4"
+    full_decode = asset_service.validate_media
+
+    def child(args, *, timeout, monitor):
+        nonlocal now
+        assert 7100 < timeout <= 7200
+        if entry != "legacy":
+            assert current_execution().record.timeout_seconds == (16200 if entry == "worker" else 14400)
+        payload = json.loads(Path(args[-1]).read_text())
+        folder = Path(payload["result_path"]).parent
+        monitor()
+        picture = folder / "picture.mp4.part"
+        # The video, a smaller audio track and finally the merge grow in turn.
+        # The combined directory size drops as completed inputs disappear.
+        for index in range(15):
+            now += 150
+            if index == 10:
+                picture.unlink()
+            path = picture if index < 10 else folder / ("audio.part" if index < 13 else "merged.temp.mp4")
+            with path.open("ab") as output:
+                output.write(b"x" * (1024 if index < 10 else 1))
+            monitor()
+        path = folder / "final.mp4"
+        shutil.copyfile(source, path)
+        Path(payload["result_path"]).write_text(json.dumps({"filepath": str(path), "metadata": INFO}))
+
+    def decode(*args, timeout, **kwargs):
+        nonlocal now
+        assert timeout == 7200
+        now += 1800
+        return full_decode(*args, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(youtube, "run_process", child)
+    monkeypatch.setattr(asset_service, "validate_media", decode)
+    if entry == "worker":
+        repo = app.app.state.repository
+        job = JobService(repo).submit_creation("clip_extraction", {"url": URL})
+        assert Worker(repo).run_once()
+        stage = repo.get_job(job.id).stages[0]
+        assert stage.state == "completed"
+        _, stored = repo.asset_path(stage.artifact_ids[0])
+    elif entry == "api":
+        result = client.post("/api/v1/assets/youtube", json={"url": URL})
+        assert result.status_code == 201, result.text
+        _, stored = app.app.state.repository.asset_path(result.json()["id"])
+    else:
+        stored = Path(youtube.download_video(URL)["video_path"])
+    assert stored.read_bytes() == source.read_bytes()
+    assert not list(get_settings().directory("tmp").iterdir())
+
+
+@pytest.mark.parametrize("progress", [False, True])
+def test_youtube_watchdog_distinguishes_stalled_media_from_the_hard_cap(environment, monkeypatch, progress):
+    from app.media import import_limits, youtube
+    from app.providers.retry import automatic
+
+    monkeypatch.setenv("CLIPR_IMPORT_TIMEOUT_SECONDS", "1")
+    monkeypatch.setenv("CLIPR_YOUTUBE_DOWNLOAD_IDLE_SECONDS", "5")
+    monkeypatch.setenv("CLIPR_YOUTUBE_DOWNLOAD_TIMEOUT_SECONDS", "12")
+    get_settings.cache_clear()
+    assert ImportLimits.configured().timeout_seconds == 1
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (import_limits, youtube):
+        monkeypatch.setattr(module, "time", clock)
+
+    def child(args, *, timeout, monitor):
+        nonlocal now
+        assert 11 < timeout <= 12
+        folder = Path(args[-1]).parent
+        monitor()
+        for index in range(1, 5):
+            now += 3
+            for name in ("session.cookies", "transfer.ytdl.tmp", "status.json"):
+                (folder / name).write_bytes(b"c" * index)
+            if progress or index == 1:
+                (folder / "track.mp4.part").write_bytes(b"v" * index)
+            monitor()
+        pytest.fail("The downloader should have been stopped")
+
+    monkeypatch.setattr(youtube, "run_process", child)
+    with pytest.raises(MediaError) as caught, AssetStore().attempt() as attempt:
+        download_into(attempt, URL)
+    if progress:
+        assert caught.value.code == "import_timeout"
+    else:
+        assert automatic(caught.value) and caught.value.stage == "import"
+        assert "no media progress for 5 seconds" in str(caught.value)
+    assert not list(environment.directory("tmp").iterdir())
+
+
+def test_stalled_youtube_subprocess_returns_a_retryable_timeout_and_discards_partial_media(api, monkeypatch):
+    from app.media import youtube
+
+    _, client = api
+    monkeypatch.setenv("CLIPR_YOUTUBE_DOWNLOAD_IDLE_SECONDS", "1")
+    monkeypatch.setenv("CLIPR_PROVIDER_RETRY_ATTEMPTS", "1")
+    get_settings.cache_clear()
+
+    def stalled_process(args, **kwargs):
+        path = Path(args[-1]).with_suffix(".mp4.part")
+        script = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_bytes(b'partial'); time.sleep(60)"
+        run_process([sys.executable, "-c", script, str(path)], **kwargs)
+
+    monkeypatch.setattr(youtube, "run_process", stalled_process)
+    response = client.post("/api/v1/assets/youtube", json={"url": URL})
+    assert response.status_code == 408, response.text
+    error = response.json()["error"]
+    assert error["code"] == "provider_timeout" and error["stage"] == "import" and error["retryable"]
+    assert "no media progress" in error["message"]
+    for folder in ("tmp", "uploads"):
+        assert not list(get_settings().directory(folder).iterdir())
+
+
+@pytest.mark.parametrize("phase", ["download", "validation"])
 @pytest.mark.parametrize("entry,import_seconds,job_seconds,code", [
     ("worker", 1, 30, "import_timeout"), ("api", 1, 30, "import_timeout"),
-    ("worker", 30, 1, "job_time_limit"),
+    ("worker", 30, 1, "job_time_limit"), ("api", 30, 1, "job_time_limit"),
 ])
-def test_youtube_timeout_identifies_the_expired_budget(api, monkeypatch, entry, import_seconds, job_seconds, code):
+def test_youtube_timeout_identifies_the_expired_budget(api, media, monkeypatch, phase, entry, import_seconds, job_seconds, code):
     from app.media import youtube
+    from app.storage import asset_service
     from app.storage.job_service import JobService
     from app.worker.runtime import Worker
 
     app, client = api
-    monkeypatch.setenv("CLIPR_IMPORT_TIMEOUT_SECONDS", str(import_seconds))
+    monkeypatch.setenv("CLIPR_IMPORT_TIMEOUT_SECONDS", str(import_seconds if phase == "download" else 30))
+    monkeypatch.setenv("CLIPR_YOUTUBE_VALIDATION_TIMEOUT_SECONDS", str(import_seconds))
     monkeypatch.setenv("CLIPR_JOB_TIMEOUT_SECONDS", str(job_seconds))
     get_settings.cache_clear()
 
     def slow_child(args, **kwargs):
         run_process([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
 
-    monkeypatch.setattr(youtube, "run_process", slow_child)
+    if phase == "download":
+        monkeypatch.setattr(youtube, "run_process", slow_child)
+    else:
+        def download(attempt, url, **kwargs):
+            path = Path(attempt.path(".mp4"))
+            shutil.copyfile(media / "landscape_audio.mp4", path)
+            return path, INFO, URL
+
+        def slow_decode(path, *, timeout, **kwargs):
+            slow_child([], timeout=timeout)
+
+        monkeypatch.setattr(youtube, "download_into", download)
+        monkeypatch.setattr(asset_service, "validate_media", slow_decode)
     if entry == "api":
         result = client.post("/api/v1/assets/youtube", json={"url": URL})
         assert result.status_code == 408, result.text
@@ -370,11 +570,16 @@ def test_youtube_timeout_identifies_the_expired_budget(api, monkeypatch, entry, 
         failed = repo.get_job(job.id)
         assert failed.state == "failed" and not failed.artifact_ids
         detail = failed.errors[0].model_dump()
-    assert detail["code"] == code
     if code == "import_timeout":
         assert detail["stage"] == "import" and detail["retryable"]
-        assert "YouTube download" in detail["message"] and "1-second" in detail["message"]
+        if phase == "download":
+            assert "YouTube download" in detail["message"] and "1-second" in detail["message"]
+        else:
+            code = "import_validation_timeout"
+            assert "video downloaded" in detail["message"] and "checking" in detail["message"]
+    assert detail["code"] == code
     assert not list(get_settings().directory("tmp").iterdir())
+    assert not list(get_settings().directory("uploads").iterdir())
 
 
 @pytest.mark.parametrize("merge", [False, True])
@@ -421,7 +626,7 @@ def test_real_ytdlp_download_and_after_move_path(environment, media, merge, over
 
 
 def test_youtube_hls_selection_reserves_audio_and_keeps_the_best_estimated_fit():
-    from tools.download_source import smaller_source_formats
+    from tools.download_source import source_formats
 
     sound = {"vcodec": "none", "protocol": "m3u8_native"}
     known_audio = {"vcodec": "none", "protocol": "https", "filesize": 2000}
@@ -429,9 +634,60 @@ def test_youtube_hls_selection_reserves_audio_and_keeps_the_best_estimated_fit()
     large = {**video, "height": 1080, "tbr": 64}
     direct = {**large, "protocol": "https", "filesize": 5000}
     info = {"duration": 1, "formats": [sound, known_audio, video, large, direct], "requested_formats": [large, sound]}
-    assert smaller_source_formats(info, 10_000) is None
-    assert smaller_source_formats(info, 9_999) == [video, sound]
-    assert smaller_source_formats(info, 1) is None
+    assert source_formats(info, 10_000) == [large, sound]
+    assert source_formats(info, 9_999) == [direct, known_audio]
+    assert source_formats(info, 9_999, hls_only=True) == [video, sound]
+    assert source_formats(info, 1) is None
+
+
+def test_peak_playlist_bandwidth_does_not_downgrade_an_hd_source():
+    from tools.download_source import source_formats
+
+    mib = 1024 ** 2
+    hd = {"width": 1920, "height": 1080, "fps": 24, "vcodec": "vp9", "acodec": "none",
+          "protocol": "https", "filesize": 805 * mib}
+    playlist = {**hd, "protocol": "m3u8_native", "vcodec": "vp09.00.40.08", "filesize": None,
+                "filesize_approx": 2089 * mib}
+    sound = {"vcodec": "none", "acodec": "aac", "protocol": "m3u8_native"}
+    audio = {**sound, "protocol": "https", "filesize": 74 * mib}
+    low = {**playlist, "width": 426, "height": 240, "filesize_approx": 180 * mib}
+    ultra = {**playlist, "width": 3840, "height": 2160, "filesize_approx": 3000 * mib}
+    info = {"duration": 4792, "formats": [audio, sound, low, hd, playlist, ultra]}
+    picture, selected_audio = source_formats(info, 1024 * mib)
+    assert (picture["height"], picture["protocol"], selected_audio) == (1080, "m3u8_native", sound)
+    assert hd["filesize"] <= picture["filesize_approx"] < 950 * mib
+    assert source_formats(info, 512 * mib) == [low, sound]
+    assert source_formats(info, 3200 * mib) == [ultra, sound]
+
+
+def test_youtube_byte_limit_inherits_explicit_import_caps():
+    from app.core.settings import load_settings
+
+    defaults = load_settings({"CLIPR_ENV_FILE": ""})
+    assert defaults.youtube_max_bytes == 1024 ** 3 and defaults.import_max_bytes == 512 * 1024 ** 2
+    explicit = {"CLIPR_ENV_FILE": "", "CLIPR_IMPORT_MAX_BYTES": "123456"}
+    assert load_settings(explicit).youtube_max_bytes == 123456
+    separate = load_settings({**explicit, "CLIPR_YOUTUBE_MAX_BYTES": "987654"})
+    assert (separate.import_max_bytes, separate.youtube_max_bytes) == (123456, 987654)
+
+
+def test_hd60_source_prefers_affordable_vp9_and_preserves_av1_quality_fallbacks():
+    from tools.download_source import source_formats
+
+    # Published track sizes for QKWJ1DOGBeo. The 1080p60 VP9 picture fits
+    # with 249 audio, while the higher bitrate audio and the AVC picture do not.
+    video = {"width": 1920, "height": 1080, "fps": 60, "acodec": "none", "protocol": "https"}
+    vp9 = {**video, "vcodec": "vp9", "filesize": 1051575277}
+    avc = {**video, "vcodec": "avc1.64002A", "filesize": 1310055835}
+    av1 = {**video, "vcodec": "av01.0.09M.08", "filesize": 663878077}
+    audio = {"vcodec": "none", "acodec": "opus", "protocol": "https", "filesize": 49157640}
+    small_audio = {**audio, "filesize": 21427751}
+    info = {"duration": 3582, "formats": [small_audio, audio, avc, vp9, av1]}
+    assert source_formats(info, 1024 ** 3) == [vp9, small_audio]
+    assert source_formats(info, 1000 * 1024 ** 2) == [av1, audio]
+    for lower_quality in ({"height": 720, "width": 1280}, {"fps": 30}):
+        info["formats"] = [audio, {**vp9, **lower_quality, "filesize": 420000000}, av1]
+        assert source_formats(info, 1024 ** 3) == [av1, audio]
 
 
 def test_supervisor_resource_monitor_terminates_child(environment):
@@ -534,7 +790,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     assert audio_hash(output) == audio_hash(tmp_path / "audio.m3u8")
                     assert paths.count(target) == (1 if fault == "none" else 2)
                 assert paths.count("/audio0.ts") == paths.count("/video0.ts") == 1
-                assert "/direct.mp4" not in paths
+                assert paths.count("/direct.mp4") == 1
         finally:
             server.shutdown()
             thread.join(5)

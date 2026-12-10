@@ -11,7 +11,7 @@ from app.domain.export import ExportSpec
 from app.domain.preview import PreviewRequest
 from app.domain.playback import PlaybackManifest, PlaybackRequest
 from app.domain.framing import FramingWorkspace, FramingSave
-from app.domain.clip_review import ClipReview, ClipReviewEdit, ClipReviewFrames, ClipReviewSave
+from app.domain.clip_review import ClipOutput, ClipOutputOptions, ClipReview, ClipReviewEdit, ClipReviewFrames, ClipReviewSave
 from app.domain.speech import SpeechAnalysis, TranscriptionRequest
 from app.domain.narration import Narration, NarrationRequest
 from app.domain.submissions import JobUsage, LocalLimits
@@ -31,7 +31,7 @@ MODELS += [AssetLifecycle, RetentionStatus]
 MODELS += [DraftSave, ProjectCreationRequest, ProjectWorkspace]
 MODELS += [PlaybackManifest, PlaybackRequest]
 MODELS += [FramingWorkspace, FramingSave]
-MODELS += [ClipReview, ClipReviewEdit, ClipReviewFrames, ClipReviewSave]
+MODELS += [ClipReview, ClipReviewEdit, ClipReviewFrames, ClipReviewSave, ClipOutput, ClipOutputOptions]
 
 
 def artifacts():

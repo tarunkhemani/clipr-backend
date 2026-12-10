@@ -146,6 +146,8 @@ def test_captioned_clip_renders_once_and_retains_occurrence_ids(environment, med
     segments = SimpleNamespace(caption_entries=entries)
     tracks, original = [], exporter.render_sequence
     def render(sequence, paths, output, **options):
+        from app.media.arcade_split import loop_identity
+        assert sequence.arcade_loop == loop_identity()
         tracks.append(options["captions"])
         return original(sequence, paths, output, **options)
     monkeypatch.setattr(exporter, "render_sequence", render)

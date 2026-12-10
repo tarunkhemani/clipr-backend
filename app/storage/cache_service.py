@@ -82,14 +82,22 @@ class CacheService:
                     ids.add(dependency.raw_response_asset_id)
                 if dependency.proxy_id:
                     include("proxy", self._load("proxy", dependency.proxy_id, connection))
+                children = []
                 for child_id in dependency.chunk_analysis_ids:
                     child = self._load("speech", child_id, connection)
                     if (child.chunk_analysis_ids or child.source_asset_id != dependency.source_asset_id
                             or child.proxy_id != dependency.proxy_id or child.request != dependency.request
                             or child.provider != dependency.provider or child.model != dependency.model
-                            or child.outcome not in {"speech", "no_speech", "no_audio"}):
+                            or (child.outcome not in {"speech", "no_speech", "no_audio"}
+                                and not ((clip_checkpoint or dependency.outcome == "speech") and child.has_only_boundary_conflicts))):
                         raise StoreError("cache_result_invalid", "The reusable speech chunks no longer match their analysis.", 409)
+                    children.append(child)
                     include("speech", child)
+                if dependency.outcome == "speech" and any(c.has_only_boundary_conflicts for c in children):
+                    from app.media.speech_chunks import coverage_for, merge_chunks
+                    _, conflicts, _ = merge_chunks(children, analysis_id=dependency.id, source_asset_id=dependency.source_asset_id)
+                    if coverage_for(dependency.source_interval, children, conflicts).gaps:
+                        raise StoreError("cache_result_invalid", "The speech measurements leave a gap in this recording.", 409)
             elif dependency_kind == "narration":
                 ids.update(aid for aid in (dependency.audio_asset_id, dependency.raw_timing_asset_id) if aid)
             elif dependency_kind == "scene":

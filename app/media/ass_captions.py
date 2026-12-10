@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
+import shutil
 
 from PIL import ImageFont
 
@@ -12,18 +13,19 @@ from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.probe import probe_media
 from app.media.render import render_media
+from app.media.versions import FALLBACK_FONT, caption_fallback_enabled
 
 RENDERER_VERSION = "ass-export-v2"
 
 
-def caption_font(size: int):
+def caption_font(size: int, path=None):
     try:
-        return ImageFont.truetype(str(get_settings().font_path), size)
+        return ImageFont.truetype(str(path or get_settings().font_path), size)
     except OSError as exc:
         raise MediaError("caption_font_unavailable", "The configured caption font is unavailable.", stage="captions") from exc
 
 
-def _check_glyphs(font, text):
+def _supports_text(font, text):
     missing = font.getmask("\U0010ffff")
     sentinel = (missing.size, bytes(missing))
     for char in set(text):
@@ -31,7 +33,30 @@ def _check_glyphs(font, text):
             continue
         mask = font.getmask(char)
         if ord(char) < 32 or (mask.size, bytes(mask)) == sentinel:
-            raise MediaError("caption_glyph_unavailable", "The caption font does not support some characters. Choose a supported font or correct the text.", stage="captions")
+            return False
+    return True
+
+
+def font_for_text(size, text):
+    font = caption_font(size)
+    if _supports_text(font, text):
+        return font
+    if caption_fallback_enabled.get():
+        fallback = caption_font(size, FALLBACK_FONT)
+        if _supports_text(fallback, text):
+            return fallback
+    raise MediaError("caption_glyph_unavailable", "The caption fonts do not support some characters. Choose a supported font or correct the text.", stage="captions")
+
+
+def caption_fonts_directory(attempt):
+    primary = get_settings().font_path
+    if not caption_fallback_enabled.get() or primary.parent == FALLBACK_FONT.parent:
+        return primary.parent
+    directory = attempt.owned(attempt.directory / "caption-fonts")
+    directory.mkdir()
+    shutil.copyfile(primary, directory / ("primary" + primary.suffix))
+    shutil.copyfile(FALLBACK_FONT, directory / FALLBACK_FONT.name)
+    return directory
 
 
 def _color(rgb):
@@ -64,13 +89,13 @@ class Layout:
     height: int
     font_size: int
     stroke: float
+    font_family: str
 
 
 def layout_group(group: CaptionGroup, track: CaptionTrack, width: int, height: int, *, timed_areas=()) -> Layout:
     style, scale = track.style, width / 1080
     size = max(1, round(style.size * scale))
-    font = caption_font(size)
-    _check_glyphs(font, group.text)
+    font = font_for_text(size, group.text)
     padding = math.ceil((style.padding + style.stroke_width) * scale)
     margin = math.ceil(style.margin_x * scale)
     available = width - 2 * (margin + padding)
@@ -110,10 +135,10 @@ def layout_group(group: CaptionGroup, track: CaptionTrack, width: int, height: i
         if timed_areas:
             raise MediaError("caption_safe_area_unavailable", "No safe caption band fits across this cue and the protected regions. Review the shot framing or caption position.", stage="captions")
         raise MediaError("caption_safe_area_unavailable", "No caption position fits outside the protected areas.", stage="captions")
-    return Layout(tuple(lines), x, choices[0], box_w, box_h, size, style.stroke_width * scale)
+    return Layout(tuple(lines), x, choices[0], box_w, box_h, size, style.stroke_width * scale, font.getname()[0])
 
 
-def render_ass(track: CaptionTrack, width: int, height: int, *, exclusions=()) -> str:
+def render_ass(track: CaptionTrack, width: int, height: int, *, exclusions=(), layout_height=None) -> str:
     if type(width) is not int or type(height) is not int or not 16 <= width <= 8192 or not 16 <= height <= 8192:
         raise MediaError("invalid_caption_canvas", "Caption canvas dimensions are unsupported.", stage="captions")
     track = CaptionTrack.model_validate(track.model_dump())
@@ -137,7 +162,7 @@ def render_ass(track: CaptionTrack, width: int, height: int, *, exclusions=()) -
         # Keep one position through the whole cue, including across shot cuts.
         areas = [exclusion.area for exclusion in exclusions
                  if exclusion.timeline.start_us < end * 10_000 and start * 10_000 < exclusion.timeline.end_us]
-        layout = layout_group(group, track, width, height, timed_areas=areas)
+        layout = layout_group(group, track, width, layout_height or height, timed_areas=areas)
         if any(_ticks(w.timeline.start_us) == _ticks(w.timeline.end_us) for w in group.words):
             raise MediaError("caption_timing_too_short", "A word is shorter than the ASS timing precision. Review its timing.", stage="captions")
         if start == end:
@@ -159,7 +184,8 @@ def render_ass(track: CaptionTrack, width: int, height: int, *, exclusions=()) -
                     color = style.highlight_color if active else style.color
                     pieces.append(f"{{\\1c{_color(color)}}}" + _text(tokens[index]))
                 rows.append(" ".join(pieces))
-            text = (f"{{\\an5\\pos({x + w / 2:g},{y + h / 2:g})\\fs{layout.font_size}"
+            face = f"\\fn{layout.font_family}" if layout.font_family != family else ""
+            text = (f"{{\\an5\\pos({x + w / 2:g},{y + h / 2:g}){face}\\fs{layout.font_size}"
                     f"\\bord{layout.stroke:g}\\3c{_color(style.stroke_color)}\\shad0\\q2}}" + r"\N".join(rows))
             event(1, left, right, text)
     return "\n".join(lines) + "\n"

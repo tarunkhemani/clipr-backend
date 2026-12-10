@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!.dockerignore
+!*.py
+!pyproject.toml
+!uv.lock
+!app/
+!app/**
+!tools/
+!tools/*.py
+!fonts/
+!fonts/**
+**/__pycache__/
+**/*.pyc

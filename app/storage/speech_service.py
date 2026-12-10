@@ -10,7 +10,7 @@ from app.media.errors import MediaError
 from app.media.probe import binary, probe_media
 from app.media.process import run_process
 from app.media.speech_audio import AUDIO_VERSION, measured_audio_origin, prepare_audio
-from app.media.speech_chunks import CHUNK_VERSION, MERGE_VERSION, coverage_for, merge_chunks, plan_chunks
+from app.media.speech_chunks import CHUNK_VERSION, MERGE_VERSION, complement, coverage_for, merge_chunks, plan_chunks, tail_repair_window
 from app.providers.groq_speech import GroqTranscriptionProvider
 from app.providers.speech import AudioInput
 from app.providers.usage import request_with_retry
@@ -23,10 +23,10 @@ from app.storage.resource_service import bounded_operation, capacity
 
 
 def coverage_error(chunks):
-    failures = [(index, chunk) for index, chunk in enumerate(chunks, 1) if chunk.error]
+    failures = [(index, chunk) for index, chunk in enumerate(chunks, 1) if chunk.outcome == "failed"]
     if not failures:
         return MediaError("transcription_coverage_incomplete",
-            "The transcript contains conflicting timestamps where adjacent audio chunks overlap.", stage="transcription").public()
+            "The transcript contains passages with conflicting source timestamps.", stage="transcription").public()
     index, first = failures[0]
     minutes, seconds = divmod(first.source_interval.start_us // 1_000_000, 60)
     message = (f"Transcription failed for {len(failures)} of {len(chunks)} audio chunks. "
@@ -94,11 +94,23 @@ class SpeechService:
         if len(windows) == 1:
             return self._chunk(source, path, request, proxy, windows[0], context)
         input_hash = digest({"context": context, "windows": [w.model_dump() for w in windows],
-                             "chunker": CHUNK_VERSION, "merger": MERGE_VERSION})
+                             "chunker": CHUNK_VERSION, "merger": MERGE_VERSION,
+                             "repair_overlap_us": provider.limits.overlap_us, "max_chunks": provider.limits.max_chunks})
         cached = self.repository.find_speech_analysis(input_hash)
         if cached:
             return self.resolve(cached.id)
         chunks = [self._chunk(source, path, request, proxy, window, context) for window in windows]
+        repairs = []
+        for chunk, following in zip(chunks, chunks[1:]):
+            if len(chunks) + len(repairs) >= provider.limits.max_chunks:
+                break
+            repair = tail_repair_window(chunk, following, provider.limits.overlap_us)
+            if repair:
+                repairs.append(self._chunk(source, path, request, proxy, repair, context))
+        # A failed optional observation supplies no coverage. Its raw body and
+        # failure remain journaled, and the original chunk keeps its explicit gap.
+        chunks.extend(c for c in repairs if c.outcome in {"speech", "no_speech"} or c.has_only_boundary_conflicts)
+        chunks.sort(key=lambda c: c.source_interval.start_us)
         analysis_id = new_id()
         try:
             transcript, conflicts, warnings = merge_chunks(chunks, analysis_id=analysis_id, source_asset_id=source.id)
@@ -109,7 +121,7 @@ class SpeechService:
         warnings = list(dict.fromkeys([w for c in chunks for w in c.warnings] + warnings))
         error = None
         if coverage.gaps:
-            outcome = "partial" if any(c.outcome in {"speech", "no_speech"} for c in chunks) else "failed"
+            outcome = "partial" if coverage.covered_intervals or transcript else "failed"
             error = coverage_error(chunks)
         else:
             outcome = "speech" if transcript else "no_speech"
@@ -138,7 +150,8 @@ class SpeechService:
             adapter, _, normalizer = version.rpartition("/")
             if adapter != provider.version:
                 continue
-            # Rebuild the original key. Only a change of normalizer may reuse provider bytes.
+            # Reuse bytes only for identical provider inputs. A previously partial
+            # response can also be replayed under the same normalizer.
             prior_hash = digest({"context": {**context, "normalizer": normalizer},
                                  "window": interval.model_dump(), "chunker": CHUNK_VERSION})
             if input_hash != prior_hash:
@@ -152,13 +165,14 @@ class SpeechService:
             if (raw.validator_version != RAW_SPEECH_VALIDATOR_VERSION or raw.provenance.parent_asset_ids != [source.id]
                     or raw.provenance.provider != provider.provider or raw.size_bytes > provider.limits.max_response_bytes):
                 continue
+            conflicts = []
             try:
                 transcript, warnings = normalize_response(path.read_bytes(), analysis_id=analysis_id, source_asset_id=source.id,
                     raw_asset_id=raw.id, duration_us=interval.end_us - interval.start_us,
-                    source_start_us=interval.start_us, requested_language=request.language)
+                    source_start_us=interval.start_us, requested_language=request.language, timing_conflicts=conflicts)
             except MediaError:
                 continue  # A previously invalid response must not prevent a fresh request.
-            return raw, transcript, warnings
+            return raw, transcript, warnings, conflicts
         return None
 
     def _chunk(self, source, path, request, proxy, interval, context):
@@ -169,11 +183,11 @@ class SpeechService:
         if cached:
             return self.resolve(cached.id)
         analysis_id, created = new_id(), utc_now()
-        transcript, raw, error, artifacts, warnings = None, None, None, [], []
+        transcript, raw, error, artifacts, warnings, conflicts = None, None, None, [], [], []
         outcome = "no_audio"
         replay = self._replay_chunk(source, request, interval, context, analysis_id) if source.metadata.has_audio else None
         if replay is not None:
-            raw, transcript, warnings = replay
+            raw, transcript, warnings, conflicts = replay
             outcome = "speech" if transcript else "no_speech"
         elif source.metadata.has_audio:
             with self.store.attempt() as attempt:
@@ -207,7 +221,8 @@ class SpeechService:
                     self.store.publish(attempt, temporary, destination, validate=validate, inputs=(path,))
                     artifacts.append((raw, destination))
                     transcript, warnings = normalize_response(response.body, analysis_id=analysis_id, source_asset_id=source.id,
-                        raw_asset_id=raw.id, duration_us=duration, source_start_us=interval.start_us, requested_language=request.language)
+                        raw_asset_id=raw.id, duration_us=duration, source_start_us=interval.start_us,
+                        requested_language=request.language, timing_conflicts=conflicts)
                     outcome = "speech" if transcript else "no_speech"
                 except StoreError:
                     raise
@@ -217,11 +232,20 @@ class SpeechService:
         self.assets.resolve(source.id)
         if proxy:
             ProxyService(self.repository).resolve(proxy.id)
+        coverage = None
+        if conflicts:
+            outcome = "partial"
+            error = MediaError("transcription_coverage_incomplete",
+                "A passage has invalid segment timestamps. Its source interval is marked in coverage.", stage="transcription").public()
+            coverage = SpeechCoverage(covered_intervals=complement(interval, conflicts),
+                gaps=[CoverageGap(interval=part, reason="boundary_conflict") for part in conflicts])
+        elif outcome == "failed":
+            coverage = SpeechCoverage(gaps=[CoverageGap(interval=interval, reason="untranscribed")])
+        elif outcome != "no_audio":
+            coverage = SpeechCoverage(covered_intervals=[interval])
         record = SpeechAnalysis(id=analysis_id, source_asset_id=source.id, proxy_id=request.proxy_id,
             source_interval=interval, provider=provider.provider, model=provider.model,
             adapter_version=f"{provider.version}/{NORMALIZER_VERSION}", input_hash=input_hash, request=request,
             outcome=outcome, raw_response_asset_id=raw.id if raw else None, transcript=transcript, error=error,
-            warnings=warnings, created_at=created,
-            coverage=SpeechCoverage(gaps=[CoverageGap(interval=interval, reason="untranscribed")]) if outcome == "failed"
-                     else SpeechCoverage(covered_intervals=[interval]) if outcome != "no_audio" else None)
+            warnings=warnings, created_at=created, coverage=coverage)
         return self.repository.register_speech_analysis(record, artifacts)

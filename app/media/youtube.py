@@ -1,5 +1,6 @@
 """Canonical single-video YouTube imports in an owned, supervised subprocess."""
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 import json
 import math
 from pathlib import Path
@@ -67,7 +68,6 @@ def validate_youtube_metadata(info, url, limits):
 
 def download_with_retry(attempt, youtube_url, *, limits, started):
     from app.providers.usage import request_with_retry
-    from app.storage.resource_service import current_execution
 
     def transfer(receipt):
         # A new extraction can select different tracks. Keep failed transfers out
@@ -82,22 +82,40 @@ def download_with_retry(attempt, youtube_url, *, limits, started):
         return request_with_retry(transfer, "youtube", "source-download", stage="import",
             requested_input_units=1, timeout_seconds=limits.remaining(started))
     except MediaError as error:
-        # Standalone API imports also store the import deadline on their execution.
-        context = current_execution()
-        standalone_import_expired = (error.code == "job_time_limit" and context is not None
-            and context.job_id is None and context.operation in {"import", "youtube_import"}
-            and context.record.timeout_seconds == limits.timeout_seconds)
-        if error.code not in {"process_timeout", "provider_retry_timeout", "import_timeout"} and not standalone_import_expired:
+        if error.code not in {"process_timeout", "provider_retry_timeout", "import_timeout"}:
             raise
+        from app.storage.resource_service import check_execution
+        check_execution()  # Report the whole-job deadline if it expired first.
         raise StoreError("import_timeout",
-            f"The YouTube download exceeded the {limits.timeout_seconds}-second import limit. Try again or use a shorter video.",
+            f"The YouTube download reached its {limits.timeout_seconds}-second transfer limit before the file was complete.",
             408, stage="import", retryable=True) from error
+
+
+@contextmanager
+def downloaded_video(attempt, youtube_url):
+    """Start the full-file validation budget only after a complete transfer."""
+    from app.storage.resource_service import current_execution
+
+    limits = ImportLimits.configured(youtube=True)
+    path, info, url = download_with_retry(attempt, youtube_url, limits=limits, started=time.monotonic())
+    limits = replace(limits, timeout_seconds=get_settings().youtube_validation_timeout_seconds)
+    try:
+        yield path, info, url, limits, time.monotonic()
+    except MediaError as error:
+        if error.code not in {"process_timeout", "import_timeout"}:
+            raise
+        context = current_execution()
+        if context is not None:
+            context.remaining()  # Preserve a shorter deadline on the whole job.
+        raise StoreError("import_validation_timeout",
+            "The YouTube video downloaded, but Clipr ran out of time checking its audio and video. "
+            "Try again or upload a smaller copy.", 408, stage="import", retryable=True) from error
 
 
 def download_into(attempt, youtube_url, *, limits=None, started=None):
     from app.providers.retry import ProviderError, retry_timeout
     url = canonical_youtube_url(youtube_url)
-    limits, settings = limits or ImportLimits.configured(), get_settings()
+    limits, settings = limits or ImportLimits.configured(youtube=True), get_settings()
     started = started if started is not None else time.monotonic()
     limits.check_disk(attempt.directory)
     if settings.cookie_file and not settings.cookie_file.is_file():
@@ -108,11 +126,12 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
                "ffmpeg": binary("ffmpeg"), "cookie_file": str(settings.cookie_file) if settings.cookie_file else None,
                "limits": asdict(limits)}
     request_path.write_text(json.dumps(payload), encoding="utf-8")
-    last_check = 0
+    last_check = last_advance = None
+    media_sizes = {}
     def monitor():
-        nonlocal last_check
+        nonlocal last_check, last_advance, media_sizes
         now = time.monotonic()
-        if now - last_check < .2:
+        if last_check is not None and now - last_check < .2:
             return
         last_check = now
         limits.remaining(started)
@@ -120,14 +139,27 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
         # Streams plus the merged file can coexist. The child's progress hook
         # separately enforces the sum of received stream bytes.
         size = 0
+        current_sizes = {}
         for path in attempt.directory.rglob("*"):
             try:
                 if path.is_file():
-                    size += path.stat().st_size
+                    length = path.stat().st_size
+                    size += length
+                    if path.suffix not in {".json", ".cookies"} and ".ytdl" not in path.suffixes:
+                        current_sizes[path] = length
             except FileNotFoundError:
                 continue  # A finished merge may remove its own input streams.
         if size > 2 * limits.max_bytes + 1024 * 1024:
             raise StoreError("import_too_large", "Download temporary files exceeded the byte limit.", 413)
+        # Track each media file: audio and the merged output can grow while a
+        # completed video track is removed. Sidecar writes do not renew the clock.
+        if last_advance is None or any(length > media_sizes.get(path, 0) for path, length in current_sizes.items()):
+            last_advance = now
+        elif now - last_advance >= settings.youtube_download_idle_seconds:
+            raise StoreError("provider_timeout",
+                f"The YouTube download made no media progress for {settings.youtube_download_idle_seconds} seconds.",
+                408, stage="import", retryable=True)
+        media_sizes = current_sizes
     process_error = None
     try:
         run_process([sys.executable, "-B", str(BACKEND_ROOT / "tools/download_source.py"), str(request_path)],
@@ -168,10 +200,9 @@ def download_video(youtube_url, output_dir=None):
     """Compatibility adapter; versioned API additionally persists the asset."""
     from app.storage.asset_service import inspect_import, sha256_file
     url = canonical_youtube_url(youtube_url)
-    store, limits, started = AssetStore(), ImportLimits.configured(), time.monotonic()
+    store = AssetStore()
     output_dir = store.check(output_dir or store.root / "downloads")
-    with store.attempt() as attempt:
-        path, info, _ = download_with_retry(attempt, url, limits=limits, started=started)
+    with store.attempt() as attempt, downloaded_video(attempt, url) as (path, info, _, limits, started):
         metadata, _, suffix = inspect_import(path, limits, started)
         if metadata.kind != "video":
             raise StoreError("no_video", "The downloaded source has no video stream.")

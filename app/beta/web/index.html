@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Clipr — YouTube clips</title>
+  <link rel="stylesheet" href="/static/beta.css">
+  <script type="module" src="/static/beta.js"></script>
+</head>
+<body>
+  <header><span class="logo">Clipr</span></header>
+  <main>
+    <section aria-labelledby="create-title">
+      <h1 id="create-title">Clip a YouTube video</h1>
+      <p class="intro">Get up to five vertical clips with the original audio.</p>
+      <form id="create">
+        <label for="url">YouTube link</label>
+        <input id="url" type="url" placeholder="https://www.youtube.com/watch?v=…" maxlength="2048" required aria-describedby="rights">
+        <small id="rights">Use a video you own or have permission to clip.</small>
+        <fieldset>
+          <legend>Layout for these clips</legend>
+          <div class="choices">
+            <label class="choice"><input type="radio" name="layout" value="simple">Clip only</label>
+            <label class="choice"><input id="with-gameplay" type="radio" name="layout" value="arcade" checked>With looping gameplay</label>
+          </div>
+          <small>Gameplay adds GTA V footage by Dope Gameplays below your video. You can change this for each clip.</small>
+        </fieldset>
+        <fieldset>
+          <legend>Captions for these clips</legend>
+          <div class="choices">
+            <label class="choice"><input id="with-captions" type="radio" name="captions" checked>With captions</label>
+            <label class="choice"><input type="radio" name="captions">Without captions</label>
+          </div>
+          <small>You can change captions on each finished clip.</small>
+        </fieldset>
+        <details><summary>Clip preferences</summary>
+          <div class="preferences">
+            <label>Maximum clips<select id="count"><option value="5">5</option><option>4</option><option>3</option><option>2</option><option>1</option></select></label>
+            <label>Minimum seconds<input id="min" type="number" min="1" max="88" placeholder="Auto"></label>
+            <label>Maximum seconds<input id="max" type="number" min="1" max="88" placeholder="Auto"></label>
+            <label class="audience">Who is the clip for?<input id="audience" maxlength="500" placeholder="Optional"></label>
+          </div>
+        </details>
+        <button id="submit" type="submit">Find clips</button>
+        <p id="form-error" role="alert"></p>
+      </form>
+    </section>
+    <section id="result" aria-labelledby="result-title" hidden>
+      <h2 id="result-title" tabindex="-1">Your clips</h2>
+      <p id="status" role="status"></p>
+      <progress id="progress" max="100" aria-label="Clipping progress"></progress>
+      <button type="button" class="secondary" id="cancel" hidden>Cancel job</button>
+      <button type="button" class="secondary" id="reconnect" hidden>Reconnect</button>
+      <div id="clips"></div>
+    </section>
+    <section id="recent" aria-labelledby="history-title" hidden>
+      <h2 id="history-title">Recent videos</h2>
+      <p>Available in this browser.</p>
+      <ul id="history"></ul>
+    </section>
+  </main>
+</body>
+</html>

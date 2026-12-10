@@ -233,9 +233,12 @@ class Job(JobRequest):
             raise ValueError("Completed job cannot contain failures")
         if self.outcome == "no_candidates" and (self.kind not in {"analysis", "clip_extraction"} or self.state != "completed" or self.artifact_ids):
             raise ValueError("No candidates means completed analysis without render artifacts")
-        if self.outcome == "manual_ready" and (self.kind != "clip_extraction" or self.state != "completed"
-                                               or self.artifact_ids or self.transcription_ids):
-            raise ValueError("Manual review starts from a prepared source without render or transcription artifacts")
+        if self.outcome == "manual_ready":
+            if self.kind != "clip_extraction" or self.state != "completed" or self.artifact_ids:
+                raise ValueError("Manual review requires a completed source preparation with no rendered clips")
+            if self.transcription_ids and (len(self.transcription_ids) != 1 or not any(
+                    s.name == "transcription" and s.state == "completed" for s in self.stages)):
+                raise ValueError("Captions for an uploaded source require its completed transcription")
         if self.kind in {"preview", "export"} and self.sequence_id is None:
             raise ValueError("Rendering requires a sequence ID")
         return self

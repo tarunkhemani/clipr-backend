@@ -1,7 +1,7 @@
 """Captured audience preferences and ranked cuts through the real API and worker."""
 from copy import deepcopy
+from dataclasses import replace
 import json
-import re
 from types import SimpleNamespace
 
 import pytest
@@ -213,7 +213,7 @@ def test_compatibility_options_reopen_and_count_is_an_upper_bound(repo, wired, m
     for changes in ({"max_clips": 6}, {"max_duration_seconds": True}, {"audience": "a" * 501}):
         assert client.post("/process", json={**body, **changes}).status_code == 422
     draft = client.get(f"/api/v1/projects/{project_id}/draft").json()["draft"]
-    assert draft == {"kind": "clips", "url": URL, **SETTINGS, "max_clips": 1}
+    assert draft == {"kind": "clips", "url": URL, **SETTINGS, "max_clips": 1, "include_gameplay": True}
     worker = Worker(repo)
     assert finish(worker, job_id).state == "completed"
     report = collect(client, worker, job_id)["report"]
@@ -235,8 +235,10 @@ def test_single_pass_uses_captured_preferences_and_delivers_a_clip(repo, wired, 
         assert BRIEF in contents and "Choose up to 1 distinct clips" in contents
         if limited:
             raise MediaError("provider_rate_limited", "Account quota reached.", stage="model")
-        times = re.search(r"Time: ([\d.]+)s [^\d]+ ([\d.]+)s", contents)
-        return SimpleNamespace(text=wire([{"clip_number": 1, "start_time": float(times[1]), "end_time": float(times[2]),
+        passage = json.loads(contents.split("\nPassages:\n", 1)[1])[0]["lines"]
+        start, end = next((a[0], b[1]) for i, a in enumerate(passage) for b in passage[i:]
+                          if a[0] is not None and b[1] is not None and 2 <= b[1] - a[0] <= 8)
+        return SimpleNamespace(text=wire([{"clip_number": 1, "start_time": start, "end_time": end,
             "title": "Shortlist pick", "hook": "First line", "why_viral": "A specific change", "viral_score": 8, "content_type": "fact"}]))
 
     monkeypatch.setattr("analyzer.generate_text", generate)
@@ -250,12 +252,138 @@ def test_single_pass_uses_captured_preferences_and_delivers_a_clip(repo, wired, 
     assert finish(worker, saved["id"]).state == ("partial" if limited else "completed")
     clips = client.get(f"/status/{saved['id']}").json()["clips"]
     assert len(calls) == len(clips) == 1
+    assert "language" in plan.parameters and plan.parameters["language"] is speech.calls[0].language is None
     assert clips[0]["selection_method"] == ("transcript_draft" if limited else "model_shortlist")
     assert client.get(clips[0]["download_url"]).status_code == 200
     review = client.get(f"/api/v1/jobs/{saved['id']}/clip-review",
         params={"revision": saved["revision"], "output_asset_id": clips[0]["asset_id"]})
     assert review.status_code == 200, review.json()
     assert review.json()["selection_method"] == clips[0]["selection_method"] and len(review.json()["cut_id"]) == 32
+
+
+@pytest.mark.parametrize("first_result", ["abstain", "provider_failure", "implicit_english_failure"])
+def test_partial_shortlist_result_and_saved_selection_retry(repo, wired, monkeypatch, first_result):
+    from app.worker.queue import JobQueue
+
+    client, source, speech = wired
+    monkeypatch.setenv("CLIPR_SINGLE_PASS_CLIPS", "true")
+    get_settings.cache_clear()
+    lines = [
+        (8, 11, "The chair called the meeting to order and read the announcements."),
+        (12, 15, "Why were library visitors repeatedly leaving the warm room early?"),
+        (15, 19, "The heating timer stopped at noon, so we changed its schedule."),
+        (20, 23, "On another subject the car park repairs will start next month."),
+        (29, 30, "Thank you."),
+    ]
+    payload = long_payload(lines)
+    payload["segments"].insert(4, {"start": 24, "end": 26, "text": ""})
+    payload["words"] = [{"start": 24, "end": 25, "word": "unverified"}]
+    speech.body = wire(payload).encode()
+    calls = []
+
+    def generate(contents, **kwargs):
+        calls.append(contents)
+        passage, following = json.loads(contents.split("\nPassages:\n", 1)[1])
+        assert [line[2] for line in passage["lines"]] == [line[2] for line in lines[:4]]
+        assert following["lines"][0][2] == lines[4][2]
+        if len(calls) == 1:
+            if first_result != "abstain":
+                raise MediaError("provider_unavailable", "Provider unavailable.", stage="selection")
+            return SimpleNamespace(text="[]")
+        return SimpleNamespace(text=wire([{"clip_number": 1, "start_time": 12, "end_time": 19,
+            "title": "Why the room went cold", "hook": lines[1][2], "why_viral": "Visitors explain what changed.",
+            "viral_score": 7, "content_type": "fact"}]))
+
+    monkeypatch.setattr("analyzer.generate_text", generate)
+    with monkeypatch.context() as initial:
+        if first_result == "implicit_english_failure":
+            submit = JobQueue.submit
+            def old_submission(self, request, plan, **kwargs):
+                plan.parameters.pop("language")
+                return submit(self, request, plan, **kwargs)
+            initial.setattr(JobQueue, "submit", old_submission)
+        saved = saved_job(client, min_duration_seconds=2, max_duration_seconds=18, max_clips=1, include_gameplay=False)
+    worker = Worker(repo)
+    first = finish(worker, saved["id"])
+    status = client.get(f"/status/{first.id}").json()
+    if first_result == "abstain":
+        assert first.state == "completed" and first.outcome == "no_candidates" and not first.errors
+        assert first.stages[2].state == "completed" and first.stages[3].state == "skipped"
+        assert status["clips"] == [] and "6.0 seconds" in status["message"]
+        assert client.get(f"/api/v1/jobs/{first.id}/clip-review", params={"revision": first.revision}).status_code == 200
+    else:
+        assert first.state == "failed" and first.errors[0].code == "provider_unavailable"
+    monkeypatch.setattr(AssetService, "import_youtube", lambda *a: pytest.fail("Repeated download"))
+    path = f"/api/v1/projects/{first.project_id}/creations"
+    body = {"expected_revision": first.revision, "source_job_id": first.id, "idempotency_key": "rerank-verified-speech"}
+    retry = client.post(path, json=body)
+    assert retry.status_code == 202, retry.json()
+    job_id = retry.json()["id"]
+    assert client.post(path, json=body).json()["id"] == job_id
+    job = finish(worker, job_id)
+    assert job.state == "partial" and [e.code for e in job.errors] == ["dialogue_coverage_incomplete"]
+    if first_result == "implicit_english_failure":
+        assert job.transcription_ids != first.transcription_ids and [a.language for a in speech.calls] == ["en", None]
+    else:
+        assert job.transcription_ids == first.transcription_ids and [a.language for a in speech.calls] == [None]
+    assert len(calls) == 2
+    cut, = worker.queue.results(job_id)["selection"].data["candidates"]
+    assert (cut["start_us"], cut["end_us"]) == (12_000_000, 19_000_000)
+    assert [u["text"] for u in cut["units"]] == [lines[1][2], lines[2][2]]
+    card, = client.get(f"/status/{job_id}").json()["clips"]
+    assert card["selection_method"] == "model_shortlist" and client.get(card["download_url"]).status_code == 200
+    assert repo.get_job(first.id) == first
+
+
+def test_fresh_bilingual_url_renders_and_downloads_in_one_job_with_a_disputed_overlap(repo, wired, monkeypatch):
+    client, _, speech = wired
+    monkeypatch.setenv("CLIPR_SINGLE_PASS_CLIPS", "true")
+    get_settings.cache_clear()
+    speech.limits = replace(speech.limits, max_duration_us=200_000_000, overlap_us=5_000_000)
+    transcribe = speech.transcribe
+    question, answer = "लोग क्यों रुके", "दरवाज़ा बंद था"
+
+    def bilingual_chunk(audio):
+        if audio.source_start_us == 0:
+            language = "en"
+            lines = [(24, 28, "The entrance was closed."), (197, 199, "Nobody arrived.")]
+        else:
+            assert audio.source_start_us == 195_000_000
+            language = "hi"
+            lines = [(2, 4, "सभी लोग आए"), (10, 13, question), (13, 17, answer)]
+        speech.body = wire({"language": language, "text": " ".join(text for _, _, text in lines),
+            "segments": [{"start": a, "end": b, "text": text} for a, b, text in lines]}).encode()
+        return transcribe(audio)
+
+    monkeypatch.setattr(speech, "transcribe", bilingual_chunk)
+    requests = []
+    def rank(contents, **kwargs):
+        requests.append(contents)
+        passages = json.loads(contents.split("\nPassages:\n", 1)[1])
+        offered = [row[2] for passage in passages for row in passage["lines"]]
+        assert offered == ["The entrance was closed.", question, answer]
+        return SimpleNamespace(text=wire([{"clip_number": 1, "start_time": 205, "end_time": 212,
+            "title": "The closed door", "hook": question, "why_viral": "A direct answer to the question.",
+            "viral_score": 7, "content_type": "fact"}]))
+
+    monkeypatch.setattr("analyzer.generate_text", rank)
+    saved = saved_job(client, min_duration_seconds=4, max_duration_seconds=12, max_clips=1, include_gameplay=True)
+    job = finish(Worker(repo), saved["id"])
+    assert job.state == "partial" and all(stage.state == "completed" for stage in job.stages)
+    assert [error.code for error in job.errors] == ["dialogue_coverage_incomplete"]
+    analysis = repo.get_speech_analysis(job.transcription_ids[0])
+    assert analysis.transcript.language == "mul" and [call.language for call in speech.calls] == [None, None]
+    assert len(requests) == 1 and len(analysis.coverage.gaps) == 1
+    status = client.get(f"/status/{job.id}").json()
+    card, = status["clips"]
+    assert card["selection_method"] == "model_shortlist" and status["failures"] == []
+    asset, path = AssetService(repo).resolve(card["asset_id"])
+    assert abs(validate_media(path, required=("video", "audio")).duration - 7) < .1
+    assert client.get(card["download_url"]).content == path.read_bytes()
+    recipe = client.get(f"/api/v1/jobs/{job.id}/outputs/{asset.id}/playback?revision={job.revision}").json()
+    assert recipe["sequence"]["arcade_loop"] and recipe["sequence"]["audio"][0]["source"] == {
+        "start_us": 205_000_000, "end_us": 212_000_000}
+    assert [group["text"] for group in recipe["captions"]["groups"]] == [question, answer]
 
 
 def test_openrouter_free_model_selects_and_renders_a_clip(repo, wired, monkeypatch):

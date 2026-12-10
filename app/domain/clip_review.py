@@ -15,6 +15,42 @@ def transcript_cut_id(source_id, analysis_id, interval):
     return digest({"source": source_id, "analysis": analysis_id, "interval": interval.model_dump()})[:32]
 
 
+def clip_picture_and_sound_hash(sequence):
+    """Identify the visible edit across project revisions and caption toggles."""
+    values = sequence.model_dump(mode="json", exclude={"captured_clip", "reviewed_cut", "captions_required"})
+    if not sequence.captions or (sequence.reviewed_cut and not sequence.reviewed_cut.captions_enabled):
+        for field in ("captions", "caption_style", "protected_areas"):
+            values.pop(field, None)
+    return digest(values)
+
+
+class ClipOutputOptions(Contract):
+    expected_revision: PositiveInt
+    include_captions: bool | None = Field(default=None, strict=True)
+    include_gameplay: bool | None = Field(default=None, strict=True)
+
+    @model_validator(mode="after")
+    def has_choice(self):
+        if self.include_captions is None and self.include_gameplay is None:
+            raise ValueError("Choose captions or gameplay for this clip")
+        return self
+
+
+class ClipOutput(Versioned):
+    project_id: Id
+    job_id: Id
+    output_asset_id: Id
+    current_revision: PositiveInt
+    editable: bool
+    include_captions: bool
+    include_gameplay: bool
+    state: Literal["ready", "unscheduled", "queued", "running", "failed", "partial", "cancelled"]
+    media_job_id: Id
+    media_revision: PositiveInt
+    media_asset_id: Id
+    export_id: Id | None = None
+
+
 class ClipReview(Versioned):
     project_id: Id
     job_id: Id
@@ -25,6 +61,8 @@ class ClipReview(Versioned):
     output_asset_id: Id | None = None
     cut_id: Id | None = None
     selection_method: Literal["reviewed", "model_transcript", "model_shortlist", "transcript_draft", "legacy", "manual"]
+    include_gameplay: bool
+    include_captions: bool
     proposed: Interval | None = None
     before: DialogueUnit | None = None
     after: DialogueUnit | None = None
@@ -55,6 +93,8 @@ class ClipReviewEdit(Versioned):
     expected_revision: PositiveInt
     output_asset_id: Id | None = None
     interval: Interval
+    include_gameplay: bool | None = Field(default=None, strict=True)
+    include_captions: bool | None = Field(default=None, strict=True)
     caption_text: dict[Id, Text] = Field(default_factory=dict, max_length=10_000)
     caption_style: CaptionStyle | None = None
     manual_framing: FramingOverride | None = None

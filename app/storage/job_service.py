@@ -107,7 +107,7 @@ class JobService:
             if len(draft.script.split()) < 20:
                 raise StoreError("invalid_script", "Write at least 20 words before creating a video.")
             workflow, parameters = "script_video", {"script": draft.script, "voice": draft.voice}
-        retained_source, retained_analysis = None, None
+        retained_source, retained_analysis, retained_selection_job_id = None, None, None
         if request.source_job_id is not None:
             prior_job = self.repository.get_job(request.source_job_id)
             prior_plan = self.queue.plan_for(prior_job.id)
@@ -116,24 +116,34 @@ class JobService:
                     or prior_plan.parameters.get("url") != canonical_youtube_url(parameters["url"])):
                 raise StoreError("clip_source_job_mismatch", "Use a finished clip job for the same saved video.", 409)
             results = self.queue.results(prior_job.id)
-            if prior_job.state == "failed":
+            states = {stage.name: stage.state for stage in prior_job.stages}
+            retry_render = states.get("render") == "failed" and states.get("selection") == "completed"
+            if prior_job.state == "failed" or retry_render:
+                self.queue._validate_checkpoints(prior_job, results)
+            retry_selection = states.get("selection") == "failed" and states.get("transcription") == "completed"
+            if prior_job.state == "failed" and not (retry_selection or retry_render):
                 imported = results.get("import")
                 source_id = imported.data.get("source_asset_id") if imported else None
-                states = {stage.name: stage.state for stage in prior_job.stages}
                 if (states.get("import") != "completed" or states.get("transcription") != "failed"
                         or not source_id or imported.artifact_ids != [source_id]):
                     raise StoreError("clip_source_job_mismatch", "This job has no completed import to retry from.", 409)
-                self.queue._validate_checkpoints(prior_job, results)
                 retained_source = self.repository.get_asset(source_id)
             else:
                 from app.storage.clip_review_service import ClipReviewService
                 retained_source, retained_analysis = ClipReviewService(self.repository)._source(prior_job, results)
+                # Early clip plans implicitly forced English on every recording. A failed
+                # selection can start over with language detection from the saved audio.
+                if retry_selection and "language" not in prior_plan.parameters and retained_analysis.request.language == "en":
+                    retained_analysis = None
+                if retry_render and results["selection"].data.get("selection_input_hash"):
+                    retained_selection_job_id = prior_job.id
         return self.submit_creation(workflow, parameters, client_id=client_id, idempotency_key=key,
             project_id=project_id, expected_revision=request.expected_revision, saved_request_hash=request_hash,
-            retained_source=retained_source, retained_analysis=retained_analysis)
+            retained_source=retained_source, retained_analysis=retained_analysis, retained_selection_job_id=retained_selection_job_id)
 
     def submit_creation(self, workflow, parameters, *, client_id="local", idempotency_key=None, upload=None,
-                        project_id=None, expected_revision=None, saved_request_hash=None, retained_source=None, retained_analysis=None):
+                        project_id=None, expected_revision=None, saved_request_hash=None, retained_source=None, retained_analysis=None,
+                        retained_selection_job_id=None, arcade_split=False, check_visitor_limit=None):
         # These adapters preserve the existing three creation forms. Their
         # generated decisions remain checkpoints until the project editor lands.
         parameters = dict(parameters)
@@ -146,8 +156,12 @@ class JobService:
         manual_source_id = parameters.pop("source_asset_id", None) if workflow == "clip_extraction" else None
         if manual_source_id:
             source = self.repository.get_asset(manual_source_id)
-            parameters = {"manual_source": True, "source_asset_id": source.id}
+            preferences = ClipPreferences(include_gameplay=parameters.get("include_gameplay"),
+                                          include_captions=parameters.get("include_captions"))
+            parameters = {"manual_source": True, "source_asset_id": source.id, **preferences.model_dump()}
             kind, name, stages = "clips", "Uploaded video", ["prepare_source"]
+            if preferences.include_captions and source.metadata.has_audio:
+                stages.insert(0, "transcription")
         elif workflow == "clip_extraction":
             url = canonical_youtube_url(parameters.pop("url"))
             try:
@@ -161,6 +175,8 @@ class JobService:
             source = retained_source
             if retained_analysis is not None:
                 parameters["retained_analysis_id"] = retained_analysis.id
+            if retained_selection_job_id is not None:
+                parameters["retained_selection_job_id"] = retained_selection_job_id
             kind, name, stages = "clips", "Imported video clips", ["import", "transcription", "selection", "render"]
         elif workflow in {"template_video", "script_video"}:
             voice = parameters.get("voice", "christopher")
@@ -186,7 +202,10 @@ class JobService:
                 kind, name, stages = "story", "Script video", ["narration", "scene_planning", "render"]
         else:
             raise ValueError("Unknown creation workflow")
-        request_hash = saved_request_hash or digest({"workflow": workflow, "parameters": parameters,
+        # Preserve retry identities for clients that explicitly requested the old beta layout.
+        from app.media.arcade_split import LEGACY_ID, loop_identity
+        hash_parameters = {**parameters, "arcade_loop": LEGACY_ID} if arcade_split else parameters
+        request_hash = saved_request_hash or digest({"workflow": workflow, "parameters": hash_parameters,
             **({"project_id": project_id, "expected_revision": expected_revision} if project_id else {})})
         prior = self.queue.find_submission(client_id, scope, key, request_hash=request_hash)
         if prior:
@@ -202,15 +221,25 @@ class JobService:
         if source is not None and source.metadata.kind != "video":
             message = "Choose a file containing a video stream." if manual_source_id else "Choose a video background."
             raise StoreError("no_video", message)
-        estimate = self.queue.admission.estimate(workflow, source_duration_us=source.metadata.duration_us if source else None,
-                                                 local_only=bool(manual_source_id))
+        estimate = self.queue.admission.estimate("analysis" if manual_source_id and "transcription" in stages else workflow,
+                                                 source_duration_us=source.metadata.duration_us if source else None,
+                                                 local_only=bool(manual_source_id and "transcription" not in stages))
         versions = {} if manual_source_id else workflow_versions(workflow, self.settings)
+        if retained_selection_job_id:
+            from app.domain.dialogue import SELECTOR_VERSION
+            previous_versions = self.queue.plan_for(retained_selection_job_id).versions
+            if versions.get("clip_selector") == previous_versions.get("clip_selector") == SELECTOR_VERSION:
+                versions["clip_prompt"] = previous_versions["clip_prompt"]
+                if "clip_phrase_review" not in previous_versions:
+                    versions.pop("clip_phrase_review", None)
         published = None
         try:
             with self.queue.transaction() as connection:
                 prior = self.queue.find_submission(client_id, scope, key, request_hash=request_hash, connection=connection)
                 if prior:
                     return prior
+                if check_visitor_limit is not None:
+                    check_visitor_limit(connection, client_id, self.queue.clock())
                 previous = None
                 if project_id:
                     project = self.repository._project(connection, project_id)
@@ -222,6 +251,13 @@ class JobService:
                     previous = self.repository._revision(connection, project_id).snapshot
                 self.queue.admission.check(connection, estimate, self.queue.clock(), additional_input_bytes=source.size_bytes if prepared else 0)
                 plan_parameters = dict(parameters)
+                if workflow == "clip_extraction":
+                    include_gameplay = preferences.include_gameplay is not False
+                    plan_parameters.update(include_gameplay=include_gameplay, arcade_loop=loop_identity() if include_gameplay else None)
+                    plan_parameters["include_captions"] = (preferences.include_captions is True if manual_source_id
+                                                          else preferences.include_captions is not False)
+                    if manual_source_id and "transcription" in stages:
+                        plan_parameters.update(language=None, transcription_model=self.settings.transcription_model)
                 if prepared:
                     source = assets.publish_import(upload.attempt, prepared, connection=connection)
                     published = assets.import_destination(prepared)
@@ -236,6 +272,7 @@ class JobService:
                 if workflow == "clip_extraction" and not manual_source_id:
                     from app.domain.dialogue import DialogueOptions, TRANSCRIPT_SELECTOR_VERSION
                     from app.domain.dialogue_discovery import RANK_VERSION, SOURCE_SCAN_VERSIONS
+                    plan_parameters["language"] = retained_analysis.request.language if retained_analysis else None
                     if retained_analysis is None:
                         plan_parameters["transcription_model"] = self.settings.transcription_model
                     selector = versions.get("clip_selector")

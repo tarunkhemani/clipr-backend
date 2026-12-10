@@ -224,10 +224,8 @@ class AssetService:
 
     @bounded_operation("youtube_import", resource="import", busy_code="imports_busy")
     def import_youtube(self, youtube_url):
-        from app.media.youtube import download_with_retry
-        limits, started = ImportLimits.configured(), time.monotonic()
-        with self.store.attempt() as attempt:
-            path, info, canonical = download_with_retry(attempt, youtube_url, limits=limits, started=started)
+        from app.media.youtube import downloaded_video
+        with self.store.attempt() as attempt, downloaded_video(attempt, youtube_url) as (path, _, canonical, limits, started):
             return self.import_owned(attempt, path, limits=limits, started=started, require_video=True,
                 provenance=Provenance(origin="provider", provider="youtube", source_identity=canonical))
 

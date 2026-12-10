@@ -12,6 +12,7 @@ from pydantic import Field, model_validator
 BOUNDARY_VERSION = "dialogue-boundaries-v1"
 SELECTOR_VERSION = "dialogue-selector-v1"
 PROMPT_VERSION = "dialogue-selection-prompt-v1"
+PASSAGE_PROMPT_VERSION = "dialogue-shortlist-passages-v2"
 TRANSCRIPT_SELECTOR_VERSION = "dialogue-whole-transcript-v1"
 LEGACY_TRANSCRIPT_PROMPT_VERSION = "dialogue-whole-transcript-prompts-v1"
 TRANSCRIPT_PROMPT_VERSION = "dialogue-whole-transcript-prompts-v2"
@@ -103,7 +104,7 @@ def punctuated_words(transcript):
     return word_texts, transcript.text
 
 
-def dialogue_boundaries(analysis: SpeechAnalysis) -> DialogueBoundaries:
+def dialogue_boundaries(analysis: SpeechAnalysis, *, phrase_edges=False) -> DialogueBoundaries:
     transcript = analysis.transcript
     coverage = analysis.coverage or SpeechCoverage(covered_intervals=[analysis.source_interval])
     timing = transcript.timing_granularity
@@ -147,6 +148,8 @@ def dialogue_boundaries(analysis: SpeechAnalysis) -> DialogueBoundaries:
             previous = occurrences[i - 1]
             separation = start - active_end
             boundaries = []
+            if phrase_edges and timing == "segment":
+                boundaries.append("timed_phrase")
             if ends_sentence(previous.text):
                 boundaries.append("punctuation")
             if separation >= PAUSE_US:

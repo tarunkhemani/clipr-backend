@@ -86,12 +86,15 @@ def test_layout_controls_and_protected_area(position):
     assert layout.x >= 64 and layout.x + layout.width <= 1016
 
 
-def test_unavailable_space_and_glyphs_fail_instead_of_clipping_or_fallback():
+def test_protected_space_mixed_script_font_and_missing_glyphs():
     track = track_from_entries([{"text": "Caption", "start": 0, "end": 1}], 1_000_000,
         protected_areas=[ProtectedArea(x=0, y=0, width=1, height=1)])
     with pytest.raises(MediaError, match="protected"):
         render_ass(track, 1080, 1920)
-    unsupported = track_from_entries([{"text": "अज्ञात", "start": 0, "end": 1}], 1_000_000)
+    mixed = track_from_entries([{"text": "एक हिन्दी caption", "start": 0, "end": 1}], 1_000_000)
+    ass = render_ass(mixed, 1080, 1920)
+    assert r"\fnNoto Sans Devanagari" in ass and "हिन्दी" in ass and "caption" in ass
+    unsupported = track_from_entries([{"text": "龍", "start": 0, "end": 1}], 1_000_000)
     with pytest.raises(MediaError) as error:
         render_ass(unsupported, 1080, 1920)
     assert error.value.code == "caption_glyph_unavailable"

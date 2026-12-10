@@ -19,6 +19,8 @@ def unset(value):
 
 
 class ClipPreferences(Contract):
+    include_gameplay: bool | None = Field(default=None, strict=True, exclude_if=unset)
+    include_captions: bool | None = Field(default=None, strict=True, exclude_if=unset)
     audience: str | None = Field(default=None, max_length=500, exclude_if=unset)
     min_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)
     max_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)

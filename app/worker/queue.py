@@ -383,7 +383,8 @@ class JobQueue:
                 .order_by(t.job_queue.c.enqueued_us, t.job_queue.c.job_id)).mappings().all()
             for row in rows:
                 job = self._job(connection, row["job_id"])
-                self.resources.ensure_job(connection, job, now)
+                plan = WorkPlan.model_validate(row["payload"])
+                self.resources.ensure_job(connection, job, now, plan=plan)
                 try:
                     self.resources.check_job(connection, job.id)
                 except StoreError as error:
@@ -411,7 +412,7 @@ class JobQueue:
             connection.execute(t.worker_slots.insert().values(name=SLOT, worker_id=worker_id, job_id=job.id,
                 attempt_id=attempt.id, lease_expires_us=time_us(expires)))
             self._event(connection, job.id, "claimed", "Processing stage started.", stage=stage.name, attempt_id=attempt.id)
-            return Claim(job=job, plan=WorkPlan.model_validate(row["payload"]), stage=stage.name,
+            return Claim(job=job, plan=plan, stage=stage.name,
                 attempt_id=attempt.id, worker_id=worker_id,
                 results=stage_results(row["results"]))
 
@@ -805,9 +806,10 @@ class JobQueue:
             self._active(connection, claim)
             return result
 
-    def register_asset(self, claim, asset, path, *, alias=None, cache_hash=None, playback_recipe=None):
+    def register_asset(self, claim, asset, path, *, alias=None, cache_hash=None, playback_recipe=None,
+                       clip_card=None, shot_analysis=None):
         with self.transaction() as connection:
-            self._active(connection, claim)
+            job, stage, row = self._active(connection, claim)
             self._check_execution(connection, claim)
             result = self.repository.register_asset(asset, path, alias=alias, connection=connection)
             if playback_recipe:
@@ -817,6 +819,21 @@ class JobQueue:
             if cache_hash:
                 from app.storage.cache_service import CacheService
                 CacheService(self.repository).register("creation", cache_hash, result, scope=claim.job.id, connection=connection)
+            if clip_card is not None:
+                if job.kind != "clip_extraction" or stage.name != "render" or alias != ("clip", job.id, clip_card["clip_number"]):
+                    raise ValueError("A clip card requires its own render alias")
+                progress = StageOutput.model_validate(row["results"].get(stage.name, {}))
+                cards = {card["clip_number"]: card for card in progress.data.get("clips", [])}
+                cards[clip_card["clip_number"]] = {**clip_card, "asset_id": result.id}
+                clips = [cards[number] for number in sorted(cards)]
+                progress = StageOutput(artifact_ids=[card["asset_id"] for card in clips], data={"clips": clips, "failures": []})
+                if shot_analysis is not None:
+                    progress.data["shot_analysis"] = shot_analysis
+                connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == job.id).values(
+                    results={**row["results"], stage.name: progress.model_dump(mode="json")}))
+                job.artifact_ids = stage.artifact_ids = progress.artifact_ids
+                job.updated_at = self.clock()
+                self._save(connection, job)
             self._check_execution(connection, claim)
             self._active(connection, claim)
             return result

@@ -188,6 +188,31 @@ def test_video_holds_across_leading_and_trailing_audio(environment, media):
             assert rms(pcm(output)[-4800: -1024]) > .03
 
 
+@pytest.mark.parametrize("start_us", [5_167_003, 8_007_000])
+def test_late_seek_matches_sequential_decode_on_offset_source_and_audio_tail(environment, monkeypatch, start_us):
+    from app.media import export
+
+    source = environment.directory("uploads") / "late.mkv"
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=24:duration=7",
+                 "-f", "lavfi", "-i", "sine=frequency=600:duration=9", "-c:v", "libx264", "-g", "24",
+                 "-c:a", "aac", "-output_ts_offset", "5", str(source)])
+    spec = ExportSpec(width=96, height=64, duration_us=450_003, preset="ultrafast")
+    fast = render_source(source, destination(environment), spec, source_start_us=start_us)
+    render = export.render_media
+
+    def sequential(arguments, *args, **kwargs):
+        arguments = list(arguments)
+        seek = arguments.index("-ss")
+        assert arguments[seek + 2] == "-noaccurate_seek"
+        del arguments[seek:seek + 3]
+        return render(arguments, *args, **kwargs)
+
+    monkeypatch.setattr(export, "render_media", sequential)
+    reference = render_source(source, destination(environment, "sequential.mp4"), spec, source_start_us=start_us)
+    np.testing.assert_array_equal(rgb(fast), rgb(reference))
+    np.testing.assert_array_equal(pcm(fast), pcm(reference))
+
+
 @pytest.mark.parametrize("sample_rate", [44100, 48000])
 def test_looped_background_uses_narration_duration_and_independent_audio_grid(environment, media, sample_rate):
     duration = probe_media(media / "narration.wav").duration_us

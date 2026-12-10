@@ -65,7 +65,7 @@ class RetentionService:
                 connection.rollback()
                 raise
 
-    def _path(self, key, directory=False):
+    def _relative_path(self, key, directory=False):
         parsed = PurePosixPath(key)
         if (not key or "\\" in key or ":" in key or parsed.is_absolute()
                 or any(part in {"", ".", ".."} for part in key.split("/"))
@@ -74,7 +74,10 @@ class RetentionService:
         if directory and (len(parsed.parts) != 2 or parsed.parts[0] != "tmp"
                 or not re.fullmatch(r"[0-9a-f]{32}", parsed.parts[1])):
             raise StoreError("unsafe_retention_path", "Cleanup can only remove a generated temporary directory.", 503)
-        return self.store.check(self.store.root.joinpath(*parsed.parts))
+        return parsed
+
+    def _path(self, key, directory=False):
+        return self.store.check(self.store.root / self._relative_path(key, directory))
 
     def _graph(self, connection):
         now = time_us(self.clock())
@@ -199,7 +202,40 @@ class RetentionService:
             return "active_work"
         return None
 
+    def _existing_journal_paths(self):
+        with self.engine.connect() as connection:
+            paths = connection.execute(sa.select(t.execution_paths).where(
+                ~sa.exists().where(t.assets.c.storage_key == t.execution_paths.c.path),
+                ~sa.exists().where(t.retention_objects.c.storage_key == t.execution_paths.c.path,
+                    t.retention_objects.c.state != "retained"))).all()
+
+        # Most old attempt directories have already been removed. A single
+        # listing per media directory avoids resolving every missing descendant.
+        children = {}
+        present = set()
+        for row in paths:
+            try:
+                relative = self._relative_path(row.path, row.directory)
+                area, name = relative.parts[:2]
+                if area not in children:
+                    try:
+                        directory = self.store.check(self.store.root / area)
+                        children[area] = {os.path.normcase(child) for child in os.listdir(directory)}
+                    except OSError:
+                        children[area] = None  # Direct lookup can still succeed.
+                if children[area] is not None and os.path.normcase(name) not in children[area]:
+                    continue
+                if self.store.check(self.store.root / relative).exists():
+                    present.add((row.execution_id, row.path, row.directory))
+            except (MediaError, OSError) as error:
+                log_event("retention_path_refused", code=getattr(error, "code", "retention_io_error"),
+                    execution_id=row.execution_id, cause=type(error).__name__)
+        return present
+
     def _discover(self):
+        # Presence is only a hint. Check current ownership and references under
+        # the writer, after all filesystem I/O for discovery has finished.
+        present = self._existing_journal_paths()
         with self.transaction() as connection:
             # Expired synchronous executions retain uncertain request facts, just
             # as resource acquisition does. Job recovery remains the queue's job.
@@ -210,18 +246,12 @@ class RetentionService:
                 if aid not in graph["protected"]:
                     self._schedule(connection, key, asset_id=aid)
             for row in graph["paths"]:
-                terminal_at = self._terminal_at(graph, row["execution_id"])
-                if terminal_at is None or row["path"] in graph["keys"]:
+                if (row["execution_id"], row["path"], row["directory"]) not in present or row["path"] in graph["keys"]:
                     continue
-                try:
-                    path = self._path(row["path"], row["directory"])
-                    if not path.exists():
-                        continue
+                terminal_at = self._terminal_at(graph, row["execution_id"])
+                if terminal_at is not None:
                     self._schedule(connection, row["path"], execution_id=row["execution_id"],
                         directory=row["directory"], eligible_us=terminal_at)
-                except (MediaError, OSError) as error:
-                    log_event("retention_path_refused", code=getattr(error, "code", "retention_io_error"),
-                        execution_id=row["execution_id"], cause=type(error).__name__)
             for entry in connection.execute(sa.select(t.retention_objects).where(
                     t.retention_objects.c.state == "scheduled")).mappings().all():
                 reason = self._eligible(entry, graph)

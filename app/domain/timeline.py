@@ -137,6 +137,7 @@ class CapturedClip(Contract):
     output_asset_id: Id
     recipe_asset_id: Id
     recipe_hash: Digest
+    original_sequence_hash: Digest | None = Field(default=None, exclude_if=lambda value: value is None)
     cut_id: Id
     source_asset_id: Id
     source: Interval
@@ -291,6 +292,8 @@ class AudioItem(Contract):
 
 class Sequence(Versioned):
     id: Id
+    arcade_loop: str | None = Field(default=None, pattern=r"^(tidal-run-v1|youtube-ZUtPoZeoQ1Y-v1):[a-f0-9]{64}$",
+                                    exclude_if=lambda value: value is None)
     width: PositiveInt = 1080
     height: PositiveInt = 1920
     frame_rate: Rational = Field(default_factory=lambda: Rational(numerator=30, denominator=1))
@@ -334,8 +337,8 @@ class Sequence(Versioned):
                 or self.audio[0].role != "original" or self.audio[0].source != review.source
                 or self.audio[0].timeline != Interval(start_us=0, end_us=self.duration_us)):
             raise ValueError("A reviewed cut uses the original audio on the same source interval")
-        if review and not review.captions_enabled and self.captions:
-            raise ValueError("A cut with captions disabled cannot carry caption cues")
+        if review and not review.captions_enabled and self.captions_required:
+            raise ValueError("A cut with captions disabled cannot require burned captions")
         for track in (self.captions, self.audio):
             if any(x.timeline.end_us > self.duration_us for x in track):
                 raise ValueError("Track interval lies outside sequence")

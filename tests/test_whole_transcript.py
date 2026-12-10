@@ -19,6 +19,7 @@ from app.media.probe import validate_media
 from app.storage.asset_service import AssetService
 from app.storage.database import Database
 from app.storage.repository import Repository
+from app.worker.queue import JobQueue, LeaseLost
 from app.worker.runtime import Worker
 from app.worker.whole_transcript import (
     EXCERPT_PROMPT, MAX_EXCERPTS, MAX_INPUT_BYTES, RESPONSE_TOKENS, TRANSCRIPT_PROMPT,
@@ -27,7 +28,7 @@ from app.worker.whole_transcript import (
 from test_dialogue import URL, span, transcript_fixture
 from test_dialogue_discovery import EARLY, LONG_ANSWER, QUALIFICATION, QUESTION, long_payload, long_source, wired
 from test_dialogue_ranking import BRIEF, saved_job
-from test_worker import finish, repo
+from test_worker import Clock, finish, repo
 
 
 DETAILS = {"title": "The warm room", "why_viral": "Visitors named the room for its warmth.",
@@ -232,6 +233,86 @@ def test_saved_video_retries_failed_transcription_without_downloading_or_reusing
     assert worker.queue.results(job_id)["import"].data["source_asset_id"] == source.id
     assert len(speech.calls) == 2
     assert repo.get_job(failed.id) == failed
+
+
+@pytest.mark.parametrize("interruption", ["deadline", "restart", "partial"])
+def test_render_recovery_preserves_validated_clips_and_selection(repo, wired, monkeypatch, interruption):
+    import clipper
+
+    client, source, speech = wired
+    monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
+    get_settings.cache_clear()
+    lines = [(111, 118, QUESTION), (120, 145, LONG_ANSWER), (147, 153, QUALIFICATION),
+             (207, 241, "The second library put the returns bin outside so visitors could bring books back after closing time.")]
+    speech.body = wire(long_payload(lines)).encode()
+    choices = [{**DETAILS, "setup": "L1", "anchor": "L2", "payoff": "L3"},
+               {**DETAILS, "title": "After-hours returns", "setup": "L4", "anchor": "L4", "payoff": "L4"}]
+    monkeypatch.setattr("app.worker.dialogue_selection.generate_text", lambda *a, **k: SimpleNamespace(text=wire(choices)))
+    receipt = saved_job(client, min_duration_seconds=30, max_duration_seconds=50, max_clips=2, include_gameplay=False)
+    worker, clock = Worker(repo), Clock()
+    worker.queue = JobQueue(repo, clock=clock)
+    for _ in range(3):
+        assert worker.run_once()
+    job_id = receipt["id"]
+    selection = worker.queue.results(job_id)["selection"]
+    assert len(selection.data["candidates"]) == 2
+    render = clipper.iter_clips
+    batches, saved = [], []
+
+    def interrupt(*args, **kwargs):
+        batches.append(kwargs["clip_numbers"])
+        if len(batches) == 1:
+            if interruption != "deadline":
+                yield next(render(*args, **kwargs))
+                # The consumer must commit both the card and the recipe before requesting item two.
+                card, = worker.queue.results(job_id)["render"].data["clips"]
+                assert card["clip_number"] == 1 and repo.get_job(job_id).artifact_ids == [card["asset_id"]]
+                recipe = repo.resolve_alias("playback_recipe", card["asset_id"])
+                saved.append((card, recipe, client.get(card["download_url"]).content))
+            if interruption == "restart":
+                raise LeaseLost()
+            raise MediaError("job_time_limit", "Fixture render deadline expired.", stage="render")
+        yield from render(*args, **kwargs)
+
+    monkeypatch.setattr(clipper, "iter_clips", interrupt)
+    def unexpected(*args, **kwargs):
+        pytest.fail("Recovery repeated a completed download or selection")
+    monkeypatch.setattr(AssetService, "import_youtube", unexpected)
+    monkeypatch.setattr("app.worker.dialogue_selection.generate_text", unexpected)
+    assert worker.run_once()
+    stopped = repo.get_job(job_id)
+    restarted = Worker(repo)
+    if interruption == "restart":
+        assert stopped.state == "running"
+        clock.advance(worker.queue.settings.worker_lease_seconds + 1)
+        restarted.queue = JobQueue(repo, clock=clock)
+        final_id = job_id
+    else:
+        assert stopped.state == ("partial" if saved else "failed") and stopped.errors[0].code == "job_time_limit"
+        if saved:
+            card, _, content = saved[0]
+            assert content and client.get(card["download_url"]).content == content
+            response = client.get(f"/api/v1/jobs/{job_id}/outputs/{card['asset_id']}/playback?revision={stopped.revision}")
+            assert response.status_code == 200, response.json()
+        path = f"/api/v1/projects/{stopped.project_id}/creations"
+        request = {"expected_revision": stopped.revision, "idempotency_key": "resume-render", "source_job_id": job_id}
+        next_job = client.post(path, json=request)
+        assert next_job.status_code == 202, next_job.json()
+        final_id = next_job.json()["id"]
+        assert final_id != job_id and client.post(path, json=request).json()["id"] == final_id
+    completed = finish(restarted, final_id)
+    assert completed.state == "completed", completed.errors
+    results = restarted.queue.results(final_id)
+    assert results["selection"] == selection and results["import"].data["source_asset_id"] == source.id
+    assert completed.transcription_ids == stopped.transcription_ids and len(speech.calls) == 1
+    assert batches == [[1, 2], [2] if interruption == "restart" else [1, 2]]
+    assert [c["clip_number"] for c in results["render"].data["clips"]] == [1, 2]
+    if saved:
+        card, recipe, content = saved[0]
+        assert repo.resolve_alias("playback_recipe", card["asset_id"]) == recipe
+        assert client.get(card["download_url"]).content == content
+    if final_id != job_id:
+        assert repo.get_job(job_id) == stopped
 
 
 def test_line_refs_resolve_only_inside_duration_and_coverage(monkeypatch):

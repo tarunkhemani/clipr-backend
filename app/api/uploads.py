@@ -37,13 +37,13 @@ async def offload(function, *args, **kwargs):
 
 
 @asynccontextmanager
-async def import_slot(application):
+async def import_slot(application, *, operation="import"):
     state = application.state
     repo = getattr(state, "repository", None)
     if repo is None:
         raise StoreError("storage_unavailable", "Project storage is unavailable.", 503)
     previous = current_execution()
-    context = previous or ExecutionContext(ResourceService(repo), "import")
+    context = previous or ExecutionContext(ResourceService(repo), operation)
     if previous is None:
         await offload(context.open)
     lease_id, failed = None, True

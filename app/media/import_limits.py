@@ -15,10 +15,11 @@ class ImportLimits:
     disk_reserve_bytes: int = 256 * 1024 * 1024
 
     @classmethod
-    def configured(cls):
+    def configured(cls, *, youtube=False):
         settings = get_settings()
-        return cls(settings.import_max_bytes, settings.import_max_duration_seconds,
-                   settings.import_timeout_seconds, settings.import_disk_reserve_bytes)
+        return cls(settings.youtube_max_bytes if youtube else settings.import_max_bytes, settings.import_max_duration_seconds,
+                   settings.youtube_download_timeout_seconds if youtube else settings.import_timeout_seconds,
+                   settings.import_disk_reserve_bytes)
 
     def check_bytes(self, count):
         if count > self.max_bytes:

@@ -13,7 +13,11 @@ also carries the upstream 2010 Dharma Type notice. Both notices are retained.
 Font SHA-256: `08e4623805102d819f58601e46e345648846075e363b2ceb23313c2d1c83ec73`.
 No font bytes were changed in P04.
 
-The tested caption scope is English/Latin text, including accented names and
-ordinary punctuation, rendered by libass with complex shaping enabled. Missing
-glyphs fail explicitly. This is not certification for other writing systems;
-configured replacement fonts need their own license and visual checks.
+Clipr uses the configured face when it covers the cue. For mixed Hindi and Latin
+text that needs another face, the renderer measures the cue and paints it with
+the bundled Noto Sans Devanagari. Libass applies complex shaping. A cue with
+characters missing from both faces reports a glyph error.
+
+Noto Sans Devanagari is distributed under the SIL Open Font License 1.1. Its
+SHA-256 is `14ec4af41f27482216d1c2229f417ff9b1425e1babb014e57d1d40d03229853e`.
+[Upstream font](https://github.com/google/fonts/tree/main/ofl/notosansdevanagari) · [License](NotoSansDevanagari-OFL.txt)

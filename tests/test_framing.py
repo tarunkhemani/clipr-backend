@@ -200,6 +200,19 @@ def test_face_analysis_uses_whole_frame_for_missing_body_only_and_multiple_subje
     assert result["mode"] == "fit" and result["reason"]
 
 
+def test_portrait_crop_follows_foreground_faces_across_a_crowd_sample(environment, monkeypatch):
+    import face_crop
+    def face(x, size):
+        return {"kind": "face", "cx_fraction": x, "size_fraction": size}
+    samples = iter(([face(.2, .12), face(.8, .01)], [face(.2, .1), face(.8, .1)],
+                    [face(.7, .12), face(.75, .08)], [face(.75, .12)]))
+    monkeypatch.setattr(face_crop, "extract_frame", lambda *args: True)
+    monkeypatch.setattr(face_crop, "detect_all_faces", lambda path: next(samples))
+    tracked = face_crop.analyze_face_positions("unused.mp4", 8, 0, .32)
+    assert tracked["mode"] == "dynamic" and tracked["detection_rate"] == .75
+    assert tracked["detections"][0]["cx_fraction"] == .2 and tracked["detections"][-1]["cx_fraction"] > .6
+
+
 def test_explicit_framing_bypasses_face_analysis(environment, media, monkeypatch):
     import face_crop
     def unexpected(*args, **kwargs):
@@ -207,6 +220,34 @@ def test_explicit_framing_bypasses_face_analysis(environment, media, monkeypatch
     monkeypatch.setattr(face_crop, "analyze_face_positions", unexpected)
     face_crop.smart_crop_to_vertical(str(media / "narrow.mp4"), output(environment), 0, .2, framing="fill",
                                     spec=ExportSpec(width=96, height=160, duration_us=200000, preset="ultrafast"))
+
+
+@pytest.mark.parametrize("gameplay", [False, True])
+@pytest.mark.parametrize("center", [None, .25])
+def test_generated_cut_fills_its_panel_and_uses_source_face_coordinates(environment, media, monkeypatch, gameplay, center):
+    import clipper
+    import face_crop
+    from app.media.arcade_split import LEGACY_ID, source_panel_height
+    from app.media.render_capture import capture_renders, path_key
+
+    face = {"mode": "fit"} if center is None else {"mode": "static", "median_cx": center, "detection_rate": 1}
+    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args: face)
+    spec = ExportSpec(width=96, height=160, duration_us=200000, preset="ultrafast")
+    extract = clipper.extract_clip
+    monkeypatch.setattr(clipper, "extract_clip", lambda *args, **kwargs: extract(*args, **kwargs, spec=spec))
+    with capture_renders() as recipes:
+        result, = clipper.process_all_clips(str(media / "coordinates.mp4"),
+            [{"start_time": 0, "end_time": .2, "selection_method": "transcript_draft"}], [], str(environment.directory("clips")),
+            "fill", add_captions=False, arcade_loop=LEGACY_ID if gameplay else None)
+    assert result["status"] == "success", result
+    recipe = recipes[path_key(result["output_path"])]
+    assert recipe["fit"] == "fill"
+    panel_height = source_panel_height(spec.height) if gameplay else spec.height
+    frame = rgb(result["output_path"])[0, :panel_height]
+    # The blue channel marks source picture in every row, including both edges.
+    assert frame[:, spec.width // 2, 2].min() > 30
+    expected_red = 120 if center is None else 240 * (center * .88 + .5 * .12)
+    assert abs(int(frame[panel_height // 2, spec.width // 2, 0]) - expected_red) < 7
 
 
 def test_narrow_auto_source_is_preserved_without_vertical_tracking(environment, media, monkeypatch):

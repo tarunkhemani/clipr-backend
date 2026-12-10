@@ -88,7 +88,7 @@ def saved_job(repo, media, *, kind="clip_extraction", partial=False, crop_x=None
                 from clipper import process_all_clips
                 processed = process_all_clips(str(repo.asset_path(original.id)[1]),
                     [{"start_time": start / 1_000_000, "end_time": (start + duration) / 1_000_000}], entries,
-                    str(repo.store.root / "clips"), job.id)
+                    str(repo.store.root / "clips"), job.id, arcade_loop=None)
                 return clip_results(context, processed)
             spec = ExportSpec(width=96, height=160, duration_us=duration)
             if kind == "clip_extraction":

@@ -5,7 +5,6 @@ artifact aliases/reference-aware retention protect them and their source graph;
 no revision, job result, cache evidence or historical record is rewritten.
 """
 from pathlib import Path
-from types import SimpleNamespace
 
 from pydantic import ValidationError
 import sqlalchemy as sa
@@ -15,10 +14,11 @@ from app.domain.hashing import digest
 from app.domain.playback import (PLAYBACK_VERSION, PlaybackManifest, PlaybackSource, PlaybackThumbnail, RenderRecipe)
 from app.domain.records import MediaMetadata, Provenance
 from app.domain.timeline import Sequence
-from app.media.captions import track_from_sequence
+from app.media.arcade_split import picture_spec
+from app.media.captions import entries_from_transcript, track_from_entries, track_from_sequence
 from app.media.export import EXPORT_VERSION, render_sequence
 from app.media.frames import extract_source_frame
-from app.media.normalization import geometry_for
+from app.media.framing import resized_crop_x
 from app.media.preview import preview_spec
 from app.media.probe import probe_media
 from app.media.render_capture import path_key
@@ -145,7 +145,7 @@ class PlaybackService:
             options = captured_render_options(self.repository, sequence)
             videos = {item.asset_id: probe_media(self.assets.resolve(item.asset_id)[1]).video
                       for item in sequence.items if item.protected_regions}
-            exclusions = project_sequence_regions(sequence, spec, videos, captions) if captions else []
+            exclusions = project_sequence_regions(sequence, picture_spec(spec, sequence.arcade_loop), videos, captions) if captions else []
             if captions:
                 exclusions.extend(TimedCaptionArea(timeline=item.timeline, area=panel.destination)
                                   for item in sequence.items for panel in item.panels)
@@ -159,17 +159,46 @@ class PlaybackService:
             raise StoreError("playback_output_mismatch", "The playback description belongs to another output or revision.", 409)
         return recipe
 
+    def _hidden_transcript(self, recipe):
+        sequence = recipe.sequence
+        item = sequence.items[0]
+        if item.source is None or any(i.source is None or i.asset_id != item.asset_id or
+                i.source.start_us != item.source.start_us + i.timeline.start_us for i in sequence.items):
+            return None
+        job = self.repository.get_job(recipe.job_id)
+        if sequence.reviewed_cut:
+            transcripts = self.repository.get_revision(job.project_id, job.revision).snapshot.transcripts
+            if sequence.captions:
+                return track_from_sequence(sequence, transcripts, include_hidden=True)[0]
+            analysis_id = sequence.reviewed_cut.analysis_id
+        elif job.kind == "clip_extraction" and len(job.transcription_ids) == 1:
+            analysis_id = job.transcription_ids[0]
+        else:
+            return None
+        if not analysis_id:
+            return None
+        transcript = self.repository.get_speech_analysis(analysis_id).transcript
+        if (not transcript or transcript.asset_id != item.asset_id or transcript.timing_granularity == "none"
+                or transcript.timing_granularity == "segment" and not transcript.segment_texts):
+            return None
+        start = item.source.start_us
+        entries = [entry for entry in entries_from_transcript(transcript)
+                   if entry["start_us"] < start + sequence.duration_us and entry["end_us"] > start]
+        return track_from_entries(entries, sequence.duration_us, source_start_us=start) if entries else None
+
     def _manifest(self, recipe):
         warnings = list(dict.fromkeys(item.framing_review for item in recipe.sequence.items if item.framing_review))
-        if recipe.captions is None:
+        captions = recipe.captions or self._hidden_transcript(recipe)
+        if captions is None:
             warnings.append("No timed transcript was saved for this output.")
-        elif any(not group.words for group in recipe.captions.groups):
+        elif any(not group.words for group in captions.groups):
             warnings.append("Some text uses phrase timing. Select a phrase to seek to its measured start.")
         sources = [PlaybackSource(asset_id=aid, kind=(asset := self.repository.get_asset(aid)).metadata.kind,
             duration_us=asset.metadata.duration_us, availability=asset.availability) for aid in sorted(source_ids(recipe.sequence))]
         return PlaybackManifest(job_id=recipe.job_id, project_id=recipe.project_id, revision=recipe.revision,
             output_asset_id=recipe.output_asset_id, recipe_hash=digest(recipe), sequence=recipe.sequence,
-            captions=recipe.captions, sources=sources, loop_asset_ids=recipe.loop_asset_ids, warnings=warnings)
+            captions=captions, captions_burned=bool(recipe.captions), sources=sources,
+            loop_asset_ids=recipe.loop_asset_ids, warnings=warnings)
 
     def _prepared(self, recipe):
         with self.repository.engine.connect() as connection:
@@ -186,7 +215,7 @@ class PlaybackService:
                 clean, _ = self.assets.resolve(record.clean_asset_id)
                 if clean.metadata.kind != "video" or clean.provenance.parent_asset_ids != sorted(source_ids(recipe.sequence)):
                     raise StoreError("playback_invalid", "The clean preview does not match its retained sources.", 409)
-                if bool(record.captioned_asset_id) != bool(recipe.caption_exclusions):
+                if bool(record.captioned_asset_id) != bool(recipe.caption_exclusions or recipe.sequence.arcade_loop and recipe.captions):
                     raise StoreError("playback_invalid", "The prepared preview does not match its saved caption protection.", 409)
                 if record.captioned_asset_id:
                     captioned, _ = self.assets.resolve(record.captioned_asset_id)
@@ -198,7 +227,9 @@ class PlaybackService:
                     if image.metadata.kind != "image" or image.provenance.parent_asset_ids != [clean.id]:
                         raise StoreError("playback_invalid", "The preview thumbnail does not match its clean video.", 409)
                 # Availability is a current observation, never a rewrite of the saved manifest.
-                return record.model_copy(update={"sources": self._manifest(recipe).sources})
+                current = self._manifest(recipe)
+                return record.model_copy(update={"sources": current.sources, "captions": current.captions,
+                    "captions_burned": current.captions_burned, "warnings": current.warnings})
             except StoreError as error:
                 if error.code not in {"asset_missing", "asset_expired"}:
                     raise
@@ -225,6 +256,8 @@ class PlaybackService:
         job = self._output(job_id, asset_id, revision)
         recipe = self._recipe(job, asset_id)
         versions = render_fingerprints()
+        if "caption_fallback" not in recipe.dependency_versions:
+            versions.pop("caption_fallback", None)
         if recipe.renderer_version != EXPORT_VERSION or any(recipe.dependency_versions.get(k) != value for k, value in versions.items()):
             raise StoreError("playback_renderer_changed", "The renderer changed since this output was saved. Its exact output remains available.", 409)
         record = self._prepared(recipe)
@@ -243,13 +276,8 @@ class PlaybackService:
                     "captions_required": False, "captions": []})
                 crop_x = recipe.crop_x
                 if crop_x is not None:
-                    source = probe_media(paths[sequence.items[0].asset_id]).video
-                    original = geometry_for(source, SimpleNamespace(width=recipe.spec.width, height=recipe.spec.height, fit="cover"))
-                    reduced = geometry_for(source, SimpleNamespace(width=spec.width, height=spec.height, fit="cover"))
-                    # Legacy x positions use full-canvas pixels. Scale their normalized
-                    # position along the valid crop travel; preserve the original clock.
-                    before, after = original.scaled_width - recipe.spec.width, reduced.scaled_width - spec.width
-                    crop_x = f"({crop_x})*{after}/{before}" if before else "0"
+                    crop_x = resized_crop_x(paths[sequence.items[0].asset_id], crop_x,
+                        picture_spec(recipe.spec, sequence.arcade_loop), picture_spec(spec, sequence.arcade_loop))
                 with self.store.attempt() as attempt:
                     temporary = attempt.path(".mp4")
                     render_sequence(sequence, paths, temporary, spec=spec, captions=None, fit=recipe.fit,
@@ -257,7 +285,7 @@ class PlaybackService:
                     clean = self._publish_media(attempt, temporary, parents=source_ids(recipe.sequence))
                     published.append(clean)
                     captioned_id = None
-                    if recipe.caption_exclusions:
+                    if recipe.caption_exclusions or recipe.sequence.arcade_loop and recipe.captions:
                         temporary = attempt.path(".mp4")
                         render_sequence(sequence, paths, temporary, spec=spec, captions=recipe.captions, fit=recipe.fit,
                             loop_asset_ids=recipe.loop_asset_ids, image_asset_ids=recipe.image_asset_ids, crop_x=crop_x,

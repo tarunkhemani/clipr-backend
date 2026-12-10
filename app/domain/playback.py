@@ -36,6 +36,7 @@ class PlaybackManifest(Versioned):
     recipe_hash: Digest
     sequence: Sequence
     captions: CaptionTrack | None = None
+    captions_burned: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     sources: list[PlaybackSource] = Field(max_length=128)
     loop_asset_ids: list[Id] = Field(default_factory=list, max_length=64)
     clean_asset_id: Id | None = None

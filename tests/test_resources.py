@@ -15,10 +15,11 @@ import sqlalchemy as sa
 from app.core.settings import get_settings, initialize_storage, load_settings
 from app.domain.base import new_id, utc_now
 from app.domain.narration import NarrationRequest
-from app.domain.records import JobRequest, ProjectCreate, Usage
+from app.domain.records import JobRequest, ProjectCreate, Provenance, Usage
 from app.domain.timeline import ScriptWord
 from app.media.assets import AssetStore
 from app.media.errors import MediaError
+from app.media.probe import binary
 from app.media.process import run_process
 from app.providers.http import response_file, response_json
 from app.providers.usage import provider_call
@@ -220,6 +221,46 @@ def test_job_deadline_survives_stage_changes_and_a_worker_restart(repo):
     assert calls == ["first"] and queue.results(job.id)["first"].data == {"saved": True}
     assert queue.usage(job.id).execution.deadline_at == deadline
     assert queue.usage(job.id).admission.state == "released"
+
+
+@pytest.mark.parametrize("saved,config,expected", [
+    (None, {}, 16200), ("missing", {}, 1800), ("short", {}, 1800), ("long", {}, 6600), ("different_url", {}, 1800),
+    (None, {"CLIPR_YOUTUBE_DOWNLOAD_TIMEOUT_SECONDS": "4000", "CLIPR_YOUTUBE_VALIDATION_TIMEOUT_SECONDS": "3200"}, 9000),
+    (None, {"CLIPR_JOB_TIMEOUT_SECONDS": "900"}, 900), ("long", {"CLIPR_JOB_TIMEOUT_SECONDS": "900"}, 900),
+    (None, {"CLIPR_JOB_TIMEOUT_SECONDS": "900", "CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
+    ("long", {"CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
+])
+def test_youtube_clip_deadline_covers_the_captured_source_and_survives_restart(repo, saved, config, expected):
+    settings = load_settings({"CLIPR_ENV_FILE": "", "CLIPR_DATA_DIR": str(repo.store.root), **config})
+    clock = Clock()
+    queue = JobQueue(repo, settings=settings, clock=clock)
+    project = repo.create_project(ProjectCreate(name="Clip job deadline"))
+    parameters = {"url": "https://www.youtube.com/watch?v=AbCdEfGhI_1"}
+    if saved == "missing":
+        parameters["source_asset_id"] = new_id()
+    elif saved:
+        # Two real frames give FFprobe a long measured timeline at tiny fixture cost.
+        frame_seconds = 1 if saved == "short" else 3300
+        url = "https://www.youtube.com/watch?v=Different_1" if saved == "different_url" else parameters["url"]
+        with repo.store.attempt() as attempt:
+            path = attempt.path(".mp4")
+            run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", f"color=s=32x32:r=1/{frame_seconds}",
+                         "-frames:v", "2", "-c:v", "libx264", str(path)], timeout=30)
+            asset = AssetService(repo).import_owned(attempt, path, provenance=Provenance(
+                origin="provider", provider="youtube", source_identity=url))
+        assert asset.metadata.duration_us == 2 * frame_seconds * 1_000_000
+        parameters["source_asset_id"] = asset.id
+    job = queue.submit(JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="deadline"),
+                       WorkPlan(workflow="clip_extraction", parameters=parameters, stages=["import", "transcription"]))
+    first = queue.claim(new_id())
+    deadline = clock.now + timedelta(seconds=expected)
+    assert queue.usage(job.id).execution.deadline_at == deadline
+    assert queue.usage(job.id).execution.timeout_seconds == expected
+    queue.complete(first, StageOutput())
+    clock.advance(expected - 5)
+    restarted = JobQueue(repo, settings=replace(settings, youtube_job_timeout_seconds=60), clock=clock)
+    assert restarted.claim(new_id()).stage == "transcription"
+    assert restarted.usage(job.id).execution.deadline_at == deadline
 
 
 def test_execution_deadline_stops_an_owned_process_tree(repo, tmp_path):

@@ -163,7 +163,25 @@ def captions_below_picture(track, width, height, picture_bottom):
     return fit_clip_phrases(track, width, height)
 
 
-def track_from_sequence(sequence, transcripts):
+def captions_for_fit_clip(track, video, canvas):
+    from app.media.framing import framing_geometry
+    picture = framing_geometry(video, canvas, "fit")
+    return captions_below_picture(track, canvas.width, canvas.height, picture.offset_y + picture.scaled_height)
+
+
+def reflow_fit_captions(track, video, previous_canvas, canvas):
+    # Refit automatically placed captions, retaining any custom typography or position.
+    automatic = track.model_copy(update={"style": CaptionStyle()})
+    try:
+        previous = captions_for_fit_clip(automatic, video, previous_canvas)
+    except MediaError as error:
+        if error.code not in {"caption_layout_overflow", "caption_safe_area_unavailable"}:
+            raise
+        return track
+    return captions_for_fit_clip(automatic, video, canvas) if previous.style == track.style else track
+
+
+def track_from_sequence(sequence, transcripts, *, include_hidden=False):
     """Render saved display text; retain measured words only when it still maps.
 
     A corrected word keeps its occurrence timing. Changes to the word count or
@@ -171,7 +189,7 @@ def track_from_sequence(sequence, transcripts):
     word timing. Repeated source occurrences get stable output-occurrence IDs.
     """
     from collections import Counter
-    if not sequence.captions:
+    if not sequence.captions or (not include_hidden and sequence.reviewed_cut and not sequence.reviewed_cut.captions_enabled):
         return None, []
     occurrences = {w.id: (t, w) for t in transcripts for w in t.words}
     counts = Counter(w for cue in sequence.captions for w in cue.word_ids)

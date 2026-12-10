@@ -23,6 +23,7 @@ class TranscriptionRequest(Versioned):
 
 class CoverageGap(Contract):
     interval: Interval
+    # A boundary conflict can occur within a provider segment or between overlapping chunks.
     reason: Literal["untranscribed", "boundary_conflict"]
 
 
@@ -76,8 +77,19 @@ class SpeechAnalysis(Versioned):
         if self.chunk_analysis_ids and (len(self.chunk_analysis_ids) < 2 or self.id in self.chunk_analysis_ids
                                         or self.raw_response_asset_id or self.coverage is None or self.outcome == "no_audio"):
             raise ValueError("Combined analysis requires distinct chunks, coverage and separate raw bodies")
-        if self.outcome == "partial" and (not self.chunk_analysis_ids or not self.coverage or not self.coverage.gaps):
-            raise ValueError("Partial analysis requires chunks and explicit coverage gaps")
+        if self.outcome == "partial":
+            if not self.coverage or not self.coverage.gaps:
+                raise ValueError("Partial analysis requires explicit coverage gaps")
+            if not self.chunk_analysis_ids:
+                if not (self.raw_response_asset_id and self.has_only_boundary_conflicts):
+                    raise ValueError("A partial provider response requires retained bytes, timed speech and bounded conflicts")
+                segments = self.transcript.segments
+                between = {(before.end_us, after.start_us) for before, after in zip(segments, segments[1:])}
+                if segments:
+                    between.add((self.source_interval.start_us, segments[0].start_us))
+                    between.add((segments[-1].end_us, self.source_interval.end_us))
+                if any((gap.interval.start_us, gap.interval.end_us) not in between for gap in self.coverage.gaps):
+                    raise ValueError("Each gap in a provider response must be bounded by consecutive timed segments or the measured audio boundary")
         if self.coverage:
             if self.outcome in {"speech", "no_speech"} and self.coverage.gaps:
                 raise ValueError("Complete provider outcomes cannot hide coverage gaps")

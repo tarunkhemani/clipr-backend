@@ -67,13 +67,15 @@ def strict_json(raw):
     return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
 
 
-def clip_choices(raw, candidates, duration, *, duration_bounds_us=None, max_choices=5):
+def clip_choices(raw, candidates, duration, *, duration_bounds_us=None, max_choices=5, resolve_candidate=None):
     choices = CLIPS.validate_python(strict_json(raw))
     if len(choices) > max_choices:
         raise ValueError("Selection exceeds the requested count")
     result, seen = [], set()
     for choice in choices:
-        if duration_bounds_us is None:
+        if resolve_candidate is not None:
+            matches = [resolve_candidate(choice.start_time, choice.end_time)]
+        elif duration_bounds_us is None:
             # Older requests display tenths of a second.
             matches = [c for c in candidates if abs(c["start"] - choice.start_time) <= .051 and abs(c["end"] - choice.end_time) <= .051]
         else:

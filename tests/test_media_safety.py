@@ -185,6 +185,37 @@ def test_real_render_and_decode(media, media_env):
     assert not (media_env.directory("clips") / "failed.mp4").exists()
 
 
+@pytest.mark.parametrize("events,stall_at", [
+    ([(400, "frame=0")], 600),
+    ([(400, "frame=1"), (800, "frame=2"), (1200, "frame=2"), (1399, "progress=continue")], 1400),
+])
+def test_export_uses_job_deadline_only_while_frames_advance(monkeypatch, events, stall_at):
+    from app.media import render
+    from app.storage import resource_service
+
+    now = 0
+    observed = []
+    stop = threading.Event()
+    monkeypatch.setattr(render, "monotonic", lambda: now)
+    monkeypatch.setattr(resource_service, "current_execution", lambda: SimpleNamespace(remaining=lambda: 1800))
+
+    def simulate(command, *, timeout, cancel, progress, monitor):
+        nonlocal now
+        assert timeout == 1800 and cancel is stop
+        monitor()
+        for now, line in events:
+            progress(line)
+            monitor()
+        now = stall_at
+        monitor()
+
+    monkeypatch.setattr(render, "run_process", simulate)
+    with pytest.raises(MediaError) as error:
+        render._run_encoder(["ffmpeg"], timeout=600, cancel=stop, progress=observed.append, use_job_deadline=True)
+    assert error.value.code == "render_stalled" and error.value.retryable
+    assert observed == [line for _, line in events]
+
+
 def test_valid_container_with_damaged_frames_fails_decode(media, media_env):
     source = str(media / "landscape_audio.mp4")
     output = media_env.directory("uploads") / "damaged.mp4"
@@ -386,7 +417,7 @@ def test_scene_concatenation_validates_real_media(media, media_env):
 def test_partial_clips_keep_valid_files_and_ignore_model_numbers(media, media_env, monkeypatch):
     import clipper
     source = str(media / "landscape_audio.mp4")
-    def extract(video, start, end, output, vertical=True):
+    def extract(video, start, end, output, vertical=True, **framing_options):
         if start > 0:
             raise MediaError("test_render_failed", "Fixture render failed.")
         shutil.copy2(video, output)

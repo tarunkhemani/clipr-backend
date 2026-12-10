@@ -1,7 +1,10 @@
 """Stage adapters reuse the proven P03/P04 services and legacy editorial choices."""
+from itertools import chain
 from uuid import UUID, uuid5
 
-from app.domain.dialogue import DialogueOptions, LEGACY_TRANSCRIPT_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION, dialogue_boundaries
+from app.domain.dialogue import (
+    DialogueOptions, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION, dialogue_boundaries,
+)
 from app.domain.dialogue_discovery import RANK_VERSION, REVIEW_VERSIONS, SOURCE_SCAN_VERSIONS
 from app.domain.narration import NarrationRequest
 from app.domain.preview import PreviewRequest
@@ -104,7 +107,8 @@ def select_clips(context, source, path):
         return StageOutput(data={"candidates": candidates}, no_candidates=not candidates)
 
     options = DialogueOptions.model_validate(plan.parameters["dialogue_options"])
-    dialogue = dialogue_boundaries(analysis)
+    phrase_review = "clip_phrase_review" in plan.versions
+    dialogue = dialogue_boundaries(analysis, phrase_edges=phrase_review)
     coverage = dialogue.coverage.model_dump(mode="json")
     audio_inputs = {"audio": plan.versions["clip_audio"], "ffmpeg": plan.versions["ffmpeg"]} if "clip_audio" in plan.versions else {}
     source_hash = digest({"asset": source.id, "sha256": source.sha256, "analysis": analysis.id,
@@ -113,12 +117,22 @@ def select_clips(context, source, path):
     ranking_settings = clip_ranking_settings(plan)
     selection_versions = {key: value for key, value in plan.versions.items()
                           if key not in {"shot_detection", "subject_tracking", "shot_composition", "shot_regions",
-                                         "shot_caption_clearance", "shot_panels", "transcript_framing", "fit_caption_band"}}
+                                         "shot_caption_clearance", "shot_panels", "transcript_framing", "fit_caption_band", "clip_framing",
+                                         "caption_fallback"}}
     selection_hash = digest({"source": source_hash, "options": options.model_dump(mode="json"),
                              "versions": selection_versions, "model": plan.parameters.get("text_model", plan.parameters.get("gemini_model")),
                              **({"provider": plan.parameters["text_provider"]} if "text_provider" in plan.parameters else {}),
                              "model_output": plan.parameters["model_output_version"],
                              **({"ranking": ranking_settings} if ranking_settings else {})})
+    if prior_id := plan.parameters.get("retained_selection_job_id"):
+        prior = context.repository.get_job(prior_id)
+        previous = context.queue.results(prior_id)
+        if prior.project_id != context.claim.job.project_id or not any(
+                stage.name == "selection" and stage.state == "completed" and stage.checkpoint_hash for stage in prior.stages):
+            raise StoreError("clip_source_job_mismatch", "The saved selection does not belong to this project.", 409)
+        context.queue._validate_checkpoints(prior, previous)
+        if previous["selection"].data.get("selection_input_hash") == selection_hash:
+            return previous["selection"]
     errors = []
     if dialogue.untimed_text is not None:
         error = MediaError("clip_transcript_timing_unavailable", "Parts of the saved transcript have no usable source timing.", stage="selection")
@@ -147,7 +161,9 @@ def select_clips(context, source, path):
     try:
         data["candidates"] = find_viral_clips(caption_segments(analysis.transcript), duration, str(path),
             dialogue=dialogue, options=options, audio_evidence=audio_evidence,
-            **({"audience": plan.parameters["clip_audience"]} if single_pass else {}))
+            **({"audience": plan.parameters["clip_audience"]} if single_pass else {}),
+            **({"passage_shortlist": True} if plan.versions["clip_prompt"] == PASSAGE_PROMPT_VERSION else {}),
+            **({"review_coverage": data.setdefault("passage_review", {})} if phrase_review else {}))
     except MediaError as error:
         stage = next(s for s in context.claim.job.stages if s.name == "selection")
         if (not single_pass or error.code != "provider_rate_limited" or
@@ -163,11 +179,11 @@ def select_clips(context, source, path):
         for candidate in data["candidates"]:
             candidate.update(selection_method="model_shortlist", hook=candidate["units"][0]["text"])
         if dialogue.coverage.gaps:
-            warning = MediaError("dialogue_coverage_incomplete", "Clip selection excluded disputed transcript intervals.",
-                                 stage="selection").public()
-            if not data["candidates"]:
-                return StageOutput(data=data, errors=[ErrorDetail.model_validate(warning)])
-            data["coverage_warning"] = warning
+            gaps = dialogue.coverage.gaps
+            seconds = sum(gap.interval.end_us - gap.interval.start_us for gap in gaps) / 1_000_000
+            data["coverage_warning"] = MediaError("dialogue_coverage_incomplete",
+                f"Skipped {seconds:.1f} seconds of uncertain transcript timing across {len(gaps)} "
+                f"{'interval' if len(gaps) == 1 else 'intervals'}.", stage="selection").public()
     return StageOutput(data=data, no_candidates=not data["candidates"])
 
 
@@ -194,7 +210,7 @@ def cached_creation(context, kind, item=0):
     return cached
 
 
-def publish_creation(context, path, kind, item=0):
+def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=None):
     context.check()
     assets = AssetService(context.repository)
     job = context.claim.job
@@ -205,7 +221,8 @@ def publish_creation(context, path, kind, item=0):
     metadata, media_type = inspect_asset(path, require_audio=kind == "short")
     if metadata.kind != "video":
         raise StoreError("invalid_export", "Creation outputs must be validated videos.")
-    parents = sorted({aid for result in context.claim.results.values() for aid in result.artifact_ids})
+    parents = sorted({aid for stage, result in context.claim.results.items() if stage != context.claim.stage
+                      for aid in result.artifact_ids})
     asset = assets._record(path, metadata, media_type, Provenance(origin="derived", parent_asset_ids=parents))
     from app.storage.playback_service import captured_recipe, write_playback_data
     recipe = captured_recipe(context.repository, job, asset.id, getattr(context, "render_recipes", {}), path)
@@ -216,26 +233,27 @@ def publish_creation(context, path, kind, item=0):
     linked = write_playback_data(context.repository, recipe) if recipe else None
     try:
         return context.queue.register_asset(context.claim, asset, path, alias=(kind, job.id, item),
-            cache_hash=creation_cache_hash(context, item), playback_recipe=linked)
+            cache_hash=creation_cache_hash(context, item), playback_recipe=linked,
+            clip_card=clip_card, shot_analysis=shot_analysis)
     except BaseException:
         if linked:
             assets.discard_unregistered_asset(*linked)
         raise
 
 
-def clip_results(context, processed):
-    clips, failures, artifacts, errors = [], [], [], []
+def clip_results(context, processed, *, shot_analysis=None):
+    clips, failures, errors = [], [], []
     for clip in processed:
         if clip["status"] == "success":
             try:
-                asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"])
-                artifacts.append(asset.id)
-                clips.append({"asset_id": asset.id, "clip_number": clip["clip_number"],
+                card = {"clip_number": clip["clip_number"],
                     "title": clip.get("title", "Untitled clip"), "hook": clip.get("hook", ""),
                     "why_viral": clip.get("why_viral", ""), "viral_score": clip.get("viral_score", 0),
                     "duration": clip["duration"], "download_url": f"/download/clip/{context.claim.job.id}/{clip['clip_number']}",
                     **({"selection_method": clip["selection_method"]} if "selection_method" in clip else {}),
-                    **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})})
+                    **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})}
+                asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"], card, shot_analysis)
+                clips.append({**card, "asset_id": asset.id})
                 continue
             except Exception as error:
                 detail = public_error(error, "storage")
@@ -244,14 +262,20 @@ def clip_results(context, processed):
         errors.append(ErrorDetail(**detail))
         failures.append({"clip_number": clip.get("clip_number"), "error": detail,
             **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})})
-    return StageOutput(artifact_ids=artifacts, errors=errors, data={"clips": clips, "failures": failures})
+    clips.sort(key=lambda card: card["clip_number"])
+    return StageOutput(artifact_ids=[card["asset_id"] for card in clips], errors=errors, data={"clips": clips, "failures": failures})
 
 
 def execute(context):
     from app.media.render_capture import capture_renders
-    with capture_renders() as records:
-        context.render_recipes = records
-        return _execute(context)
+    from app.media.versions import caption_fallback_enabled
+    fonts = caption_fallback_enabled.set("caption_fallback" in context.claim.plan.versions)
+    try:
+        with capture_renders() as records:
+            context.render_recipes = records
+            return _execute(context)
+    finally:
+        caption_fallback_enabled.reset(fonts)
 
 
 def visual_citations(clip, selection):
@@ -292,7 +316,8 @@ def shot_evidence(context, source, pending, selection):
             cut_id = clip.get("cut_id") or transcript_cut_id(source.id, selection["selection_source"]["analysis_id"], span)
             evidence.update(cut_id=cut_id, citations=cited)
         if "shot_composition" in versions:
-            spec = ExportSpec(duration_us=span.end_us - span.start_us)
+            from app.media.arcade_split import picture_spec
+            spec = picture_spec(ExportSpec(duration_us=span.end_us - span.start_us), context.claim.plan.parameters.get("arcade_loop"))
             evidence["layouts"] = plan_clip(shots, proxy.geometry, spec, record.uncertain, legacy=legacy,
                                             protect_screen_result="shot_caption_clearance" in versions,
                                             multi_region="shot_panels" in versions)
@@ -310,13 +335,16 @@ def _execute(context):
             source_scan=plan.versions.get("clip_selector") in SOURCE_SCAN_VERSIONS,
             whole_transcript=plan.versions.get("clip_selector") == TRANSCRIPT_SELECTOR_VERSION,
             transcript_payoffs=plan.versions.get("clip_prompt") != LEGACY_TRANSCRIPT_PROMPT_VERSION,
+            passage_shortlist=plan.versions.get("clip_prompt") == PASSAGE_PROMPT_VERSION,
+            phrase_review="clip_phrase_review" in plan.versions,
             independent_review=plan.versions.get("clip_selector") in REVIEW_VERSIONS,
             audience_ranking=plan.versions.get("clip_selector") == RANK_VERSION,
             shot_analysis="shot_detection" in plan.versions, shot_composition="shot_composition" in plan.versions,
             shot_regions="shot_regions" in plan.versions,
             screen_regions=plan.versions.get("shot_regions") == SHOT_REGIONS_VERSION,
             shot_caption_clearance="shot_caption_clearance" in plan.versions, shot_panels="shot_panels" in plan.versions,
-            transcript_framing="transcript_framing" in plan.versions, fit_caption_band="fit_caption_band" in plan.versions):
+            transcript_framing="transcript_framing" in plan.versions, fit_caption_band="fit_caption_band" in plan.versions,
+            fill_frame="clip_framing" in plan.versions):
         raise MediaError("worker_configuration_changed", "The processing implementation, renderer binary or caption font changed after submission. Submit again with the intended settings.", stage=stage)
     if "gemini_model" in parameters and context.queue.settings.text_provider != "gemini":
         raise MediaError("worker_configuration_changed", "This job uses Gemini. Submit a new job to use the configured provider.", stage=stage)
@@ -352,6 +380,8 @@ def _execute(context):
             source = assets.import_youtube(parameters["url"])
         return StageOutput(artifact_ids=[source.id], data={"source_asset_id": source.id})
     if stage == "transcription":
+        if parameters.get("manual_source"):
+            return speech(context, parameters["source_asset_id"])
         return speech(context, context.result("import").data["source_asset_id"], clips=True)
     if stage == "selection":
         source, path = assets.resolve(context.result("import").data["source_asset_id"])
@@ -381,7 +411,7 @@ def _execute(context):
     directory = store.check(store.root / ("clips" if plan.workflow == "clip_extraction" else "shorts") / context.claim.attempt_id)
     directory.mkdir(parents=True, exist_ok=False)
     if plan.workflow == "clip_extraction":
-        from clipper import process_all_clips
+        from clipper import iter_clips
         source_record, source = assets.resolve(context.result("import").data["source_asset_id"])
         selection = context.result("selection").data
         candidates = selection["candidates"]
@@ -395,7 +425,8 @@ def _execute(context):
             from app.worker.transcript_drafts import transcript_drafts
             analysis = clip_speech(context)
             if (analysis.source_asset_id != source_record.id or candidates != transcript_drafts(
-                    dialogue_boundaries(analysis), DialogueOptions.model_validate(parameters["dialogue_options"]),
+                    dialogue_boundaries(analysis, phrase_edges="clip_phrase_review" in plan.versions),
+                    DialogueOptions.model_validate(parameters["dialogue_options"]),
                     source_record.metadata.duration_us, selection["finalists"])):
                 raise MediaError("invalid_clip_selection", "Draft excerpts no longer match the captured transcript.", stage="render")
         elif plan.versions.get("clip_selector") in REVIEW_VERSIONS:
@@ -424,11 +455,14 @@ def _execute(context):
                     fresh["clips"] = sorted([*(clip for clip in evidence["clips"] if clip["clip_number"] not in numbers),
                         *fresh["clips"]], key=lambda clip: clip["clip_number"])
                 evidence = fresh
-            processed.extend(process_all_clips(str(source), pending, caption_segments(clip_speech(context).transcript),
-                str(directory), job.id, True, clip_numbers=[candidate["clip_number"] for candidate in pending], layouts=layouts,
-                fit_caption_band="fit_caption_band" in plan.versions))
-        processed.sort(key=lambda c: c["clip_number"])
-        result = clip_results(context, processed)
+            renders = iter_clips(str(source), pending, caption_segments(clip_speech(context).transcript),
+                str(directory), job.id, parameters.get("include_captions", True),
+                clip_numbers=[candidate["clip_number"] for candidate in pending], layouts=layouts,
+                fit_caption_band="fit_caption_band" in plan.versions,
+                fill_frame="clip_framing" in plan.versions,
+                arcade_loop=parameters.get("arcade_loop"))
+            processed = chain(processed, renders)
+        result = clip_results(context, processed, shot_analysis=evidence)
         if selection.get("coverage_warning"):
             result.upstream_errors.append(ErrorDetail.model_validate(selection["coverage_warning"]))
         if evidence is not None:
@@ -469,8 +503,19 @@ def creation_status(queue, job):
         message = "Cancellation requested. Waiting for active processing to stop. Provider outcomes or charges may remain unknown."
     elif job.outcome == "manual_ready":
         message = "Choose an interval from the uploaded video."
+        if plan.parameters.get("include_captions") and (
+                "transcription" not in results or results["transcription"].data.get("outcome") in {"no_audio", "no_speech"}):
+            message += " No timed speech was found for captions."
     elif job.outcome == "no_candidates":
-        message = "Analysis finished without suggested clips."
+        review = data.get("passage_review") or {}
+        if review.get("mode") == "no_eligible_interval":
+            message = "No continuous passage with verified timing fits the requested clip length."
+        elif review.get("mode") == "shortlist":
+            message = f"No self-contained clip met your settings in the {review['offered_lines']} shortlisted lines."
+        elif review.get("mode") == "covered_transcript":
+            message = "No self-contained clip met your settings in the verified portions of the transcript."
+        else:
+            message = "Analysis finished without suggested clips."
         if data.get("coverage_warning"):
             message += " " + data["coverage_warning"]["message"]
     elif job.state in {"completed", "partial"}:

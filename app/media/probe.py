@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from fractions import Fraction
 import json
 import math
+import os
 from pathlib import Path
 
 from app.core.settings import media_binary
@@ -171,7 +172,8 @@ def validate_media(path: str | Path, *, required: tuple[str, ...] = ("video",), 
     metadata = (metadata or probe_media(path, required=required, allowed_formats=allowed_formats)).require(*required)
     restrictions = ["-protocol_whitelist", "file,pipe", "-format_whitelist", ",".join(allowed_formats)] if allowed_formats else []
     try:
-        run_process([binary("ffmpeg"), "-v", "error", "-xerror", "-err_detect", "explode", "-nostdin", "-threads", "2", *restrictions, "-i", str(Path(path).resolve()),
+        decode_threads = min(8, os.cpu_count() or 1)
+        run_process([binary("ffmpeg"), "-v", "error", "-xerror", "-err_detect", "explode", "-nostdin", "-threads", str(decode_threads), *restrictions, "-i", str(Path(path).resolve()),
                      "-map", "0:v?", "-map", "0:a?", "-threads", "2", "-f", "null", "-"], timeout=timeout)
     except MediaError as error:
         if error.code == "process_failed":

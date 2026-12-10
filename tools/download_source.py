@@ -60,8 +60,22 @@ def youtube_failure(error, *, transferring=False):
                          retry_after_us=failure.retry_after_us)
 
 
-def smaller_source_formats(info, max_bytes):
-    """Find a fitting alternative only when yt-dlp's first choice looks oversized."""
+def is_hls(track):
+    return (track.get("protocol") or "").startswith("m3u8")
+
+
+def picture_encoding(track):
+    # YouTube spells VP9 differently in WebM and HLS. Match picture size,
+    # codec family, frame rate and dynamic range before comparing byte counts.
+    codec = (track.get("vcodec") or "").split(".")[0]
+    if not all(track.get(key) for key in ("width", "height", "fps")) or codec in {"", "none", "images"}:
+        return None
+    return (track["width"], track["height"], round(track["fps"]), "vp9" if codec == "vp09" else codec,
+            track.get("dynamic_range") or "SDR")
+
+
+def source_formats(info, max_bytes, *, hls_only=False):
+    """Choose the largest usable picture that fits together with its sound."""
     if not isinstance(info, dict):
         return None
     formats = info.get("formats") or []
@@ -76,33 +90,44 @@ def smaller_source_formats(info, max_bytes):
                 return value * 1000 * duration / 8 if field == "tbr" else value
         return 0
 
-    # YouTube HLS audio playlists can omit both size and bitrate. Reserve
-    # space using the other audio-only renditions of this recording.
-    audio_estimate = max((size(f) for f in formats if f.get("vcodec") == "none"), default=0)
-
-    def estimated_bytes(track):
-        return size(track) or (audio_estimate if track.get("vcodec") == "none" else 0)
-
-    selected = info.get("requested_formats") or [info]
-    if sum(map(estimated_bytes, selected)) <= max_bytes:
-        return None
-
-    # yt-dlp sorts worst to best and may include storyboard thumbnails.
     ranked = [f for f in reversed(formats) if f.get("vcodec") != "images" and not f.get("has_drm")]
-    hls = [f for f in ranked if (f.get("protocol") or "").startswith("m3u8")]
-    for pool in (hls, ranked):
-        pictures = [f for f in pool if f.get("vcodec") != "none" and 0 < (f.get("height") or 0) <= 1080]
-        audio = [f for f in pool if f.get("vcodec") == "none" and f.get("acodec") != "none"]
-        for picture in pictures:
-            remaining = max_bytes - estimated_bytes(picture)
-            if picture.get("acodec") != "none" and remaining >= 0:
-                return [picture]
-            if picture.get("acodec") == "none":
-                for sound in audio:
-                    if estimated_bytes(sound) <= remaining:
-                        return [picture, sound]
-    # A playlist's advertised bandwidth can overestimate its actual size.
-    # The normal preflight and streamed byte checks still enforce the limit.
+    exact_sizes = {}
+    for track in ranked:
+        encoding = picture_encoding(track)
+        if encoding and track.get("acodec") == "none" and track.get("filesize"):
+            exact_sizes[encoding] = max(track["filesize"], exact_sizes.get(encoding, 0))
+
+    audio = [f for f in ranked if f.get("vcodec") == "none" and f.get("acodec") != "none"]
+    audio_estimate = max(map(size, audio), default=0)
+    if hls_only:
+        ranked = [f for f in ranked if is_hls(f)]
+        audio = [f for f in audio if is_hls(f)]
+    pictures = [f for f in ranked if f.get("vcodec") != "none" and 0 < (f.get("height") or 0) <= 4096
+                and (f.get("width") or 0) <= 4096 and min(f.get("width") or f["height"], f["height"]) <= 2160]
+    # At equal resolution and frame rate, prefer AVC/VP9 to AV1. FFmpeg builds
+    # using the reference AV1 decoder can take longer than the job to read an HD source.
+    def picture_priority(track):
+        short_side = min(track.get("width") or track["height"], track["height"])
+        codec = (track.get("vcodec") or "").split(".")[0]
+        fast_decode = codec in {"h264", "avc1", "vp9", "vp09"}
+        return short_side, track.get("fps") or 0, fast_decode, is_hls(track)
+
+    pictures.sort(key=picture_priority, reverse=True)
+    for picture in pictures:
+        exact = exact_sizes.get(picture_encoding(picture))
+        if is_hls(picture) and not picture.get("filesize") and picture.get("acodec") == "none" and exact:
+            # HLS advertises peak bandwidth. Use its matching video-only encode
+            # with headroom for the container; actual transfer bytes remain capped.
+            estimate = (exact * 105 + 99) // 100
+            picture = {**picture, "filesize_approx": min(size(picture) or estimate, estimate)}
+        remaining = max_bytes - size(picture)
+        if remaining < 0:
+            continue
+        if picture.get("acodec") != "none":
+            return [picture]
+        for sound in sorted(audio, key=lambda f: is_hls(f) == is_hls(picture), reverse=True):
+            if (size(sound) or audio_estimate) <= remaining:
+                return [picture, sound]
     return None
 
 
@@ -151,13 +176,7 @@ def perform(payload, factory=None):
                         raise last_http_failure from error
                 raise
 
-    # Prefer complete streaming playlists for both tracks. YouTube can list
-    # a direct audio or video URL and still refuse the media download.
-    source_format = (
-        "bestvideo[height<=1080][protocol^=m3u8]+bestaudio[protocol^=m3u8]/"
-        "best[height<=1080][protocol^=m3u8]/"
-        "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
-    )
+    source_format = "bestvideo[height<=4096][width<=?4096]+bestaudio/best[height<=4096][width<=?4096]"
     options = {"format": source_format, "outtmpl": payload["output_template"],
                "js_runtimes": {"deno": {}, "node": {}}, "skip_unavailable_fragments": False,
                "merge_output_format": "mp4/mkv", "noplaylist": True, "quiet": True, "no_warnings": True,
@@ -173,15 +192,15 @@ def perform(payload, factory=None):
         cookie_copy = directory / "session.cookies"
         shutil.copyfile(payload["cookie_file"], cookie_copy)
         options["cookiefile"] = str(cookie_copy)
-    with SourceDownloader(options) as ydl:
-        info = ydl.extract_info(payload["url"], download=False)
-        tracks = smaller_source_formats(info, limits.max_bytes)
+    def download(ydl, info, tracks):
+        nonlocal transferring, last_http_failure
         preflight = {**info, "requested_formats": tracks} if tracks else info
         validate_youtube_metadata(preflight, payload["url"], limits)
         if tracks:
             info = {**info, "formats": tracks}
             info.pop("requested_formats", None)  # yt-dlp reselects from these tracks before transfer.
         ydl.add_post_processor(CaptureResult(ydl), when="after_move")
+        last_http_failure = None
         transferring = True
         try:
             processed = ydl.process_ie_result(info, download=True)
@@ -198,6 +217,22 @@ def perform(payload, factory=None):
             raise StoreError("invalid_download_result", "YouTube did not finish exactly one media file.", 502)
         metadata = {key: processed.get(key) for key in ("id", "duration", "title", "live_status", "is_live")}
         return {"filepath": finished[0], "metadata": metadata}
+
+    with SourceDownloader(options) as ydl:
+        info = ydl.extract_info(payload["url"], download=False)
+        tracks = source_formats(info, limits.max_bytes)
+        try:
+            return download(ydl, info, tracks)
+        except ProviderError as error:
+            # Some advertised direct streams refuse the media request. Retry
+            # once with complete playlists in a distinct path owned by this attempt.
+            if error.status_code != 403 or not tracks or all(is_hls(track) for track in tracks):
+                raise
+            playlists = source_formats(info, limits.max_bytes, hls_only=True)
+            if not playlists:
+                raise
+    with SourceDownloader({**options, "outtmpl": str(directory / "playlist-%(ext)s")}) as ydl:
+        return download(ydl, info, playlists)
 
 
 def main():

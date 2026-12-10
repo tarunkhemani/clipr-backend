@@ -82,6 +82,80 @@ def test_punctuation_free_overlapping_speaker_turns_and_repeated_occurrences():
     assert analysis.transcript.words == words
 
 
+def test_single_pass_reviews_unpunctuated_timed_phrases_and_rejects_unoffered_edges(monkeypatch):
+    import analyzer
+
+    segments = [span(i * 2_000_000, (i + 1) * 2_000_000) for i in range(64)]
+    texts = [f"यह मापा हुआ वाक्य है {i}" for i in range(64)]
+    analysis = transcript_fixture(timing="segment", text=" ".join(texts), segments=segments, segment_texts=texts)
+    analysis.source_interval = span(0, segments[-1].end_us)
+    analysis.coverage = SpeechCoverage(covered_intervals=[span(0, segments[10].start_us),
+        span(segments[10].end_us, analysis.source_interval.end_us)],
+        gaps=[CoverageGap(interval=segments[10], reason="boundary_conflict")])
+    options = DialogueOptions(min_duration_us=4_000_000, max_duration_us=8_000_000, max_choices=1)
+    dialogue = dialogue_boundaries(analysis, phrase_edges=True)
+    passages = analyzer.covered_passages(dialogue)
+    assert len(dialogue_boundaries(analysis).units) < len(dialogue.units) == 64
+    assert len(passages) == 2 and analyzer.has_eligible_cut(dialogue, passages, options)
+    for start, end in [(18, 24), (23, 28), (22, 24), (22, 36)]:
+        with pytest.raises(ValueError, match="offered line"):
+            analyzer.cut_from_passages(start, end, passages, dialogue, options, analysis.source_interval.end_us)
+    coverage = {}
+    def model(contents, **kwargs):
+        offered = json.loads(contents.split("\nPassages:\n", 1)[1])
+        assert [line[2] for p in offered for line in p["lines"]] == texts[:10] + texts[11:]
+        assert all(p["context_before"] is p["context_after"] is None for p in offered)
+        return SimpleNamespace(text=json.dumps([{"clip_number": 1, "start_time": 112, "end_time": 118,
+            "title": "Late exchange", "why_viral": "The question is answered", "hook": texts[56],
+            "viral_score": 8, "content_type": "fact"}]))
+    monkeypatch.setattr(analyzer, "generate_text", model)
+    monkeypatch.setattr(analyzer, "create_dialogue_windows", lambda *a, **kw: pytest.fail("Enumerated a fitting transcript"))
+    cut, = analyzer.find_viral_clips([], 128, dialogue=dialogue, options=options, audience="Newcomers",
+                                     passage_shortlist=True, review_coverage=coverage)
+    assert coverage["mode"] == "covered_transcript" and coverage["offered_lines"] == 63
+    assert (cut["start_us"], cut["end_us"]) == (112_000_000, 118_000_000)
+    assert [u["text"] for u in cut["units"]] == texts[56:59]
+
+
+@pytest.mark.parametrize("all_disputed", [True, False], ids=["no-covered-lines", "oversized-short-passage"])
+def test_no_eligible_passage_reports_why_before_ranking(monkeypatch, all_disputed):
+    import analyzer
+
+    phrase = span(1_000_000, 3_000_000)
+    analysis = transcript_fixture(timing="segment", text=QUESTION, segments=[phrase], segment_texts=[QUESTION])
+    if all_disputed:
+        analysis.coverage = SpeechCoverage(covered_intervals=[span(0, phrase.start_us),
+            span(phrase.end_us, analysis.source_interval.end_us)],
+            gaps=[CoverageGap(interval=phrase, reason="boundary_conflict")])
+    monkeypatch.setattr(analyzer, "PASSAGE_DATA_BYTES", 16)
+    monkeypatch.setattr(analyzer, "generate_text", lambda *a, **kw: pytest.fail("No eligible cut to rank"))
+    coverage = {}
+    cuts = analyzer.find_viral_clips([], 40.5, dialogue=dialogue_boundaries(analysis, phrase_edges=True),
+        options=DialogueOptions(), audience="Newcomers", passage_shortlist=True, review_coverage=coverage)
+    assert cuts == [] and coverage == {"mode": "no_eligible_interval", "source_lines": 1,
+        "offered_lines": 0, "offered_intervals_us": [], "input_data_bytes": 0}
+
+
+def test_oversized_shortlist_spans_the_recording_and_respects_the_byte_limit(monkeypatch):
+    import analyzer
+
+    texts = [f"Topic {i} " + "अलग चर्चा " * 12 for i in range(60)]
+    segments = [span(i * 4_000_000, (i + 1) * 4_000_000) for i in range(60)]
+    analysis = transcript_fixture(timing="segment", text=" ".join(texts), segments=segments, segment_texts=texts)
+    analysis.source_interval = span(0, segments[-1].end_us)
+    dialogue = dialogue_boundaries(analysis, phrase_edges=True)
+    options = DialogueOptions(min_duration_us=4_000_000, max_duration_us=8_000_000)
+    coverage = {}
+    monkeypatch.setattr(analyzer, "PASSAGE_DATA_BYTES", 18_000)
+    monkeypatch.setattr(analyzer, "generate_text", lambda *a, **kw: SimpleNamespace(text="[]"))
+    assert not analyzer.find_viral_clips([], 240, dialogue=dialogue, options=options, audience="Newcomers",
+                                         passage_shortlist=True, review_coverage=coverage)
+    assert coverage["mode"] == "shortlist" and 0 < coverage["input_data_bytes"] <= 18_000
+    spans = sorted(coverage["offered_intervals_us"])
+    assert 1 < len(spans) <= 15 and all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+    assert spans[0][0] < 20_000_000 and spans[-1][1] > 220_000_000
+
+
 def test_coarse_segment_refs_stay_whole_and_transcription_gaps_partition_cuts():
     analysis = transcript_fixture(timing="segment", text=f"{QUESTION} {ANSWER} {NEXT_TOPIC}",
         segments=[span(2_000_000, 5_200_000), span(6_000_000, 18_000_000),
@@ -182,8 +256,9 @@ def test_saved_dialogue_and_compatibility_worker_cuts_share_resolved_occurrences
 
     def small_render(video_path, start_time, end_time, output_path, **kwargs):
         duration = round((end_time - start_time) * 1_000_000)
+        kwargs.setdefault("framing", "fit")
         return extract(video_path, start_time, end_time, output_path,
-                       framing="fit", spec=ExportSpec(width=270, height=480, duration_us=duration), **kwargs)
+                       spec=ExportSpec(width=270, height=480, duration_us=duration), **kwargs)
 
     monkeypatch.setattr(clipper, "extract_clip", small_render)
     monkeypatch.setattr(main, "settings", get_settings())

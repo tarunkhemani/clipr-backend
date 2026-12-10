@@ -24,13 +24,14 @@ class AdmissionService:
             currency=s.local_currency, max_source_duration_us=s.import_max_duration_seconds * 1_000_000,
             max_concurrent_renders=s.render_concurrency, max_concurrent_provider_calls=s.provider_concurrency,
             max_concurrent_imports=s.import_concurrency, max_scene_threads=s.scene_concurrency,
-            execution_timeout_seconds=s.job_timeout_seconds, execution_max_generated_bytes=s.job_max_bytes,
+            execution_timeout_seconds=s.job_timeout_seconds, youtube_job_timeout_seconds=s.youtube_job_timeout_seconds,
+            execution_max_generated_bytes=s.job_max_bytes,
             execution_max_provider_calls=s.job_max_provider_calls, retry_policy=RetryPolicy.configured(s))
 
     def estimate(self, workflow, *, source_duration_us=None, local_only=False):
         s = self.settings
         remote = not local_only and workflow not in {"preview", "export"}
-        download_bytes = s.import_max_bytes if workflow == "clip_extraction" and not local_only else 0
+        download_bytes = s.youtube_max_bytes if workflow == "clip_extraction" and not local_only else 0
         return ResourceEstimate(storage_bytes=s.local_job_reserve_bytes + download_bytes,
             runtime_seconds=s.local_job_reserve_seconds, source_duration_us=source_duration_us,
             source_duration_limit_us=s.import_max_duration_seconds * 1_000_000,

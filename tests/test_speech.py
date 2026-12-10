@@ -133,6 +133,63 @@ def test_final_segment_overrun_uses_only_its_matching_measured_words():
             normalized({**payload, "words": words})
 
 
+def test_unmeasured_final_phrase_can_use_complete_word_timing_but_cannot_hide_an_invalid_prefix():
+    payload = {"text": "Before. Later.", "language": "en",
+        "segments": [{"text": "Before.", "start": .1, "end": .3}, {"text": "Later.", "start": .7, "end": 1.2}],
+        "words": [{"word": "Before", "start": .1, "end": .3}, {"word": "Later", "start": .72, "end": .95}]}
+    gaps = []
+    transcript, _ = normalized(payload, timing_conflicts=gaps)
+    assert not gaps and not transcript.segments and transcript.words[-1].source == Interval(start_us=720_000, end_us=950_000)
+    payload["words"][-1]["end"] = 1.3
+    transcript, _ = normalized(payload, timing_conflicts=gaps)
+    assert gaps == [Interval(start_us=300_000, end_us=1_000_000)]
+    assert transcript.segment_texts == ["Before."] and not transcript.words
+    payload["segments"][0]["end"] = 1.1
+    gaps = []
+    with pytest.raises(MediaError):
+        normalized(payload, timing_conflicts=gaps)
+    assert not gaps
+
+
+def test_reversed_segment_with_conflicting_words_leaves_an_explicit_source_gap():
+    # A provider phrase joined two passages whose word times jump backward.
+    payload = {"text": "Before. First then second. After.", "language": "en",
+        "segments": [{"text": "Before.", "start": .1, "end": .2},
+                     {"text": "First then second.", "start": .55, "end": .45},
+                     {"text": "After.", "start": .7, "end": .9}],
+        "words": [{"word": "Before", "start": .1, "end": .2},
+                  {"word": "First", "start": .55, "end": .6},
+                  {"word": "then", "start": .6, "end": .61},
+                  {"word": "second", "start": .4, "end": .45},
+                  {"word": "After", "start": .7, "end": .9}]}
+    with pytest.raises(MediaError, match="before its start"):
+        normalized(payload)
+    gaps = []
+    transcript, warnings = normalized(payload, source_start_us=2_975_000_000, timing_conflicts=gaps)
+    assert gaps == [Interval(start_us=2_975_200_000, end_us=2_975_700_000)]
+    assert transcript.text == "Before. After." and transcript.segment_texts == ["Before.", "After."]
+    assert [i.start_us for i in transcript.segments] == [2_975_100_000, 2_975_700_000]
+    assert not transcript.words and any("reversed" in warning for warning in warnings)
+
+    # An independently complete, ordered word track can time the whole text.
+    payload["words"][3].update(start=.62, end=.65)
+    gaps = []
+    transcript, _ = normalized(payload, timing_conflicts=gaps)
+    assert not gaps and not transcript.segments and transcript.timing_granularity == "word"
+    assert transcript.text == payload["text"] and len(transcript.words) == 5
+
+
+@pytest.mark.parametrize("start,end", [(.55, .05), (.95, .45), (.55, .55), (1.1, .45)])
+def test_uncorroborated_segment_cannot_be_hidden_as_a_local_conflict(start, end):
+    payload = {"text": "A B C", "language": "en", "segments": [
+        {"text": "A", "start": .1, "end": .2}, {"text": "B", "start": start, "end": end},
+        {"text": "C", "start": .7, "end": .9}]}
+    gaps = []
+    with pytest.raises(MediaError):
+        normalized(payload, timing_conflicts=gaps)
+    assert not gaps
+
+
 @pytest.mark.parametrize("segments", [True, False])
 def test_live_provider_phrase_in_word_track_stays_explicitly_coarse(segments):
     # Reproduced on the owned local speech fixture with Groq, 2026-11-16.
@@ -498,3 +555,21 @@ def test_api_remains_responsive_during_provider_call_and_recovers_after_restart(
         raw = client.get(f"/api/v1/assets/{result['raw_response_asset_id']}/content")
         assert raw.content == provider.body and raw.headers["x-content-type-options"] == "nosniff"
         assert len(provider.calls) == 1
+@pytest.mark.parametrize("position,bounds", [("leading", (0, .2)), ("interior", (.4, .6)), ("trailing", (.8, 1))])
+def test_positive_blank_spans_keep_measured_speech_and_explicit_gaps(position, bounds):
+    segments = [{"text": "पहले।", "start": .2, "end": .4}, {"text": "बाद में।", "start": .6, "end": .8}]
+    offset = {"leading": 0, "interior": 1, "trailing": 2}[position]
+    left, right = bounds
+    mid = (left + right) / 2
+    segments[offset:offset] = [{"text": "", "start": left, "end": mid}, {"text": "  ", "start": mid, "end": right}]
+    payload = {"language": "hindi", "text": "पहले। बाद में।", "segments": segments,
+               "words": [{"word": "unverified", "start": left, "end": right}]}
+    gaps = []
+    transcript, _ = normalized(payload, source_start_us=2_000_000, timing_conflicts=gaps)
+    assert transcript.language == "hi" and transcript.segment_texts == ["पहले।", "बाद में।"]
+    assert not transcript.words and transcript.text == payload["text"]
+    assert gaps == [Interval(start_us=2_000_000 + round(left * 1e6), end_us=2_000_000 + round(right * 1e6))]
+    segments[offset]["start"] = .3  # Reversed or overlapping verified speech.
+    segments[offset]["end"] = .7
+    with pytest.raises(MediaError):
+        normalized(payload, timing_conflicts=[])

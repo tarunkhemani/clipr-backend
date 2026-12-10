@@ -22,6 +22,7 @@ from app.core.settings import get_settings
 from app.core.observability import committed_logs, current_trace_id, log_event, trace_scope
 from app.domain.base import new_id, utc_now
 from app.domain.execution import ExecutionCall, ExecutionUsage, ResourceStatus
+from app.domain.records import Asset
 from app.storage import tables as t
 from app.storage.repository import StoreError
 
@@ -100,9 +101,14 @@ class ResourceService:
             raise StoreError("execution_missing", "Execution record not found.", 404)
         return ExecutionUsage.model_validate(row["record"]), row
 
-    def _new(self, connection, execution_id, operation, now, *, job_id=None):
+    def _new(self, connection, execution_id, operation, now, *, job_id=None, timeout=None):
         s = self.settings
-        timeout = min(s.job_timeout_seconds, s.import_timeout_seconds) if job_id is None and operation in {"import", "youtube_import"} else s.job_timeout_seconds
+        if timeout is None:
+            timeout = s.youtube_job_timeout_seconds if operation == "youtube_import" else s.job_timeout_seconds
+        if job_id is None and operation == "youtube_import":
+            timeout = min(timeout, s.youtube_download_timeout_seconds + s.youtube_validation_timeout_seconds)
+        elif job_id is None and operation == "import":
+            timeout = min(timeout, s.import_timeout_seconds)
         record = ExecutionUsage(id=execution_id, job_id=job_id, operation=operation, started_at=now,
             deadline_at=now + timedelta(seconds=timeout), timeout_seconds=timeout,
             max_generated_bytes=s.job_max_bytes, max_provider_calls=s.job_max_provider_calls, currency=s.local_currency)
@@ -110,9 +116,25 @@ class ResourceService:
             deadline_us=time_us(record.deadline_at), record=record.model_dump(mode="json")))
         return record
 
-    def ensure_job(self, connection, job, now):
+    def ensure_job(self, connection, job, now, *, plan=None):
         existing = connection.execute(sa.select(t.executions.c.record).where(t.executions.c.id == job.id)).scalar_one_or_none()
-        return ExecutionUsage.model_validate(existing) if existing else self._new(connection, job.id, job.kind, now, job_id=job.id)
+        if existing:
+            return ExecutionUsage.model_validate(existing)
+        timeout = self.settings.job_timeout_seconds
+        if plan and plan.workflow == "clip_extraction" and plan.parameters.get("url"):
+            ceiling = self.settings.youtube_job_timeout_seconds
+            source_id = plan.parameters.get("source_asset_id")
+            if source_id is None:
+                timeout = ceiling
+            else:
+                record = connection.execute(sa.select(t.assets.c.record).where(t.assets.c.id == source_id)).scalar_one_or_none()
+                if record:
+                    asset = Asset.model_validate(record)
+                    if (asset.metadata.kind == "video" and asset.provenance.provider == "youtube"
+                            and asset.provenance.source_identity == plan.parameters["url"]):
+                        duration = ((asset.metadata.duration_us or 0) + 999_999) // 1_000_000
+                        timeout = min(ceiling, max(timeout, duration))
+        return self._new(connection, job.id, job.kind, now, job_id=job.id, timeout=timeout)
 
     def bind(self, context):
         now = self.clock()

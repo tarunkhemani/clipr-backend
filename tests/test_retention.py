@@ -316,6 +316,41 @@ def test_download_lease_renewal_protects_past_initial_expiry_and_release_allows_
     assert service.sweep().expired_objects == 1 and not path.exists()
 
 
+def test_slow_journal_scan_allows_publication_and_download_and_rechecks_ownership(repo, clock, monkeypatch):
+    with operation(repo, "retention-fixture", settings=get_settings(), clock=clock):
+        path = repo.store.output(repo.store.root / "clips" / f"{new_id()}.png")
+        Image.new("RGB", (32, 24), "red").save(path)
+    asset = AssetService(repo)._record(path, MediaMetadata(kind="image", width=32, height=24),
+        "image/png", Provenance(origin="upload"))
+    service = RetentionService(repo, clock=clock)
+    scanning, resume = threading.Event(), threading.Event()
+    exists = Path.exists
+
+    def slow_exists(candidate):
+        if candidate == path and not scanning.is_set():
+            scanning.set()
+            assert resume.wait(timeout=10)
+        return exists(candidate)
+
+    def publish_and_open():
+        repo.register_asset(asset, path)
+        return service.acquire_download(asset.id)
+
+    monkeypatch.setattr(Path, "exists", slow_exists)
+    clock.advance(2 * service.settings.retention_grace_seconds)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sweep = pool.submit(service.sweep)
+        try:
+            assert scanning.wait(timeout=5)
+            lease = pool.submit(publish_and_open).result(timeout=3)
+        finally:
+            resume.set()
+        status = sweep.result(timeout=5)
+    assert status.active_downloads == 1 and status.scheduled_objects == status.expired_objects == 0
+    service.release_download(lease)
+    assert service.sweep().expired_objects == 0 and sha256_file(path) == asset.sha256
+
+
 def test_crashed_download_lease_expires_without_being_resurrected(repo, clock):
     asset, path = image_asset(repo)
     service = RetentionService(repo, clock=clock)

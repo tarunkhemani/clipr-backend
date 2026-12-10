@@ -42,7 +42,7 @@ def test_uploaded_clip_reopens_without_speech_and_exports_original_streams(repo,
             source = response.json()
             path = f"/api/v1/projects/{project['id']}"
             draft = client.put(path + "/draft", json={"name": name, "save_id": new_id(), "expected_revision": 1,
-                "draft": {"kind": "clips", "source_asset_id": source["id"]}})
+                "draft": {"kind": "clips", "source_asset_id": source["id"], **({} if has_audio else {"include_gameplay": False})}})
             assert draft.status_code == 200, draft.json()
             request = {"expected_revision": 2, "idempotency_key": "prepare-upload"}
             receipt = client.post(path + "/creations", json=request)
@@ -55,6 +55,7 @@ def test_uploaded_clip_reopens_without_speech_and_exports_original_streams(repo,
             review = f"/api/v1/jobs/{job.id}/clip-review"
             before = client.get(review, params={"revision": job.revision}).json()
             assert before["source_asset"] == source and before["analysis_id"] is None
+            assert before["include_gameplay"] is has_audio
             interval = {"start_us": 40_000, "end_us": 760_000}
             edit = {"revision": job.revision, "expected_revision": before["current_revision"], "interval": interval,
                     "manual_framing": {"mode": "fit"}}
@@ -62,6 +63,8 @@ def test_uploaded_clip_reopens_without_speech_and_exports_original_streams(repo,
             assert response.status_code == 200, response.json()
             edited = response.json()
             sequence = edited["sequence"]
+            assert sequence.get("arcade_loop") == worker.queue.plan_for(job.id).parameters["arcade_loop"]
+            assert edited["include_gameplay"] == bool(sequence.get("arcade_loop"))
             assert sequence["reviewed_cut"]["source"] == interval and not sequence["reviewed_cut"]["captions_enabled"]
             assert edited["captions"] is None and bool(sequence["audio"]) == has_audio
             assert client.post(review + "/sequence", json=edit).json() == edited
@@ -102,6 +105,41 @@ def test_measured_word_can_cross_the_split_between_proposal_and_extension():
     assert not warnings and transcript.words[0].text == "winter"
 
 
+def test_uploaded_audio_can_opt_into_captions_and_hide_them_after_saving(repo, media, monkeypatch):
+    import main
+    from test_speech import FakeProvider
+
+    provider = FakeProvider()
+    monkeypatch.setattr("app.storage.speech_service.GroqTranscriptionProvider", lambda: provider)
+    monkeypatch.setattr(main, "settings", get_settings())
+    source = AssetService(repo).import_source_path(media / "landscape_audio.mp4")
+    with TestClient(main.app) as client:
+        project = client.post("/api/v1/projects", json={"name": "Captioned upload", "kind": "clips"}).json()
+        path = f"/api/v1/projects/{project['id']}"
+        draft = client.put(path + "/draft", json={"expected_revision": 1, "save_id": new_id(), "name": project["name"],
+            "draft": {"kind": "clips", "source_asset_id": source.id, "include_captions": True}})
+        assert draft.status_code == 200, draft.text
+        created = client.post(path + "/creations", json={"expected_revision": 2, "idempotency_key": "caption-upload"})
+        assert created.status_code == 202, created.text
+        job = finish(Worker(repo), created.json()["id"])
+        assert job.outcome == "manual_ready", job.errors
+        review = f"/api/v1/jobs/{job.id}/clip-review"
+        initial = client.get(review, params={"revision": job.revision}).json()
+        assert initial["include_captions"] and initial["analysis_id"] in job.transcription_ids
+        edit = {"revision": job.revision, "expected_revision": initial["current_revision"],
+                "interval": {"start_us": 0, "end_us": 1_000_000}}
+        saved = client.post(review + "/sequence", json=edit)
+        assert saved.status_code == 200, saved.text
+        track = saved.json()["captions"]
+        assert track["groups"]
+        hidden = client.post(review + "/sequence", json={**edit, "include_captions": False,
+            "expected_revision": saved.json()["current_revision"]}).json()
+        assert hidden["captions"] is None and not hidden["include_captions"]
+        restored = client.post(review + "/sequence", json={**edit, "include_captions": True,
+            "expected_revision": hidden["current_revision"]}).json()
+        assert restored["captions"] == track and len(provider.calls) == 1
+
+
 def test_trim_preserves_reviewed_phrase_splits_on_the_original_clock():
     source_id, sequence_id = new_id(), new_id()
     phrase = Interval(start_us=13_000_000, end_us=19_000_000)
@@ -138,7 +176,7 @@ def test_review_extends_a_captured_proposal_then_frames_and_previews_the_same_se
         ]))
 
     monkeypatch.setattr("app.worker.dialogue_selection.generate_text", choose)
-    submitted = saved_job(client, audience=BRIEF, min_duration_seconds=30, max_duration_seconds=50, max_clips=2)
+    submitted = saved_job(client, audience=BRIEF, min_duration_seconds=30, max_duration_seconds=50, max_clips=2, include_gameplay=False)
     worker = Worker(repo)
     job = finish(worker, submitted["id"])
     assert job.state == "completed", job.errors
@@ -148,13 +186,14 @@ def test_review_extends_a_captured_proposal_then_frames_and_previews_the_same_se
     review_path = f"/api/v1/jobs/{job.id}/clip-review"
     identity = {"revision": job.revision, "output_asset_id": first["asset_id"]}
     view = client.get(review_path, params=identity).json()
+    assert view["include_gameplay"] is False and view["sequence"] is None
     assert view["proposed"] == {"start_us": 111_000_000, "end_us": 145_000_000}
     assert view["after"]["text"] == QUALIFICATION
     proposal = view["proposed"]
     extension = {"start_us": proposal["start_us"], "end_us": view["after"]["source"]["end_us"]}
     first_cue = view["captions"]["groups"][0]
     updated_text = first_cue["text"].upper()
-    update = {**identity, "expected_revision": view["current_revision"], "interval": extension,
+    update = {**identity, "expected_revision": view["current_revision"], "interval": extension, "include_gameplay": True,
               "caption_text": {first_cue["id"]: updated_text},
               "caption_style": {**view["captions"]["style"], "position": "top", "size": 64}}
 
@@ -167,6 +206,7 @@ def test_review_extends_a_captured_proposal_then_frames_and_previews_the_same_se
     assert edited.status_code == 200, edited.json()
     result = edited.json()
     sequence = result["sequence"]
+    assert result["include_gameplay"] and sequence["arcade_loop"]
     assert result["proposed"] == proposal and sequence["reviewed_cut"]["source"] == extension
     assert sequence["captured_clip"]["source"] == proposal and sequence["audio"][0]["source"] == extension
     assert len(sequence["items"]) == 2
@@ -194,7 +234,28 @@ def test_review_extends_a_captured_proposal_then_frames_and_previews_the_same_se
     assert corrected["sequence"]["items"][-1]["framing"] == "fill"
     assert corrected["sequence"]["audio"] == sequence["audio"] and corrected["sequence"]["captions"] == sequence["captions"]
     assert client.get(first["download_url"]).content == original and client.get(sibling["download_url"]).content == sibling_bytes
-    assert client.get(review_path, params={**identity, "output_asset_id": sibling["asset_id"]}).json()["sequence"] is None
+    other = client.get(review_path, params={**identity, "output_asset_id": sibling["asset_id"]}).json()
+    assert other["sequence"] is None and other["include_gameplay"] is False
+
+    options = f"/api/v1/jobs/{job.id}/outputs/{first['asset_id']}/options"
+    sibling_options = options.replace(first["asset_id"], sibling["asset_id"])
+    off = client.post(options, json={"expected_revision": corrected["edit_revision"], "include_captions": False})
+    assert off.status_code == 200 and off.json()["state"] == "queued", off.text
+    assert client.get(sibling_options).json()["media_asset_id"] == sibling["asset_id"]
+    assert client.get(sibling_options).json()["include_captions"]
+    muted = client.get(review_path, params=identity).json()
+    assert not muted["include_captions"] and muted["captions"] is None
+    assert muted["sequence"]["items"] == corrected["sequence"]["items"]
+    assert muted["sequence"]["captions"] == corrected["sequence"]["captions"]
+    assert client.post(options, json={"expected_revision": corrected["edit_revision"], "include_captions": True}).status_code == 409
+    restored = client.post(options, json={"expected_revision": muted["current_revision"], "include_captions": True})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["state"] == "queued"  # The other edits still require their own export.
+    assert client.get(review_path, params=identity).json()["captions"] == result["captions"]
+    assert client.get(sibling["download_url"]).content == sibling_bytes
+    independent = client.post(sibling_options, json={"expected_revision": corrected["edit_revision"], "include_captions": False})
+    assert independent.status_code == 200 and not independent.json()["include_captions"], independent.text
+    assert client.get(options).json()["include_captions"]
 
     with closing(Database(repo.store.root)) as db:
         reopened = Repository(db)

@@ -138,6 +138,57 @@ def test_partial_retry_after_restart_reuses_successful_chunks_only(repo, audio_s
         reopened.close()
 
 
+@pytest.mark.parametrize("mode", ["fresh", "replay", "at_limit", "repair_failed"])
+def test_overrunning_tail_uses_independently_measured_audio_and_retains_uncovered_time(repo, audio_source, monkeypatch, mode):
+    from app.storage import speech_service
+    source = imported(repo, audio_source)
+    windows = plan_chunks(source.metadata.duration_us, LIMITS)
+    repair = Interval(start_us=1_050_000, end_us=3_750_000)
+
+    class OverrunningProvider(ChunkProvider):
+        def transcribe(self, audio):
+            response = super().transcribe(audio)
+            data = json.loads(response.body)
+            words = data.pop("words")
+            data["segments"] = [{"start": w["start"], "end": w["end"], "text": w["word"]} for w in words]
+            if audio.source_start_us == 0:
+                data["segments"] = [{"start": .2, "end": 1.8, "text": "We"}, {"start": 2.4, "end": 3.1, "text": "go, go!"}]
+            elif mode == "repair_failed" and audio.source_start_us == repair.start_us:
+                data["segments"] = [{"start": 0, "end": audio.duration_us / 1e6 + 1, "text": data["text"]}]
+            return ProviderResponse(json.dumps(data).encode())
+
+    if mode == "replay":
+        with monkeypatch.context() as old_worker:
+            old_worker.setattr(speech_service, "NORMALIZER_VERSION", "previous-normalizer")
+            old_worker.setattr(speech_service, "normalize_response",
+                lambda body, **kwargs: normalize_response(body, **{**kwargs, "timing_conflicts": None}))
+            old = SpeechService(repo, OverrunningProvider()).create(source.id)
+        rejected = repo.get_speech_analysis(old.chunk_analysis_ids[0])
+        assert rejected.error.code == "transcription_bounds" and rejected.raw_response_asset_id
+
+    provider = OverrunningProvider()
+    if mode == "at_limit":
+        provider.limits = replace(LIMITS, max_chunks=len(windows))
+    result = SpeechService(repo, provider).create(source.id)
+    calls = [Interval(start_us=a.source_start_us, end_us=a.source_start_us + a.duration_us) for a in provider.calls]
+    assert calls == ([] if mode == "replay" else windows) + ([] if mode == "at_limit" else [repair])
+    children = [repo.get_speech_analysis(i) for i in result.chunk_analysis_ids]
+    assert children[0].has_only_boundary_conflicts and children[0].raw_response_asset_id
+    assert children[0].coverage.gaps[0].interval == Interval(start_us=1_800_000, end_us=3_000_000)
+    if mode == "replay":
+        assert repo.get_speech_analysis(rejected.id) == rejected
+        assert rejected.raw_response_asset_id == children[0].raw_response_asset_id
+    if mode in {"at_limit", "repair_failed"}:
+        assert result.has_only_boundary_conflicts
+        assert [g.interval for g in result.coverage.gaps] == [Interval(start_us=1_800_000, end_us=2_250_000)]
+    else:
+        assert [c.source_interval for c in children] == [windows[0], repair, *windows[1:]]
+        assert result.outcome == "speech" and result.coverage.covered_intervals == [result.source_interval]
+        assert not result.coverage.gaps and result.transcript.segment_texts == [text for _, _, text in WORDS]
+        restarted = OverrunningProvider()
+        assert SpeechService(repo, restarted).create(source.id).id == result.id and not restarted.calls
+
+
 @pytest.mark.parametrize("raw_state", ["recoverable", "invalid", "damaged"])
 def test_normalizer_upgrade_replays_matching_raw_and_only_resends_unusable_audio(repo, audio_source, monkeypatch, raw_state):
     from app.storage import speech_service
@@ -196,6 +247,56 @@ def test_retryable_chunk_is_retried_even_with_a_separate_overlap_conflict(repo, 
     result = SpeechService(repo, recovered).create(source.id)
     assert result.has_only_boundary_conflicts and not result.error.retryable
     assert [audio.source_start_us for audio in recovered.calls] == [4_500_000]
+
+
+def test_reversed_phrase_preserves_both_sides_on_merge_restart_and_clip_checkpoint(repo, audio_source, monkeypatch):
+    from app.domain.dialogue import dialogue_boundaries
+    from app.domain.records import Stage
+    from app.worker.contracts import StageOutput
+    from app.worker.queue import JobQueue
+
+    source = imported(repo, audio_source)
+    provider = ChunkProvider()
+    transcribe = provider.transcribe
+
+    def with_reversed_segment(audio):
+        response = transcribe(audio)
+        if audio.source_start_us != 2_250_000:
+            return response
+        return ProviderResponse(json.dumps({"text": "Before. Disputed. After.", "language": "en",
+            "segments": [{"text": "Before.", "start": .8, "end": .9},
+                         {"text": "Disputed.", "start": 1.4, "end": 1.3},
+                         {"text": "After.", "start": 1.9, "end": 2.0}],
+            "words": [{"word": "different", "start": 2.9, "end": 3.5}]}).encode())
+
+    monkeypatch.setattr(provider, "transcribe", with_reversed_segment)
+    result = SpeechService(repo, provider).create(source.id)
+    child = repo.get_speech_analysis(result.chunk_analysis_ids[1])
+    assert child.has_only_boundary_conflicts and result.has_only_boundary_conflicts
+    assert [gap.interval for gap in result.coverage.gaps] == [Interval(start_us=3_150_000, end_us=4_150_000)]
+    assert result.coverage.gaps == child.coverage.gaps and not result.error.retryable
+    damaged = child.model_dump(mode="json")
+    damaged["coverage"]["covered_intervals"][0]["end_us"] -= 1
+    damaged["coverage"]["gaps"][0]["interval"]["start_us"] -= 1
+    with pytest.raises(ValidationError, match="bounded by consecutive timed segments"):
+        SpeechAnalysis.model_validate(damaged)
+    dialogue = dialogue_boundaries(result)
+    sections = {u.text: section for u, section in zip(dialogue.units, dialogue.coverage_sections)}
+    assert sections["Before."] == 0 and sections["After."] == 1
+    assert "Disputed" not in result.transcript.text and dialogue.untimed_text is None
+
+    fresh = ChunkProvider()
+    replay = SpeechService(repo, fresh).create(source.id)
+    assert replay.coverage == result.coverage and not fresh.calls
+    assert repo.get_speech_analysis(replay.chunk_analysis_ids[1]).raw_response_asset_id == child.raw_response_asset_id
+    queue = JobQueue(repo)
+    stage = Stage(name="transcription", input_hash="1" * 64)
+    checkpoint = StageOutput(transcription_ids=[replay.id], data={"outcome": "partial"})
+    assert queue._checkpoint_hash(stage, checkpoint)
+    repo.asset_path(child.raw_response_asset_id)[1].write_bytes(b"damaged fixture")
+    with pytest.raises(StoreError) as caught:
+        queue._checkpoint_hash(stage, checkpoint)
+    assert caught.value.code == "asset_changed"
 
 
 def test_interrupted_request_keeps_completed_chunks_for_manual_retry(repo, audio_source):

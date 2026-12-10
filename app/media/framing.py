@@ -56,6 +56,20 @@ def framing_geometry(video, spec, mode):
                                               fit="cover" if mode == "fill" else "contain"))
 
 
+def resized_crop_x(path, expression, original, target, *, changed_aperture=False):
+    if (original.width, original.height) == (target.width, target.height):
+        return expression
+    from app.media.probe import probe_media
+    video = probe_media(path, required=("video",)).video
+    before = framing_geometry(video, original, "fill").scaled_width
+    after = framing_geometry(video, target, "fill").scaled_width
+    if changed_aperture:
+        # A layout switch keeps the captured centre in source coordinates.
+        return f"(({expression})+{original.width}/2)*{after}/{before}-{target.width}/2"
+    # Preview downscaling preserves both ends of the original pan range.
+    return f"({expression})*{after - target.width}/{before - original.width}" if before > original.width else "0"
+
+
 def _upright_pixels(video, rotation):
     sar = video.sample_aspect_ratio or Fraction(1)
     if rotation in (90, 270):

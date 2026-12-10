@@ -21,7 +21,7 @@ from app.media.youtube import canonical_youtube_url
 from app.storage.asset_service import AssetService, MAX_IMPORT_BYTES
 from app.storage.repository import StoreError
 from app.api.uploads import import_slot, offload, receive_upload, upload_body
-from app.core.settings import get_settings
+from app.core.settings import Settings, get_settings
 from app.domain.proxy import AnalysisProxy, ProxySpec
 from app.storage.proxy_service import ProxyService
 from app.domain.speech import SpeechAnalysis, TranscriptionRequest
@@ -31,10 +31,11 @@ from app.storage.narration_service import NarrationService
 from app.domain.preview import DRAFT_MAX_SIDE, PreviewRequest
 from app.domain.playback import PlaybackManifest, PlaybackRequest
 from app.domain.framing import FramingSave, FramingWorkspace
-from app.domain.clip_review import ClipReview, ClipReviewEdit, ClipReviewFrames, ClipReviewSave
+from app.domain.clip_review import ClipOutput, ClipOutputOptions, ClipReview, ClipReviewEdit, ClipReviewFrames, ClipReviewSave
 from app.storage.playback_service import PlaybackService
 from app.storage.framing_service import FramingService
 from app.storage.clip_review_service import ClipReviewService
+from app.storage.clip_output_service import ClipOutputService
 from app.storage.preview_service import PreviewService
 from app.storage.job_service import JobService
 from app.worker.queue import JobQueue
@@ -91,8 +92,12 @@ class VersionedCapabilities(Versioned):
     export_render: bool = False
     url_import: bool = False
     max_import_bytes: int = MAX_IMPORT_BYTES
+    max_youtube_bytes: int = Settings.youtube_max_bytes
     max_import_duration_seconds: int = 7200
     import_timeout_seconds: int = 600
+    youtube_download_timeout_seconds: int = Settings.youtube_download_timeout_seconds
+    youtube_download_idle_seconds: int = Settings.youtube_download_idle_seconds
+    youtube_validation_timeout_seconds: int = Settings.youtube_validation_timeout_seconds
     max_concurrent_imports: int = 2
     max_concurrent_renders: int = 1
     max_concurrent_provider_calls: int = 2
@@ -128,8 +133,11 @@ def capabilities(request: Request):
     return VersionedCapabilities(projects=ready, project_drafts=ready, asset_upload=ready, url_import=ready, analysis_proxies=ready, normalized_transcription=ready, chunked_transcription=ready, script_alignment=ready, preview_render=ready,
         durable_jobs=ready, idempotent_submissions=ready, usage_reporting=ready, execution_limits=ready, export_render=ready, worker_running=worker["running"], job_cancellation=ready, job_retry=ready,
         worker_retention=ready and settings.retention_enabled, file_expiry=ready, download_protection=ready,
-        max_import_bytes=settings.import_max_bytes, max_import_duration_seconds=settings.import_max_duration_seconds,
-        import_timeout_seconds=settings.import_timeout_seconds, max_concurrent_imports=settings.import_concurrency,
+        max_import_bytes=settings.import_max_bytes, max_youtube_bytes=settings.youtube_max_bytes,
+        max_import_duration_seconds=settings.import_max_duration_seconds,
+        import_timeout_seconds=settings.import_timeout_seconds, youtube_download_timeout_seconds=settings.youtube_download_timeout_seconds,
+        youtube_download_idle_seconds=settings.youtube_download_idle_seconds, youtube_validation_timeout_seconds=settings.youtube_validation_timeout_seconds,
+        max_concurrent_imports=settings.import_concurrency,
         max_concurrent_renders=settings.render_concurrency, max_concurrent_provider_calls=settings.provider_concurrency,
         youtube_cookies_configured=settings.cookie_file is not None)
 
@@ -223,7 +231,7 @@ class YouTubeImport(Versioned):
              description="Import one YouTube video after metadata preflight, with bounded bytes, duration, disk use and elapsed time. Network availability is not guaranteed.")
 async def import_youtube(body: YouTubeImport, request: Request, repo: Repo):
     url = canonical_youtube_url(body.url)
-    async with import_slot(request.app):
+    async with import_slot(request.app, operation="youtube_import"):
         return await offload(AssetService(repo).import_youtube, url)
 
 
@@ -327,6 +335,16 @@ def get_output_playback(job_id: Id, asset_id: Id, revision: Annotated[int, Query
 def get_output_framing(job_id: Id, asset_id: Id, revision: Annotated[int, Query(gt=0)], cut_id: Id, repo: Repo,
                        edit_revision: Annotated[int | None, Query(gt=0)] = None):
     return FramingService(repo).read(job_id, asset_id, revision, cut_id, edit_revision=edit_revision)
+
+
+@router.get("/jobs/{job_id}/outputs/{asset_id}/options", response_model=ClipOutput, tags=["clips"])
+def get_clip_output(job_id: Id, asset_id: Id, repo: Repo):
+    return ClipOutputService(JobService(repo)).read(repo.get_job(job_id), asset_id)
+
+
+@router.post("/jobs/{job_id}/outputs/{asset_id}/options", response_model=ClipOutput, tags=["clips"])
+async def change_clip_output(job_id: Id, asset_id: Id, body: ClipOutputOptions, repo: Repo):
+    return await offload(ClipOutputService(JobService(repo)).change, repo.get_job(job_id), asset_id, body)
 
 
 @router.get("/jobs/{job_id}/clip-review", response_model=ClipReview, tags=["clips"])

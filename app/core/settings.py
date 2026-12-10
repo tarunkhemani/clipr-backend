@@ -31,8 +31,12 @@ class Settings:
     transcription_model: str = "whisper-large-v3-turbo"
     image_model: str = "flux"
     import_max_bytes: int = 512 * 1024 * 1024
+    youtube_max_bytes: int = 1024 * 1024 * 1024
     import_max_duration_seconds: int = 7200
     import_timeout_seconds: int = 600
+    youtube_download_timeout_seconds: int = 2 * 60 * 60
+    youtube_download_idle_seconds: int = 180
+    youtube_validation_timeout_seconds: int = 2 * 60 * 60
     import_disk_reserve_bytes: int = 256 * 1024 * 1024
     import_concurrency: int = 2
     render_concurrency: int = 1
@@ -40,6 +44,7 @@ class Settings:
     provider_concurrency: int = 2
     scene_concurrency: int = 3
     job_timeout_seconds: int = 30 * 60
+    youtube_job_timeout_seconds: int = youtube_download_timeout_seconds + youtube_validation_timeout_seconds + job_timeout_seconds
     job_max_bytes: int = 2 * 1024 * 1024 * 1024
     job_max_provider_calls: int = 256
     worker_poll_ms: int = 500
@@ -123,6 +128,14 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         return result in {"true", "1"}
 
     data_dir = absolute_path(value("CLIPR_DATA_DIR", ".data/development"))
+    import_max_bytes = positive("CLIPR_IMPORT_MAX_BYTES", Settings.import_max_bytes)
+    import_timeout = positive("CLIPR_IMPORT_TIMEOUT_SECONDS", Settings.import_timeout_seconds)
+    download_timeout = positive("CLIPR_YOUTUBE_DOWNLOAD_TIMEOUT_SECONDS",
+        import_timeout if value("CLIPR_IMPORT_TIMEOUT_SECONDS") else Settings.youtube_download_timeout_seconds)
+    validation_timeout = positive("CLIPR_YOUTUBE_VALIDATION_TIMEOUT_SECONDS", Settings.youtube_validation_timeout_seconds)
+    job_timeout = positive("CLIPR_JOB_TIMEOUT_SECONDS", Settings.job_timeout_seconds)
+    youtube_job_timeout = positive("CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS",
+        job_timeout if value("CLIPR_JOB_TIMEOUT_SECONDS") else download_timeout + validation_timeout + job_timeout)
     text_provider = value("CLIPR_TEXT_PROVIDER", "gemini").lower()
     if text_provider not in {"openrouter", "gemini", "codex"}:
         raise ValueError("CLIPR_TEXT_PROVIDER must be openrouter, gemini or codex")
@@ -158,16 +171,21 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         gemini_model=value("CLIPR_GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
         transcription_model=value("CLIPR_TRANSCRIPTION_MODEL", "whisper-large-v3-turbo"),
         image_model=value("CLIPR_IMAGE_MODEL", "flux"),
-        import_max_bytes=positive("CLIPR_IMPORT_MAX_BYTES", 512 * 1024 * 1024),
+        import_max_bytes=import_max_bytes,
+        youtube_max_bytes=positive("CLIPR_YOUTUBE_MAX_BYTES", import_max_bytes
+                                   if value("CLIPR_IMPORT_MAX_BYTES") else Settings.youtube_max_bytes),
         import_max_duration_seconds=positive("CLIPR_IMPORT_MAX_DURATION_SECONDS", 7200),
-        import_timeout_seconds=positive("CLIPR_IMPORT_TIMEOUT_SECONDS", 600),
+        import_timeout_seconds=import_timeout, youtube_download_timeout_seconds=download_timeout,
+        youtube_download_idle_seconds=positive("CLIPR_YOUTUBE_DOWNLOAD_IDLE_SECONDS", Settings.youtube_download_idle_seconds),
+        youtube_validation_timeout_seconds=validation_timeout,
         import_disk_reserve_bytes=positive("CLIPR_IMPORT_DISK_RESERVE_BYTES", 256 * 1024 * 1024),
         import_concurrency=positive("CLIPR_IMPORT_CONCURRENCY", 2),
         render_concurrency=positive("CLIPR_RENDER_CONCURRENCY", 1),
         shot_framing_enabled=boolean("CLIPR_SHOT_FRAMING_ENABLED", False),
         provider_concurrency=positive("CLIPR_PROVIDER_CONCURRENCY", 2),
         scene_concurrency=positive("CLIPR_SCENE_CONCURRENCY", 3),
-        job_timeout_seconds=positive("CLIPR_JOB_TIMEOUT_SECONDS", 30 * 60),
+        job_timeout_seconds=job_timeout,
+        youtube_job_timeout_seconds=youtube_job_timeout,
         job_max_bytes=positive("CLIPR_JOB_MAX_BYTES", 2 * 1024 * 1024 * 1024),
         job_max_provider_calls=positive("CLIPR_JOB_MAX_PROVIDER_CALLS", 256),
         worker_poll_ms=positive("CLIPR_WORKER_POLL_MS", 500),

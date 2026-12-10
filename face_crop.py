@@ -203,7 +203,18 @@ def enforce_dwell_time(detections: list,
 # MAIN ANALYSIS
 # ─────────────────────────────────────────────
 
-def analyze_face_positions(video_path: str, clip_duration: float, source_start_us: int = 0) -> dict:
+def portrait_group_center(faces, aperture_width):
+    """Compose around comparable foreground faces when they fit one aperture."""
+    faces = [face for face in faces if face.get("kind", "face") == "face"]
+    if not faces:
+        return None
+    largest = max(face["size_fraction"] for face in faces)
+    centers = [face["cx_fraction"] for face in faces if face["size_fraction"] >= largest / 2]
+    left, right = min(centers), max(centers)
+    return (left + right) / 2 if right - left <= aperture_width * .6 else None
+
+
+def analyze_face_positions(video_path: str, clip_duration: float, source_start_us: int = 0, aperture_width=None) -> dict:
     """
     Samples frames every 2s, detects all faces, computes smooth crop positions.
     """
@@ -231,9 +242,12 @@ def analyze_face_positions(video_path: str, clip_duration: float, source_start_u
             try:
                 if extract_frame(video_path, source_start_us / 1_000_000 + timestamp, frame_path):
                     faces       = detect_all_faces(frame_path)
-                    if faces and (len(faces) != 1 or faces[0].get("kind", "face") != "face"):
+                    if aperture_width is not None:
+                        crop_center = portrait_group_center(faces, aperture_width)
+                    else:
+                        crop_center = get_frame_crop_center(faces)
+                    if aperture_width is None and faces and (len(faces) != 1 or faces[0].get("kind", "face") != "face"):
                         uncertain_samples += 1
-                    crop_center = get_frame_crop_center(faces)
                     if crop_center is not None:
                         detections.append({
                             "time":        timestamp,
@@ -252,21 +266,21 @@ def analyze_face_positions(video_path: str, clip_duration: float, source_start_u
         log_event("face_framing_uncertain", code=reason)
         return {"mode": "fit", "detection_rate": detection_rate, "reason": reason}
 
-    # Step 1: EMA smoothing — removes frame-to-frame jitter
-    smoothed = smooth_positions_ema(detections, alpha=0.35)
-
-    # Step 2: Dwell time enforcement — stops rapid oscillation
-    stable   = enforce_dwell_time(smoothed, min_dwell=2.5, min_move=0.12)
-
-    # Check remaining movement range
+    dwell, movement, pan_range, minimum_points = 2.5, .12, .15, 3
+    if aperture_width is not None:
+        # A narrow phone crop needs to follow smaller displacements. Still
+        # require a sustained movement before starting a pan.
+        movement = min(.12, aperture_width / 4)
+        dwell, pan_range, minimum_points = 2, movement, 2
+    smoothed = smooth_positions_ema(detections)
+    stable = enforce_dwell_time(smoothed, min_dwell=dwell, min_move=movement)
     cx_values = [d["cx_fraction"] for d in stable]
     cx_range  = max(cx_values) - min(cx_values)
-    median_cx = statistics.median(cx_values)
-
-    avg_faces = sum(d["face_count"] for d in detections) / len(detections)
     log_event("face_smoothing_completed", detection_count=len(detections))
 
-    if cx_range > 0.15 and len(stable) >= 3:
+    centers = [d["cx_fraction"] for d in detections] if aperture_width is not None else cx_values
+    median_cx = statistics.median(centers)
+    if cx_range > pan_range and len(stable) >= minimum_points:
         log_event("dynamic_framing_selected", keyframe_count=len(stable))
         return {
             "mode":           "dynamic",
@@ -351,44 +365,48 @@ def build_dynamic_crop_expression(detections: list,
 
 
 def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float, duration: float, *,
-                           framing=None, crop=(), spec=None, captions=None) -> str:
+                           framing=None, crop=(), spec=None, captions=None, arcade_loop=None) -> str:
+    from app.media.arcade_split import picture_spec
+    from app.media.errors import MediaError
+    from app.media.framing import framing_geometry
     from app.media.probe import probe_media
     from app.domain.export import ExportSpec
     from app.media.captions import seconds_us
     from app.media.export import render_source
-    from app.media.normalization import geometry_for
-    from types import SimpleNamespace
     metadata = probe_media(video_path, required=("video",))
     start_us, duration_us = seconds_us(start_time), seconds_us(duration)
     spec = spec or ExportSpec(duration_us=duration_us)
     if spec.duration_us != duration_us:
-        from app.media.errors import MediaError
         raise MediaError("export_spec_mismatch", "The crop and export durations must match.", stage="framing")
-    if framing is not None or crop:
+    if framing not in (None, "auto_fill") or crop:
         return render_source(video_path, output_path, spec, source_start_us=start_us, framing=framing,
-                             crop=crop, captions=captions)
-    face_data = analyze_face_positions(video_path, duration, start_us)
+                             crop=crop, captions=captions, arcade_loop=arcade_loop)
+    picture = picture_spec(spec, arcade_loop)
     mode, crop_x = "fit", None
-    rate = face_data.get("detection_rate", 0)
-    if (face_data.get("mode") in {"static", "dynamic"} and isinstance(rate, (int, float))
-            and math.isfinite(rate) and 0.5 <= rate <= 1):
-        from app.media.errors import MediaError
-        try:
-            geometry = geometry_for(metadata.video, SimpleNamespace(width=spec.width, height=spec.height, fit="cover"))
-            # Horizontal face centres cannot justify cutting a narrow source
-            # vertically. Keep it whole until vertical tracking.
-            if geometry.scaled_height == spec.height:
+    try:
+        geometry = framing_geometry(metadata.video, picture, "fill")
+        # New automatic clips fill the actual source panel. On ambiguous shots
+        # the centered aperture stays still. Historical jobs keep their fit fallback.
+        if framing == "auto_fill":
+            mode = "fill"
+        if geometry.scaled_width > picture.width:
+            if framing == "auto_fill":
+                face_data = analyze_face_positions(video_path, duration, start_us, picture.width / geometry.scaled_width)
+            else:
+                face_data = analyze_face_positions(video_path, duration, start_us)
+            rate = face_data.get("detection_rate", 0)
+            if isinstance(rate, (int, float)) and math.isfinite(rate) and 0.5 <= rate <= 1:
                 if face_data.get("mode") == "dynamic" and face_data.get("detections"):
-                    crop_x = build_dynamic_crop_expression(face_data["detections"], geometry.scaled_width, spec.width)
-                    mode = "fill"
+                    crop_x = build_dynamic_crop_expression(face_data["detections"], geometry.scaled_width, picture.width)
                 elif face_data.get("mode") == "static":
-                    crop_x = cx_to_crop_x(face_data["median_cx"], geometry.scaled_width, spec.width)
+                    crop_x = cx_to_crop_x(face_data["median_cx"], geometry.scaled_width, picture.width)
+                if crop_x is not None:
                     mode = "fill"
-        except (MediaError, ValueError, KeyError, TypeError):
-            from app.core.observability import log_event
-            log_event("face_framing_uncertain", code="invalid_positions")
+    except (MediaError, ValueError, KeyError, TypeError):
+        from app.core.observability import log_event
+        log_event("face_framing_uncertain", code="invalid_positions")
     return render_source(video_path, output_path, spec, source_start_us=start_us, fit=mode,
-                         crop_x=crop_x, captions=captions)
+                         crop_x=crop_x, captions=captions, arcade_loop=arcade_loop)
 # import cv2
 # import subprocess
 # import os

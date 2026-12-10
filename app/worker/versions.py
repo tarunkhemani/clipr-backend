@@ -1,7 +1,7 @@
 """Capture output-affecting implementations when a real workflow is submitted."""
 from app.core.settings import get_settings
 from app.domain.dialogue import (
-    BOUNDARY_VERSION, LEGACY_TRANSCRIPT_PROMPT_VERSION, PROMPT_VERSION, SELECTOR_VERSION,
+    BOUNDARY_VERSION, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPT_VERSION, PROMPT_VERSION, SELECTOR_VERSION,
     TRANSCRIPT_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION,
 )
 from app.domain.dialogue_discovery import (
@@ -24,8 +24,11 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                       whole_transcript=None,
                       independent_review=True, audience_ranking=True, shot_analysis=True, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
-                      transcript_framing=True, fit_caption_band=True, transcript_payoffs=True):
+                      transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True,
+                      passage_shortlist=None, phrase_review=True):
     settings = settings or get_settings()
+    if passage_shortlist is None:
+        passage_shortlist = settings.single_pass_clips
     if whole_transcript is None:
         whole_transcript = settings.whole_transcript_clips
     if source_scan is None:
@@ -41,6 +44,8 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
         result.update(narration=EdgeNarrationProvider.version, alignment=ALIGNMENT_VERSION)
     if workflow == "clip_extraction" and not legacy_selection:
         result.update(dialogue_boundaries=BOUNDARY_VERSION)
+        if fill_frame:
+            result["clip_framing"] = "portrait-fill-v1"
         if fit_caption_band:
             result["fit_caption_band"] = "fit-caption-band-v1"
         if source_scan:
@@ -54,7 +59,10 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             result.update(clip_selector=TRANSCRIPT_SELECTOR_VERSION,
                           clip_prompt=TRANSCRIPT_PROMPT_VERSION if transcript_payoffs else LEGACY_TRANSCRIPT_PROMPT_VERSION)
         else:
-            result.update(clip_selector=SELECTOR_VERSION, clip_prompt=PROMPT_VERSION)
+            result.update(clip_selector=SELECTOR_VERSION,
+                          clip_prompt=PASSAGE_PROMPT_VERSION if passage_shortlist else PROMPT_VERSION)
+            if passage_shortlist and phrase_review:
+                result["clip_phrase_review"] = "covered-phrases-v1"
         if shot_analysis and (result["clip_selector"] == RANK_VERSION or
                               (not source_scan and shot_composition and transcript_framing)):
             result.update(shot_detection=SHOT_DETECTOR_VERSION, subject_tracking=TRACKER_VERSION)

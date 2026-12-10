@@ -4,6 +4,7 @@ import subprocess
 import shutil
 import math
 from app.media.assets import AssetStore, safe_id
+from app.media.arcade_split import loop_identity, picture_spec
 from app.media.errors import MediaError, public_error
 from app.media.probe import probe_media, validate_media
 from app.media.render import render_media
@@ -32,7 +33,7 @@ def extract_clip(
     end_time:   float,
     output_path: str,
     vertical:   bool = True,
-    *, framing=None, crop=(), captions=None, spec=None, shot_layouts=(),
+    *, framing=None, crop=(), captions=None, spec=None, shot_layouts=(), arcade_loop=None,
 ) -> str:
     from face_crop import smart_crop_to_vertical
     metadata = probe_media(video_path, required=("video",))
@@ -46,17 +47,19 @@ def extract_clip(
 
     if vertical and shot_layouts:
         return render_source(video_path, output_path, spec or ExportSpec(duration_us=end_us - start_us),
-                             source_start_us=start_us, captions=captions, shot_layouts=shot_layouts)
+                             source_start_us=start_us, captions=captions, shot_layouts=shot_layouts,
+                             framing=framing or "fit", crop=crop, arcade_loop=arcade_loop)
     if vertical:
         return smart_crop_to_vertical(
             video_path=video_path,
             output_path=output_path,
             start_time=start_us / 1_000_000,
             duration=duration,
-            framing=framing,
+            framing=framing or ("fit" if arcade_loop else None),
             crop=crop,
             captions=captions,
             spec=spec,
+            arcade_loop=arcade_loop,
         )
     return render_source(video_path, output_path, spec or ExportSpec(width=1920, height=1080, duration_us=end_us - start_us),
                          source_start_us=start_us, fit="contain", framing=framing, crop=crop, captions=captions)
@@ -73,7 +76,17 @@ def add_captions_to_clip(clip_path: str, segments: list, start_time: float,
 
 
 def process_all_clips(video_path: str, clips_data: list, segments: list, output_dir: str, unique_id: str,
-                      add_captions: bool = True, *, clip_numbers=None, layouts=None, fit_caption_band=True) -> list:
+                      add_captions: bool = True, **options) -> list:
+    return list(iter_clips(video_path, clips_data, segments, output_dir, unique_id, add_captions, **options))
+
+
+def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: str, unique_id: str,
+               add_captions: bool = True, *, clip_numbers=None, layouts=None, fit_caption_band=True,
+               fill_frame=True, arcade_loop="bundled"):
+    from app.storage.resource_service import check_execution
+    # A job passes its captured identity or None for a clip-only render.
+    if arcade_loop == "bundled":
+        arcade_loop = loop_identity()
     # Only the worker supplies server-assigned numbers. Keep caller data out of filenames.
     if clip_numbers is None:
         clip_numbers = range(1, len(clips_data) + 1)
@@ -85,47 +98,51 @@ def process_all_clips(video_path: str, clips_data: list, segments: list, output_
     safe_id(unique_id)
     metadata = probe_media(video_path, required=("video",))
     required = ("video", "audio") if metadata.audio else ("video",)
-    processed = []
     for clip_num, clip in zip(clip_numbers, clips_data):
+        check_execution()
         item = {**clip, "clip_number": clip_num}
         try:
             framing_options = {}
             if layouts and layouts.get(clip_num):
                 framing_options = {"shot_layouts": layouts[clip_num]}
-            elif clip.get("selection_method") in {"transcript_draft", "model_shortlist", "model_transcript"}:
+            elif fill_frame:
+                framing_options = {"framing": "auto_fill"}
+            elif arcade_loop or clip.get("selection_method") in {"transcript_draft", "model_shortlist", "model_transcript"}:
                 framing_options = {"framing": "fit"}
+            if arcade_loop:
+                framing_options["arcade_loop"] = arcade_loop
             start, end = float(clip["start_time"]), float(clip["end_time"])
             final_path = os.path.join(output_dir, f"{unique_id}_clip{clip_num}.mp4")
             with store.attempt() as attempt:
                 rendered = attempt.path(".mp4")
+                track = None
                 if add_captions:
                     from app.domain.export import ExportSpec
-                    from app.media.captions import captions_below_picture, fit_clip_phrases, seconds_us, track_from_entries
-                    from app.media.framing import framing_geometry
+                    from app.media.captions import captions_for_fit_clip, fit_clip_phrases, seconds_us, track_from_entries
                     start_us, end_us = seconds_us(start), seconds_us(end)
                     track = track_from_entries(getattr(segments, "caption_entries", segments),
                                                end_us - start_us, source_start_us=start_us)
-                    if fit_caption_band and framing_options.get("framing") == "fit":
-                        canvas = ExportSpec(duration_us=end_us - start_us)
-                        picture = framing_geometry(metadata.video, canvas, "fit")
-                        track = captions_below_picture(track, canvas.width, canvas.height, picture.offset_y + picture.scaled_height)
+                    canvas = picture_spec(ExportSpec(duration_us=end_us - start_us), arcade_loop)
+                    if (arcade_loop or fit_caption_band) and framing_options.get("framing") == "fit":
+                        track = captions_for_fit_clip(track, metadata.video, canvas)
                     else:
-                        track = fit_clip_phrases(track)
+                        track = fit_clip_phrases(track, canvas.width, canvas.height)
+                if add_captions:
                     extract_clip(video_path, start, end, rendered, vertical=True, captions=track, **framing_options)
                 else:
                     extract_clip(video_path, start, end, rendered, vertical=True, **framing_options)
                 store.publish(attempt, rendered, final_path,
                               validate=lambda p: validate_media(p, required=required), inputs=(video_path,))
             duration = (clip["end_us"] - clip["start_us"]) / 1_000_000 if "recommendation" in clip else end - start
-            processed.append({**item, "duration": duration, "output_path": final_path,
-                              "filename": os.path.basename(final_path), "status": "success"})
             from app.media.render_capture import relocated_render
             relocated_render(rendered, final_path)
+            result = {**item, "duration": duration, "output_path": final_path,
+                      "filename": os.path.basename(final_path), "status": "success"}
         except Exception as error:
             detail = public_error(error, "clip_render")
-            processed.append({**item, "output_path": None, "filename": None, "status": "error",
-                              "error": detail["message"], "error_detail": detail})
-    return processed
+            result = {**item, "output_path": None, "filename": None, "status": "error",
+                      "error": detail["message"], "error_detail": detail}
+        yield result
 # import os
 # import subprocess
 # import shutil

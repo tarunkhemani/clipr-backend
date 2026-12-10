@@ -230,7 +230,8 @@ class Repository:
                 table.c.source_asset_id == source_id, table.c.raw_response_asset_id.is_not(None),
                 record["provider"].as_string() == provider, record["model"].as_string() == model,
                 record["source_interval"]["start_us"].as_integer() == interval.start_us,
-                record["source_interval"]["end_us"].as_integer() == interval.end_us, version != adapter_version)
+                record["source_interval"]["end_us"].as_integer() == interval.end_us,
+                sa.or_(version != adapter_version, record["outcome"].as_string() == "partial"))
                 .order_by(record["created_at"].as_string().desc())).all()
 
     def list_speech_analyses(self, source_asset_id, *, limit=100, offset=0):
