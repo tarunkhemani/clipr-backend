@@ -136,6 +136,20 @@ class Repository:
                 .order_by(t.assets.c.id).limit(1)).scalar_one_or_none()
         return Asset.model_validate(row) if row else None
 
+    def saved_youtube_source_ids(self, url):
+        # Only completed imports bind a URL to a source. Selecting a file in
+        # the upload control alone does not confirm it for use by later jobs.
+        imported_id = t.job_queue.c.results["import"]["data"]["source_asset_id"].as_string()
+        query = (sa.select(t.assets.c.id).join(t.job_queue, t.assets.c.id == imported_id)
+                 .where(t.job_queue.c.workflow == "clip_extraction",
+                        t.job_queue.c.payload["parameters"]["url"].as_string() == url,
+                        t.assets.c.record["provenance"]["source_identity"].as_string() == url,
+                        t.assets.c.record["provenance"]["origin"].as_string().in_(["provider", "upload"]),
+                        t.assets.c.record["metadata"]["kind"].as_string() == "video")
+                 .group_by(t.assets.c.id).order_by(sa.func.max(t.job_queue.c.enqueued_us).desc()))
+        with self.engine.connect() as connection:
+            return connection.execute(query).scalars().all()
+
     def register_asset(self, asset: Asset, path, *, alias=None, connection=None):
         path = self.store.check(path)
         key = path.relative_to(self.store.root).as_posix()

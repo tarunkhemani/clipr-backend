@@ -32,6 +32,7 @@ def main():
     write(directory / "workspace.env", "\n".join([
         "CLIPR_DATA_DIR=/data", "CLIPR_TEXT_PROVIDER=codex", "CLIPR_SINGLE_PASS_CLIPS=true",
         "CLIPR_CODEX_MODEL=gpt-6-luna", "CLIPR_CORS_ORIGINS=https://freeclip.studio",
+        "CLIPR_REUSE_SAVED_YOUTUBE_SOURCES=true",
         "GROQ_API_KEY=" + parameter("groq"), "",
     ]))
 

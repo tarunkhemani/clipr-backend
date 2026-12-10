@@ -238,10 +238,32 @@ class AssetService:
 
     @bounded_operation("youtube_import", resource="import", busy_code="imports_busy")
     def import_youtube(self, youtube_url):
-        from app.media.youtube import downloaded_video
-        with self.store.attempt() as attempt, downloaded_video(attempt, youtube_url) as (path, _, canonical, limits, started):
-            return self.import_owned(attempt, path, limits=limits, started=started, require_video=True,
-                provenance=Provenance(origin="provider", provider="youtube", source_identity=canonical))
+        from app.core.observability import log_event
+        from app.core.settings import get_settings
+        from app.media.youtube import canonical_youtube_url, downloaded_video
+        from app.providers.retry import ProviderError
+
+        url = canonical_youtube_url(youtube_url)
+        try:
+            with self.store.attempt() as attempt, downloaded_video(attempt, url) as (path, _, canonical, limits, started):
+                return self.import_owned(attempt, path, limits=limits, started=started, require_video=True,
+                    provenance=Provenance(origin="provider", provider="youtube", source_identity=canonical))
+        except ProviderError as error:
+            if error.code != "provider_verification_required" or not get_settings().reuse_saved_youtube_sources:
+                raise
+            limits = ImportLimits.configured(youtube=True)
+            for asset_id in self.repository.saved_youtube_source_ids(url):
+                try:
+                    asset, _ = self.resolve(asset_id)
+                    limits.check_bytes(asset.size_bytes)
+                    limits.check_duration(asset.metadata.duration_us)
+                except StoreError as unavailable:
+                    if unavailable.code in {"asset_missing", "asset_changed", "asset_expired", "import_too_large", "import_too_long"}:
+                        continue
+                    raise
+                log_event("youtube_saved_source_reused", stage="import", asset_id=asset.id, outcome="completed")
+                return asset
+            raise
 
     def resolve(self, asset_id, *, connection=None):
         if connection is None:

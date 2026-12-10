@@ -12,6 +12,8 @@ The site serves the React workspace, including the Clips tool and project histor
 
 YouTube sometimes asks the Mumbai server for human verification before it will supply a public video. In the failed project, choose the corresponding original under **Source video**. After the upload finishes, select **Find clips from this file**. Freeclip checks the video and starts a new revision with the project's audience, clip lengths, gameplay and caption choices.
 
+When you paste the same link again, the private owner site first asks YouTube for the video. If YouTube again requests human verification, Freeclip can use a source previously accepted for that exact video in the owner's workspace. It checks the stored file and SHA-256 before reuse. This cross-project lookup is enabled in the authenticated single-owner deployment with `CLIPR_REUSE_SAVED_YOUTUBE_SOURCES`. Shared deployments default to off.
+
 For command-line recovery, open the failed job and copy its project URL, including `?job=`. From the workspace root, pass that link and the path to a video you have permission to process.
 
 ```powershell

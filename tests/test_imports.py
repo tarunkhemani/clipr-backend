@@ -686,14 +686,17 @@ def test_enhanced_bitrate_playlist_does_not_borrow_the_regular_tracks_size():
 
 def test_failed_import_accepts_original_with_saved_clip_settings(api, media, monkeypatch):
     from app.domain.base import new_id
+    from app.media import youtube
+    from app.providers.retry import ProviderError
     from app.worker.runtime import Worker
     from test_dialogue_ranking import saved_job
 
     app, client = api
     repo = app.app.state.repository
-    def blocked(self, url):
-        raise StoreError("provider_verification_required", "YouTube requested verification.", 403)
-    monkeypatch.setattr(AssetService, "import_youtube", blocked)
+    reason = "provider_verification_required"
+    def blocked(*args, **kwargs):
+        raise ProviderError(reason, "YouTube declined this request.", stage="import")
+    monkeypatch.setattr(youtube, "download_with_retry", blocked)
     worker = Worker(repo)
     failed = saved_job(client, audience="Comedy", include_captions=False, max_clips=2)
     upload = f"/api/v1/jobs/{failed['id']}/source-upload"
@@ -712,6 +715,7 @@ def test_failed_import_accepts_original_with_saved_clip_settings(api, media, mon
     assert result.status_code == 201, result.text
     asset = result.json()
     assert asset["provenance"]["source_identity"] == URL and asset["provenance"]["origin"] == "upload"
+    assert repo.saved_youtube_source_ids(URL) == []
     request = {"expected_revision": failed["revision"], "idempotency_key": "replacement", "source_job_id": failed["id"],
                "replacement_asset_id": asset["id"]}
     assert client.post(path, json={**request, "source_job_id": None}).status_code == 409
@@ -726,11 +730,25 @@ def test_failed_import_accepts_original_with_saved_clip_settings(api, media, mon
     assert (plan.parameters["audience"], plan.parameters["include_captions"], plan.parameters["max_clips"]) == ("Comedy", False, 2)
     assert plan.stages == ["import", "transcription", "selection", "render"]
     assert worker.run_once() and repo.get_job(job["id"]).stages[0].artifact_ids == [asset["id"]]
+    assert repo.saved_youtube_source_ids(URL) == [asset["id"]]
+    def by_url(url):
+        return client.post("/api/v1/assets/youtube", json={"url": url}).json()
+    assert by_url(URL)["error"]["code"] == reason
+    monkeypatch.setenv("CLIPR_REUSE_SAVED_YOUTUBE_SOURCES", "true")
+    get_settings.cache_clear()
+    assert by_url(URL + "&t=10")["id"] == asset["id"]
+    assert by_url("https://youtu.be/Different_1")["error"]["code"] == reason
+    reason = "provider_source_unavailable"
+    assert by_url(URL)["error"]["code"] == reason
+    reason = "provider_verification_required"
     draft_url = f"/api/v1/projects/{job['project_id']}/draft"
     draft = client.get(draft_url).json()["draft"]
     assert client.put(draft_url, json={"expected_revision": job["revision"], "save_id": new_id(), "name": "Edited source",
                                       "draft": {**draft, "url": "https://www.youtube.com/watch?v=Different_1"}}).status_code == 200
     assert client.post(path, json={**request, "expected_revision": job["revision"] + 1, "idempotency_key": "edited"}).status_code == 409
+    _, stored = repo.asset_path(asset["id"])
+    stored.write_bytes(b"x" * len(body))
+    assert by_url(URL)["error"]["code"] == reason
 
 
 def test_youtube_byte_limit_inherits_explicit_import_caps():
