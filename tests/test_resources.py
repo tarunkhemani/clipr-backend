@@ -230,6 +230,7 @@ def test_job_deadline_survives_stage_changes_and_a_worker_restart(repo):
     (None, {"CLIPR_JOB_TIMEOUT_SECONDS": "900", "CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
     ("long", {"CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
     ("long", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200"}, 16200),
+    ("commons", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200"}, 16200),
     ("short", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200", "CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
     ("different_url", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200"}, 1800),
 ])
@@ -250,7 +251,7 @@ def test_youtube_clip_deadline_covers_the_captured_source_and_survives_restart(r
             run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", f"color=s=32x32:r=1/{frame_seconds}",
                          "-frames:v", "2", "-c:v", "libx264", str(path)], timeout=30)
             asset = AssetService(repo).import_owned(attempt, path, provenance=Provenance(
-                origin="provider", provider="youtube", source_identity=url))
+                origin="provider", provider="wikimedia_commons" if saved == "commons" else "youtube", source_identity=url))
         assert asset.metadata.duration_us == 2 * frame_seconds * 1_000_000
         parameters["source_asset_id"] = asset.id
     job = queue.submit(JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="deadline"),

@@ -33,6 +33,7 @@ def main():
         "CLIPR_DATA_DIR=/data", "CLIPR_TEXT_PROVIDER=codex", "CLIPR_SINGLE_PASS_CLIPS=true",
         "CLIPR_CODEX_MODEL=gpt-6-luna", "CLIPR_CORS_ORIGINS=https://freeclip.studio",
         "CLIPR_REUSE_SAVED_YOUTUBE_SOURCES=true",
+        "CLIPR_YOUTUBE_COMMONS_FALLBACK=true",
         "CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS=16200",
         "GROQ_API_KEY=" + parameter("groq"), "",
     ]))

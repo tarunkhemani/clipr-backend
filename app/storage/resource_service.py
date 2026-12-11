@@ -130,7 +130,7 @@ class ResourceService:
                 record = connection.execute(sa.select(t.assets.c.record).where(t.assets.c.id == source_id)).scalar_one_or_none()
                 if record:
                     asset = Asset.model_validate(record)
-                    if (asset.metadata.kind == "video" and (asset.provenance.provider == "youtube" or asset.provenance.origin == "upload")
+                    if (asset.metadata.kind == "video" and (asset.provenance.provider in {"youtube", "wikimedia_commons"} or asset.provenance.origin == "upload")
                             and asset.provenance.source_identity == plan.parameters["url"]):
                         duration = ((asset.metadata.duration_us or 0) + 999_999) // 1_000_000
                         timeout = min(ceiling, max(timeout, duration, self.settings.saved_youtube_job_min_seconds))

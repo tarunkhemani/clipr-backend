@@ -132,7 +132,7 @@ class Repository:
             row = connection.execute(sa.select(t.assets.c.record).where(t.assets.c.record["sha256"].as_string() == checksum,
                 t.assets.c.record["metadata"]["kind"].as_string().in_(["audio", "video"]),
                 sa.or_(t.assets.c.record["provenance"]["origin"].as_string() == "upload",
-                       t.assets.c.record["provenance"]["provider"].as_string() == "youtube"))
+                       t.assets.c.record["provenance"]["provider"].as_string().in_(["youtube", "wikimedia_commons"])))
                 .order_by(t.assets.c.id).limit(1)).scalar_one_or_none()
         return Asset.model_validate(row) if row else None
 

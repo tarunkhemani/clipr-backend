@@ -33,6 +33,7 @@ class Settings:
     import_max_bytes: int = 512 * 1024 * 1024
     youtube_max_bytes: int = 1024 * 1024 * 1024
     reuse_saved_youtube_sources: bool = False
+    youtube_commons_fallback: bool = False
     import_max_duration_seconds: int = 7200
     import_timeout_seconds: int = 600
     youtube_download_timeout_seconds: int = 2 * 60 * 60
@@ -177,6 +178,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         youtube_max_bytes=positive("CLIPR_YOUTUBE_MAX_BYTES", import_max_bytes
                                    if value("CLIPR_IMPORT_MAX_BYTES") else Settings.youtube_max_bytes),
         reuse_saved_youtube_sources=boolean("CLIPR_REUSE_SAVED_YOUTUBE_SOURCES", False),
+        youtube_commons_fallback=boolean("CLIPR_YOUTUBE_COMMONS_FALLBACK", False),
         import_max_duration_seconds=positive("CLIPR_IMPORT_MAX_DURATION_SECONDS", 7200),
         import_timeout_seconds=import_timeout, youtube_download_timeout_seconds=download_timeout,
         youtube_download_idle_seconds=positive("CLIPR_YOUTUBE_DOWNLOAD_IDLE_SECONDS", Settings.youtube_download_idle_seconds),

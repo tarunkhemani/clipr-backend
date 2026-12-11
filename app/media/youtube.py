@@ -1,6 +1,7 @@
-"""Canonical single-video YouTube imports in an owned, supervised subprocess."""
+"""Canonical single-video imports for YouTube links."""
 from contextlib import contextmanager
 from dataclasses import asdict, replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -91,19 +92,77 @@ def download_with_retry(attempt, youtube_url, *, limits, started):
             408, stage="import", retryable=True) from error
 
 
+def download_commons_copy(attempt, url, limits, started):
+    """Acquire the Commons original identified by its public record and checksum."""
+    import requests
+    from app.media.commons import find_commons_source
+    from app.providers.http import response_file, transport_timeout
+    from app.providers.usage import current_recorder, request_with_retry
+
+    with requests.Session() as session:
+        session.trust_env = False
+        session.headers.update({"User-Agent": "Freeclip/1.0 (https://freeclip.studio/; video source import)",
+                                "Accept-Encoding": "identity"})
+        source = request_with_retry(lambda _: find_commons_source(url, session, limits, started),
+            "wikimedia_commons", "source-lookup", stage="import", requested_input_units=1,
+            timeout_seconds=min(30, limits.remaining(started)))
+        if source is None:
+            return None
+        limits.check_bytes(source.size_bytes)
+        limits.check_duration(source.duration_us)
+        limits.check_disk(attempt.directory, source.size_bytes)
+        recorder = current_recorder()
+
+        def transfer(receipt):
+            digest = hashlib.sha1(usedforsecurity=False)  # The checksum published by Commons.
+            received = reported_percent = 0
+            def observe(chunk):
+                nonlocal received, reported_percent
+                digest.update(chunk)
+                received += len(chunk)
+                percent = 100 * received // source.size_bytes
+                if recorder and percent >= reported_percent + 2:
+                    recorder.report_progress(0.7 * percent / 100)
+                    reported_percent = percent
+
+            with attempt.store.attempt() as scratch:
+                path = Path(scratch.path(".bin"))
+                with session.get(source.media_url, stream=True, allow_redirects=False,
+                                 timeout=transport_timeout(limits.remaining(started))) as response:
+                    response.raise_for_status()
+                    if response.status_code != 200:
+                        raise StoreError("commons_source_response", "Wikimedia Commons did not return the complete original.", 502, stage="import")
+                    response_file(response, path, maximum=source.size_bytes, started=started,
+                                  seconds=limits.timeout_seconds, on_chunk=observe)
+                if received != source.size_bytes or digest.hexdigest() != source.sha1:
+                    raise StoreError("commons_source_changed", "The file differs from its Wikimedia Commons record.", 409, stage="import")
+                limits.remaining(started)
+                receipt.report(output_units=received, unit="bytes")
+                return path.replace(attempt.path(".bin"))
+
+        path = request_with_retry(transfer, "wikimedia_commons", "source-download", stage="import",
+                                  requested_input_units=1, timeout_seconds=limits.remaining(started))
+        return path, source
+
+
 @contextmanager
 def downloaded_video(attempt, youtube_url):
+    limits = ImportLimits.configured(youtube=True)
+    path, info, url = download_with_retry(attempt, youtube_url, limits=limits, started=time.monotonic())
+    with source_validation(limits) as (validation_limits, started):
+        yield path, info, url, validation_limits, started
+
+
+@contextmanager
+def source_validation(limits):
     """Start the full-file validation budget only after a complete transfer."""
     from app.storage.resource_service import current_execution
     from app.providers.usage import current_recorder
-
-    limits = ImportLimits.configured(youtube=True)
-    path, info, url = download_with_retry(attempt, youtube_url, limits=limits, started=time.monotonic())
     if recorder := current_recorder():
         recorder.report_progress(0.7)
     limits = replace(limits, timeout_seconds=get_settings().youtube_validation_timeout_seconds)
     try:
-        yield path, info, url, limits, time.monotonic()
+        yield limits, time.monotonic()
     except MediaError as error:
         if error.code not in {"process_timeout", "import_timeout"}:
             raise
@@ -111,7 +170,7 @@ def downloaded_video(attempt, youtube_url):
         if context is not None:
             context.remaining()  # Preserve a shorter deadline on the whole job.
         raise StoreError("import_validation_timeout",
-            "The YouTube video downloaded, but Clipr ran out of time checking its audio and video. "
+            "The source video downloaded, but Clipr ran out of time checking its audio and video. "
             "Try again or upload a smaller copy.", 408, stage="import", retryable=True) from error
 
 

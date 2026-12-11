@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import asdict, replace
 from functools import partial
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -749,6 +750,57 @@ def test_failed_import_accepts_original_with_saved_clip_settings(api, media, mon
     _, stored = repo.asset_path(asset["id"])
     stored.write_bytes(b"x" * len(body))
     assert by_url(URL)["error"]["code"] == reason
+
+
+@pytest.mark.parametrize("case", ["match", "no_match", "wrong_hash", "truncated", "redirect", "wrong_duration", "private"])
+def test_url_import_uses_only_the_verified_commons_original(api, media, monkeypatch, case):
+    import requests
+    from app.media import commons, youtube
+    from app.providers.retry import ProviderError
+
+    app, client = api
+    monkeypatch.setenv("CLIPR_YOUTUBE_COMMONS_FALLBACK", "true")
+    get_settings.cache_clear()
+    blocked = "provider_source_unavailable" if case == "private" else "provider_verification_required"
+    def decline(*args, **kwargs):
+        raise ProviderError(blocked, "YouTube declined this request.", stage="import")
+    monkeypatch.setattr(youtube, "download_with_retry", decline)
+    original = (media / "landscape_audio.mp4").read_bytes()
+    media_url = "https://upload.wikimedia.org/wikipedia/commons/7/74/Foo.mp4"
+    source = commons.CommonsSource(page_id=17, title="File:Foo.mp4", media_url=media_url, size_bytes=len(original),
+        duration_us=10_000_000 if case == "wrong_duration" else 1_200_000,
+        sha1="0" * 40 if case == "wrong_hash" else hashlib.sha1(original).hexdigest(),
+        license="Public domain — https://commons.wikimedia.org/wiki/Special:Redirect/page/17")
+    lookups, downloads = [], []
+    def lookup(url, session, limits, started):
+        lookups.append(url)
+        return None if case == "no_match" else source
+    def get_file(self, url, *, stream, allow_redirects, timeout):
+        assert stream and not allow_redirects and not self.trust_env
+        downloads.append(url)
+        response = requests.Response()
+        response.status_code = 302 if case == "redirect" else 200
+        response.raw = io.BytesIO(original[:-1] if case == "truncated" else original)
+        return response
+    monkeypatch.setattr(commons, "find_commons_source", lookup)
+    monkeypatch.setattr(requests.Session, "get", get_file)
+    result = client.post("/api/v1/assets/youtube", json={"url": "https://youtu.be/AbCdEfGhI_1"})
+    assert lookups == ([] if case == "private" else [URL])
+    assert downloads == ([] if case in {"private", "no_match"} else [media_url])
+    if case == "match":
+        assert result.status_code == 201, result.text
+        asset = result.json()
+        assert asset["provenance"] == {"origin": "provider", "provider": "wikimedia_commons", "source_identity": URL,
+                                      "license": source.license, "original_name": "Foo.mp4", "parent_asset_ids": []}
+        assert asset["metadata"]["has_audio"] and asset["sha256"] == hashlib.sha256(original).hexdigest()
+        assert client.get(f"/api/v1/assets/{asset['id']}/content").content == original
+    else:
+        expected = {"private": blocked, "no_match": blocked, "truncated": "commons_source_changed",
+                    "wrong_hash": "commons_source_changed", "redirect": "commons_source_response",
+                    "wrong_duration": "commons_duration_mismatch"}
+        assert result.json()["error"]["code"] == expected[case]
+        assert list(app.settings.directory("uploads").iterdir()) == []
+    assert list(app.settings.directory("tmp").iterdir()) == []
 
 
 def test_youtube_byte_limit_inherits_explicit_import_caps():

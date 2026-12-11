@@ -42,10 +42,12 @@ def response_json(response, *, started, seconds=10, maximum=2 * 1024 * 1024):
     return json.loads(b"".join(_chunks(response, maximum, started, seconds)))
 
 
-def response_file(response, path, *, maximum, started, seconds):
+def response_file(response, path, *, maximum, started, seconds, on_chunk=None):
     with open(path, "xb") as output:
         for chunk in _chunks(response, maximum, started, seconds):
             before_write(path, len(chunk))
             output.write(chunk)
+            if on_chunk is not None:
+                on_chunk(chunk)
         output.flush()
     check_execution()
