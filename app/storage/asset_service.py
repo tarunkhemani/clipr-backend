@@ -267,6 +267,8 @@ class AssetService:
                         with source_validation(limits) as (checks, validation_started):
                             prepared = self.prepare_import(attempt, path, require_video=True, limits=checks,
                                                            started=validation_started, provenance=provenance)
+                            if not prepared.asset.metadata.has_audio:
+                                raise StoreError("commons_audio_missing", "The Wikimedia Commons copy has no audio track. Upload the original video to continue.", 422, stage="import")
                             # Commons durations can be rounded to whole seconds.
                             if abs(prepared.asset.metadata.duration_us - source.duration_us) > 1_000_000:
                                 raise StoreError("commons_duration_mismatch", "The video duration differs from its Wikimedia Commons record.", 422, stage="import")

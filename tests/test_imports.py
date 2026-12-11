@@ -752,7 +752,7 @@ def test_failed_import_accepts_original_with_saved_clip_settings(api, media, mon
     assert by_url(URL)["error"]["code"] == reason
 
 
-@pytest.mark.parametrize("case", ["match", "no_match", "wrong_hash", "truncated", "redirect", "wrong_duration", "private"])
+@pytest.mark.parametrize("case", ["match", "no_match", "wrong_hash", "truncated", "redirect", "wrong_duration", "no_audio", "private"])
 def test_url_import_uses_only_the_verified_commons_original(api, media, monkeypatch, case):
     import requests
     from app.media import commons, youtube
@@ -765,7 +765,7 @@ def test_url_import_uses_only_the_verified_commons_original(api, media, monkeypa
     def decline(*args, **kwargs):
         raise ProviderError(blocked, "YouTube declined this request.", stage="import")
     monkeypatch.setattr(youtube, "download_with_retry", decline)
-    original = (media / "landscape_audio.mp4").read_bytes()
+    original = (media / ("narrow_silent.mp4" if case == "no_audio" else "landscape_audio.mp4")).read_bytes()
     media_url = "https://upload.wikimedia.org/wikipedia/commons/7/74/Foo.mp4"
     source = commons.CommonsSource(page_id=17, title="File:Foo.mp4", media_url=media_url, size_bytes=len(original),
         duration_us=10_000_000 if case == "wrong_duration" else 1_200_000,
@@ -797,7 +797,7 @@ def test_url_import_uses_only_the_verified_commons_original(api, media, monkeypa
     else:
         expected = {"private": blocked, "no_match": blocked, "truncated": "commons_source_changed",
                     "wrong_hash": "commons_source_changed", "redirect": "commons_source_response",
-                    "wrong_duration": "commons_duration_mismatch"}
+                    "wrong_duration": "commons_duration_mismatch", "no_audio": "commons_audio_missing"}
         assert result.json()["error"]["code"] == expected[case]
         assert list(app.settings.directory("uploads").iterdir()) == []
     assert list(app.settings.directory("tmp").iterdir()) == []
