@@ -235,6 +235,73 @@ def test_saved_video_retries_failed_transcription_without_downloading_or_reusing
     assert repo.get_job(failed.id) == failed
 
 
+def test_automatic_device_file_upload_is_private_and_retries_the_same_original(repo, wired, monkeypatch):
+    client, same_bytes, speech = wired
+    monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr(AssetService, "import_youtube", lambda *args: pytest.fail("A device-file job requested YouTube"))
+    project = client.post("/api/v1/projects", json={"name": "Device recording", "kind": "clips"}).json()
+    path = f"/api/v1/projects/{project['id']}"
+    submit = path + "/creations"
+    request = {"idempotency_key": "find-clips", "expected_revision": 1, "file_mode": "automatic"}
+    assert client.post(submit, json=request).json()["error"]["code"] == "clip_file_required"
+    with repo.asset_path(same_bytes.id)[1].open("rb") as video:
+        uploaded = client.post("/api/v1/assets/clip-source", files={"file": ("source.mp4", video)})
+    assert uploaded.status_code == 201, uploaded.text
+    source = uploaded.json()
+    draft = {"kind": "clips", "url": URL, "source_asset_id": source["id"], "file_mode": "automatic", "audience": BRIEF, "max_clips": 1,
+             "min_duration_seconds": 30, "max_duration_seconds": 50, "include_gameplay": False, "include_captions": False}
+    def save(revision, selected):
+        result = client.put(path + "/draft", json={"name": project["name"], "save_id": new_id(),
+                           "expected_revision": revision, "draft": {**draft, "source_asset_id": selected}})
+        assert result.status_code == 200
+        return result.json()["project"]["current_revision"]
+    request["expected_revision"] = save(1, source["id"])
+    assert client.get(path + "/draft").json()["draft"] == draft
+    first = client.post(submit, json=request)
+    assert first.status_code == 202, first.text
+    job_id = first.json()["id"]
+    assert client.post(submit, json=request).json()["id"] == job_id
+    manual = {key: value for key, value in request.items() if key != "file_mode"}
+    assert client.post(submit, json=manual).json()["error"]["code"] == "idempotency_conflict"
+    worker = Worker(repo)
+    plan = worker.queue.plan_for(job_id)
+    assert plan.stages == ["import", "transcription", "selection", "render"]
+    assert plan.parameters["file_mode"] == "automatic" and plan.parameters["source_asset_id"] == source["id"]
+    assert "url" not in plan.parameters and "manual_source" not in plan.parameters and plan.versions
+    assert plan.parameters["clip_audience"] == BRIEF and plan.parameters["dialogue_options"]["max_choices"] == 1
+    assert not plan.parameters["include_captions"] and not plan.parameters["include_gameplay"]
+
+    speech.body = b"{}"
+    failed = finish(worker, job_id)
+    assert failed.state == "failed" and failed.stages[1].state == "failed"
+    assert repo.saved_youtube_source_ids(URL) == []
+    retry = {"source_job_id": job_id, "idempotency_key": "resume-file"}
+    # Even identical media in a different asset cannot replace the selected file on a retry.
+    assert source["id"] != same_bytes.id and source["sha256"] == same_bytes.sha256
+    revision = save(failed.revision, same_bytes.id)
+    assert client.post(submit, json={**retry, "expected_revision": revision}).json()["error"]["code"] == "clip_source_job_mismatch"
+    revision = save(revision, source["id"])
+    retry["expected_revision"] = revision
+    assert client.post(submit, json={**retry, "replacement_asset_id": source["id"]}).status_code == 409
+    speech.body = wire(long_payload([(111, 118, QUESTION), (120, 145, LONG_ANSWER), (147, 153, QUALIFICATION)])).encode()
+    choice = {**DETAILS, "setup": "L1", "anchor": "L2", "payoff": "L3"}
+    monkeypatch.setattr("app.worker.dialogue_selection.generate_text", lambda *args, **kw: SimpleNamespace(text=wire([choice])))
+    accepted = client.post(submit, json=retry)
+    assert accepted.status_code == 202, accepted.text
+    retried = finish(worker, accepted.json()["id"])
+    assert retried.state == "completed", retried.errors
+    assert all(stage.state == "completed" for stage in retried.stages)
+    assert client.post(submit, json=retry).json()["id"] == retried.id
+    assert worker.queue.plan_for(retried.id).parameters["file_mode"] == "automatic"
+    assert worker.queue.results(retried.id)["import"].artifact_ids == [source["id"]]
+    clip, = client.get(f"/status/{retried.id}").json()["clips"]
+    asset, original = AssetService(repo).resolve(clip["asset_id"])
+    assert source["id"] in asset.provenance.parent_asset_ids and asset.metadata.has_audio
+    assert asset.size_bytes > 0 and client.get(clip["download_url"]).content == original.read_bytes()
+    assert not repo.saved_youtube_source_ids(URL)
+
+
 @pytest.mark.parametrize("interruption", ["deadline", "restart", "partial"])
 def test_render_recovery_preserves_validated_clips_and_selection(repo, wired, monkeypatch, interruption):
     import clipper
@@ -305,12 +372,14 @@ def test_render_recovery_preserves_validated_clips_and_selection(repo, wired, mo
     results = restarted.queue.results(final_id)
     assert results["selection"] == selection and results["import"].data["source_asset_id"] == source.id
     assert completed.transcription_ids == stopped.transcription_ids and len(speech.calls) == 1
-    assert batches == [[1, 2], [2] if interruption == "restart" else [1, 2]]
-    assert [c["clip_number"] for c in results["render"].data["clips"]] == [1, 2]
+    assert batches == [[1, 2], [2] if saved else [1, 2]]
+    clips = results["render"].data["clips"]
+    assert [c["clip_number"] for c in clips] == [1, 2]
     if saved:
         card, recipe, content = saved[0]
         assert repo.resolve_alias("playback_recipe", card["asset_id"]) == recipe
         assert client.get(card["download_url"]).content == content
+        assert client.get(clips[0]["download_url"]).content == content
     if final_id != job_id:
         assert repo.get_job(job_id) == stopped
 

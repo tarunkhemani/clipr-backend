@@ -49,8 +49,10 @@ class DraftService:
             .order_by(t.jobs.c.record["created_at"].as_string().desc(), t.jobs.c.id.desc()).limit(1)).scalar_one_or_none()
         parameters = row.get("parameters", {}) if row else {}
         if project.kind == "clips":
+            file_source = parameters.get("manual_source") or parameters.get("file_mode") == "automatic"
             return ClipDraft(url=parameters.get("url", ""),
-                source_asset_id=parameters.get("source_asset_id") if parameters.get("manual_source") else None,
+                source_asset_id=parameters.get("source_asset_id") if file_source else None,
+                file_mode=parameters.get("file_mode"),
                 **{key: parameters[key] for key in ClipPreferences.model_fields if key in parameters})
         voice = parameters.get("voice", "christopher")
         if project.kind == "template":

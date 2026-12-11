@@ -231,6 +231,7 @@ def test_job_deadline_survives_stage_changes_and_a_worker_restart(repo):
     ("long", {"CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
     ("long", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200"}, 16200),
     ("commons", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200"}, 16200),
+    ("device_file", {}, 6600), ("device_file", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200"}, 16200),
     ("short", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200", "CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS": "2400"}, 2400),
     ("different_url", {"CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS": "16200"}, 1800),
 ])
@@ -240,18 +241,21 @@ def test_youtube_clip_deadline_covers_the_captured_source_and_survives_restart(r
     queue = JobQueue(repo, settings=settings, clock=clock)
     project = repo.create_project(ProjectCreate(name="Clip job deadline"))
     parameters = {"url": "https://www.youtube.com/watch?v=AbCdEfGhI_1"}
+    if saved == "device_file":
+        parameters = {"file_mode": "automatic"}
     if saved == "missing":
         parameters["source_asset_id"] = new_id()
     elif saved:
         # Two real frames give FFprobe a long measured timeline at tiny fixture cost.
         frame_seconds = 1 if saved == "short" else 3300
-        url = "https://www.youtube.com/watch?v=Different_1" if saved == "different_url" else parameters["url"]
+        url = "https://www.youtube.com/watch?v=Different_1" if saved == "different_url" else parameters.get("url")
+        provenance = Provenance(origin="upload") if saved == "device_file" else Provenance(
+            origin="provider", provider="wikimedia_commons" if saved == "commons" else "youtube", source_identity=url)
         with repo.store.attempt() as attempt:
             path = attempt.path(".mp4")
             run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", f"color=s=32x32:r=1/{frame_seconds}",
                          "-frames:v", "2", "-c:v", "libx264", str(path)], timeout=30)
-            asset = AssetService(repo).import_owned(attempt, path, provenance=Provenance(
-                origin="provider", provider="wikimedia_commons" if saved == "commons" else "youtube", source_identity=url))
+            asset = AssetService(repo).import_owned(attempt, path, provenance=provenance)
         assert asset.metadata.duration_us == 2 * frame_seconds * 1_000_000
         parameters["source_asset_id"] = asset.id
     job = queue.submit(JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="deadline"),

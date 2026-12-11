@@ -10,7 +10,9 @@ The site serves the React workspace, including the Clips tool and project histor
 
 ## When YouTube declines an import
 
-YouTube sometimes asks the Mumbai server for human verification before it will supply a public video. In the failed project, choose the corresponding original under **Source video**. After the upload finishes, select **Find clips from this file**. Freeclip checks the video and starts a new revision with the project's audience, clip lengths, gameplay and caption choices.
+YouTube sometimes asks the Mumbai server for verification before it will supply a video. Open the failed project and choose or drop the matching video under **Continue with your video**. Keep the tab open while the file uploads and Freeclip checks it. Clipping starts automatically with the project's saved settings. If the file was accepted but the job could not start, choose **Find clips from this file** to retry with the uploaded video.
+
+If you already have the video, open a new Clips project, set any preferences you want, then choose or drop the file under **Source video**. Freeclip transcribes it, selects moments and renders the clips on AWS. You can leave the page once the job starts and return to the project for your downloads. To pick the interval yourself, select **Choose a cut manually** before choosing the file. For your own YouTube upload, you can get a copy from YouTube Studio. [YouTube's download instructions](https://support.google.com/youtube/answer/56100)
 
 When you paste the same link again, the private owner site first asks YouTube for the video. If YouTube again requests human verification, Freeclip can use a source previously accepted for that exact video in the owner's workspace. It checks the stored file and SHA-256 before reuse. This cross-project lookup is enabled in the authenticated single-owner deployment with `CLIPR_REUSE_SAVED_YOUTUBE_SOURCES`. Shared deployments default to off.
 

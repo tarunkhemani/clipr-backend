@@ -121,17 +121,23 @@ class ResourceService:
         if existing:
             return ExecutionUsage.model_validate(existing)
         timeout = self.settings.job_timeout_seconds
-        if plan and plan.workflow == "clip_extraction" and plan.parameters.get("url"):
+        if plan and plan.workflow == "clip_extraction":
             ceiling = self.settings.youtube_job_timeout_seconds
+            url = plan.parameters.get("url")
+            device_file = plan.parameters.get("file_mode") == "automatic" and not url
             source_id = plan.parameters.get("source_asset_id")
-            if source_id is None:
+            if url and source_id is None:
                 timeout = ceiling
-            else:
+            elif source_id and (url or device_file):
                 record = connection.execute(sa.select(t.assets.c.record).where(t.assets.c.id == source_id)).scalar_one_or_none()
                 if record:
                     asset = Asset.model_validate(record)
-                    if (asset.metadata.kind == "video" and (asset.provenance.provider in {"youtube", "wikimedia_commons"} or asset.provenance.origin == "upload")
-                            and asset.provenance.source_identity == plan.parameters["url"]):
+                    if device_file:
+                        same_source = asset.provenance.origin == "upload"
+                    else:
+                        same_source = asset.provenance.source_identity == url and (
+                            asset.provenance.origin == "upload" or asset.provenance.provider in {"youtube", "wikimedia_commons"})
+                    if asset.metadata.kind == "video" and same_source:
                         duration = ((asset.metadata.duration_us or 0) + 999_999) // 1_000_000
                         timeout = min(ceiling, max(timeout, duration, self.settings.saved_youtube_job_min_seconds))
         return self._new(connection, job.id, job.kind, now, job_id=job.id, timeout=timeout)

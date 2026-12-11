@@ -722,6 +722,9 @@ def test_failed_import_accepts_original_with_saved_clip_settings(api, media, mon
     assert client.post(path, json={**request, "source_job_id": None}).status_code == 409
     other = client.post("/api/v1/assets/upload", content=png(), headers=raw).json()
     assert client.post(path, json={**request, "replacement_asset_id": other["id"]}).status_code == 409
+    standalone = client.post("/api/v1/assets/clip-source", content=body, headers=raw)
+    assert standalone.status_code == 201
+    assert client.post(path, json={**request, "replacement_asset_id": standalone.json()["id"]}).status_code == 409
     accepted = client.post(path, json=request)
     assert accepted.status_code == 202, accepted.text
     job = accepted.json()
@@ -750,6 +753,36 @@ def test_failed_import_accepts_original_with_saved_clip_settings(api, media, mon
     _, stored = repo.asset_path(asset["id"])
     stored.write_bytes(b"x" * len(body))
     assert by_url(URL)["error"]["code"] == reason
+
+
+def test_device_clip_source_uses_video_import_budgets_and_keeps_file_provenance(api, media, monkeypatch):
+    from app.storage.resource_service import current_execution
+    app, client = api
+    body = (media / "landscape_audio.mp4").read_bytes()
+    monkeypatch.setenv("CLIPR_IMPORT_MAX_BYTES", str(len(body) - 1))
+    monkeypatch.setenv("CLIPR_YOUTUBE_MAX_BYTES", str(len(body)))
+    monkeypatch.setenv("CLIPR_YOUTUBE_DOWNLOAD_TIMEOUT_SECONDS", "45")
+    monkeypatch.setenv("CLIPR_YOUTUBE_VALIDATION_TIMEOUT_SECONDS", "75")
+    get_settings.cache_clear()
+    raw = {"Content-Type": "application/octet-stream"}
+    path = "/api/v1/assets/clip-source"
+    assert client.post("/api/v1/assets/upload", headers=raw, content=body).status_code == 413
+    assert client.post(path, headers=raw, content=body + b"x").status_code == 413
+    assert client.post(path, headers=raw, content=png()).json()["error"]["code"] == "no_video"
+    prepare = AssetService.prepare_import
+    def check_budget(self, *args, **kwargs):
+        assert current_execution().record.timeout_seconds == 120
+        assert kwargs["limits"].timeout_seconds == 75
+        return prepare(self, *args, **kwargs)
+    monkeypatch.setattr(AssetService, "prepare_import", check_budget)
+    result = client.post(path, files={"file": ("original.mp4", body, "video/mp4")})
+    assert result.status_code == 201, result.text
+    asset = result.json()
+    assert asset["provenance"] == {"origin": "upload", "original_name": "original.mp4", "provider": None,
+                                   "source_identity": None, "license": None, "parent_asset_ids": []}
+    assert asset["sha256"] == hashlib.sha256(body).hexdigest()
+    assert client.get(f"/api/v1/assets/{asset['id']}/content").content == body
+    assert list(app.settings.directory("tmp").iterdir()) == []
 
 
 @pytest.mark.parametrize("case", ["match", "no_match", "wrong_hash", "truncated", "redirect", "wrong_duration", "no_audio", "private"])

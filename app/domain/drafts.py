@@ -37,6 +37,8 @@ class ClipDraft(ClipPreferences):
     kind: Literal["clips"] = "clips"
     url: str = Field(default="", max_length=2048)
     source_asset_id: Id | None = Field(default=None, exclude_if=unset)
+    file_mode: Literal["automatic"] | None = Field(default=None, exclude_if=unset,
+        description="Remember the automatic clipping choice when reopening this file draft.")
 
 
 class ClipRequest(ClipPreferences):
@@ -82,3 +84,5 @@ class ProjectCreationRequest(Versioned):
     idempotency_key: str = Field(min_length=1, max_length=128)
     source_job_id: Id | None = Field(default=None, exclude_if=unset)
     replacement_asset_id: Id | None = Field(default=None, exclude_if=unset)
+    file_mode: Literal["automatic"] | None = Field(default=None, exclude_if=unset,
+        description="Find clips automatically in the uploaded video attached to this clip draft.")

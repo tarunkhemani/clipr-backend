@@ -226,6 +226,23 @@ async def upload_asset(request: Request, repo: Repo):
                              limits=upload.limits, started=upload.started)
 
 
+async def receive_clip_source(request, repo, *, source_identity=None):
+    limits = ImportLimits.configured(youtube=True)
+    async with import_slot(request.app, operation="youtube_import"), receive_upload(request, repo.store, limits=limits) as upload:
+        name = upload.filename.replace("\\", "/").rsplit("/", 1)[-1][:255] if upload.filename else None
+        provenance = Provenance(origin="upload", original_name=name, source_identity=source_identity)
+        return await offload(AssetService(repo).import_owned, upload.attempt, upload.path, require_video=True,
+                             provenance=provenance, started=time.monotonic(),
+                             limits=replace(limits, timeout_seconds=get_settings().youtube_validation_timeout_seconds))
+
+
+@router.post("/assets/clip-source", response_model=Asset, status_code=201, tags=["assets"],
+             description="Upload a video for clip extraction using the source-video transfer and validation limits.",
+             openapi_extra=upload_body())
+async def upload_clip_source(request: Request, repo: Repo):
+    return await receive_clip_source(request, repo)
+
+
 @router.post("/jobs/{job_id}/source-upload", response_model=Asset, status_code=201, tags=["jobs"],
              description="Supply the original video for a failed YouTube import. Submit its asset ID with the failed job ID to resume automatic clip selection.",
              openapi_extra=upload_body())
@@ -235,13 +252,7 @@ async def upload_job_source(job_id: Id, request: Request, repo: Repo):
     if (job.kind != "clip_extraction" or job.state != "failed" or not plan or not plan.parameters.get("url")
             or not any(stage.name == "import" and stage.state == "failed" for stage in job.stages)):
         raise StoreError("clip_source_job_mismatch", "Choose a clip job whose YouTube import failed.", 409)
-    limits = ImportLimits.configured(youtube=True)
-    async with import_slot(request.app, operation="youtube_import"), receive_upload(request, repo.store, limits=limits) as upload:
-        name = upload.filename.replace("\\", "/").rsplit("/", 1)[-1][:255] if upload.filename else None
-        provenance = Provenance(origin="upload", original_name=name, source_identity=plan.parameters["url"])
-        return await offload(AssetService(repo).import_owned, upload.attempt, upload.path, require_video=True,
-                             provenance=provenance, started=time.monotonic(),
-                             limits=replace(limits, timeout_seconds=get_settings().youtube_validation_timeout_seconds))
+    return await receive_clip_source(request, repo, source_identity=plan.parameters["url"])
 
 
 class YouTubeImport(Versioned):

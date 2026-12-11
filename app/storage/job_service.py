@@ -96,8 +96,11 @@ class JobService:
             raise StoreError("revision_conflict", "Newer edits exist. Save the current draft before starting processing.", 409,
                 current_revision=workspace.project.current_revision)
         draft = workspace.draft
+        automatic_file = request.file_mode == "automatic"
+        if automatic_file and (draft.kind != "clips" or not draft.source_asset_id):
+            raise StoreError("clip_file_required", "Choose a source video before finding clips from a file.")
         if draft.kind == "clips":
-            workflow, parameters = "clip_extraction", draft.model_dump(exclude={"kind"})
+            workflow, parameters = "clip_extraction", draft.model_dump(exclude={"kind", "file_mode"})
         elif isinstance(draft, TemplateDraft):
             if not draft.background_asset_id:
                 raise StoreError("background_missing", "Upload a background video before creating a short.")
@@ -113,9 +116,15 @@ class JobService:
         if request.source_job_id is not None:
             prior_job = self.repository.get_job(request.source_job_id)
             prior_plan = self.queue.plan_for(prior_job.id)
-            if (workflow != "clip_extraction" or draft.source_asset_id or prior_job.project_id != project_id or prior_job.kind != workflow
-                    or prior_job.state not in {"completed", "partial", "failed"} or prior_plan is None
-                    or prior_plan.parameters.get("url") != canonical_youtube_url(parameters["url"])):
+            if (workflow != "clip_extraction" or prior_job.project_id != project_id or prior_job.kind != workflow
+                    or prior_job.state not in {"completed", "partial", "failed"} or prior_plan is None):
+                raise StoreError("clip_source_job_mismatch", "Use a finished clip job for the same saved video.", 409)
+            if prior_plan.parameters.get("file_mode") == "automatic":
+                if (not draft.source_asset_id or prior_plan.parameters.get("source_asset_id") != draft.source_asset_id
+                        or request.replacement_asset_id):
+                    raise StoreError("clip_source_job_mismatch", "Select the same uploaded video to retry this job.", 409)
+                automatic_file = True
+            elif draft.source_asset_id or prior_plan.parameters.get("url") != canonical_youtube_url(parameters["url"]):
                 raise StoreError("clip_source_job_mismatch", "Use a finished clip job for the same saved video.", 409)
             results = self.queue.results(prior_job.id)
             states = {stage.name: stage.state for stage in prior_job.stages}
@@ -148,11 +157,12 @@ class JobService:
                     retained_selection_job_id = prior_job.id
         return self.submit_creation(workflow, parameters, client_id=client_id, idempotency_key=key,
             project_id=project_id, expected_revision=request.expected_revision, saved_request_hash=request_hash,
-            retained_source=retained_source, retained_analysis=retained_analysis, retained_selection_job_id=retained_selection_job_id)
+            automatic_file=automatic_file, retained_source=retained_source, retained_analysis=retained_analysis,
+            retained_selection_job_id=retained_selection_job_id)
 
     def submit_creation(self, workflow, parameters, *, client_id="local", idempotency_key=None, upload=None,
                         project_id=None, expected_revision=None, saved_request_hash=None, retained_source=None, retained_analysis=None,
-                        retained_selection_job_id=None, arcade_split=False, check_visitor_limit=None):
+                        retained_selection_job_id=None, arcade_split=False, check_visitor_limit=None, automatic_file=False):
         # These adapters preserve the existing three creation forms. Their
         # generated decisions remain checkpoints until the project editor lands.
         parameters = dict(parameters)
@@ -162,7 +172,8 @@ class JobService:
         scope = project_id or "creation"
         assets = AssetService(self.repository)
         source, prepared = None, None
-        manual_source_id = parameters.pop("source_asset_id", None) if workflow == "clip_extraction" else None
+        file_id = parameters.pop("source_asset_id", None) if workflow == "clip_extraction" else None
+        manual_source_id = file_id if not automatic_file else None
         if manual_source_id:
             source = self.repository.get_asset(manual_source_id)
             preferences = ClipPreferences(include_gameplay=parameters.get("include_gameplay"),
@@ -172,7 +183,18 @@ class JobService:
             if preferences.include_captions and source.metadata.has_audio:
                 stages.insert(0, "transcription")
         elif workflow == "clip_extraction":
-            url = canonical_youtube_url(parameters.pop("url"))
+            url = parameters.pop("url", "")
+            source = retained_source
+            if automatic_file:
+                if not file_id:
+                    raise StoreError("clip_file_required", "Choose a source video before finding clips from a file.")
+                source = retained_source or self.repository.get_asset(file_id)
+                if source.id != file_id or source.provenance.origin != "upload":
+                    raise StoreError("clip_source_job_mismatch", "Choose the uploaded video for this project.", 409)
+                # Text left in the URL field is not evidence of this file's origin.
+                source_input = {"file_mode": "automatic", "source_asset_id": file_id}
+            else:
+                source_input = {"url": canonical_youtube_url(url)}
             try:
                 preferences = ClipPreferences.model_validate(parameters)
                 options = preferences.effective_options()
@@ -180,8 +202,7 @@ class JobService:
                 raise StoreError("invalid_clip_preferences", "Choose a minimum clip length at or below the maximum and use the supported limits.") from error
             audience = (preferences.audience or "").strip()
             preferences = preferences.model_copy(update={"audience": audience or None})
-            parameters = {"url": url, **preferences.model_dump()}
-            source = retained_source
+            parameters = {**source_input, **preferences.model_dump()}
             if retained_analysis is not None:
                 parameters["retained_analysis_id"] = retained_analysis.id
             if retained_selection_job_id is not None:
@@ -228,7 +249,7 @@ class JobService:
         elif source is not None:
             source, _ = assets.resolve(source.id)
         if source is not None and source.metadata.kind != "video":
-            message = "Choose a file containing a video stream." if manual_source_id else "Choose a video background."
+            message = "Choose a file containing a video stream." if file_id else "Choose a video background."
             raise StoreError("no_video", message)
         estimate = self.queue.admission.estimate("analysis" if manual_source_id and "transcription" in stages else workflow,
                                                  source_duration_us=source.metadata.duration_us if source else None,

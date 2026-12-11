@@ -266,6 +266,32 @@ def media(tmp_path_factory):
     return directory
 
 
+@pytest.mark.parametrize("automatic", [False, True])
+def test_file_draft_mode_reopens_and_survives_rejected_admission(repo, media, automatic):
+    asset = AssetService(repo).import_source_path(media / "landscape_audio.mp4")
+    service = JobService(repo, settings=replace(get_settings(), local_max_pending_jobs=1))
+    prior = service.submit_creation("clip_extraction", {"source_asset_id": asset.id}, automatic_file=automatic)
+    drafts = DraftService(repo)
+    reconstructed = drafts.get(prior.project_id)
+    assert reconstructed.draft_revision is None and reconstructed.draft.source_asset_id == asset.id
+    assert ("file_mode" in reconstructed.draft.model_dump()) is automatic
+    assert reconstructed.draft.file_mode == ("automatic" if automatic else None)
+    saved = drafts.save(prior.project_id, save_request(prior.revision, draft=reconstructed.draft))
+    creation = ProjectCreationRequest(expected_revision=saved.draft_revision, idempotency_key="file-submit",
+                                      file_mode=saved.draft.file_mode)
+    with pytest.raises(StoreError) as full:
+        service.submit_saved_creation(prior.project_id, creation)
+    assert full.value.code == "jobs_busy"
+    assert DraftService(repo).get(prior.project_id) == saved
+    service.queue.cancel(prior.id)
+    # An older client can still choose manual editing by omitting the submission mode.
+    manual = service.submit_saved_creation(prior.project_id, ProjectCreationRequest(
+        expected_revision=saved.draft_revision, idempotency_key="manual-edit"))
+    plan = service.queue.plan_for(manual.id)
+    assert plan.parameters["manual_source"] and plan.parameters["source_asset_id"] == asset.id
+    assert plan.stages[-1] == "prepare_source" and "file_mode" not in plan.parameters
+
+
 def test_saved_background_survives_restart_submission_and_retention(repo, media):
     from app.storage.retention_service import RetentionService
     asset = AssetService(repo).import_source_path(media / "landscape_audio.mp4")
