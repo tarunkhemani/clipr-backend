@@ -646,6 +646,7 @@ def test_youtube_hls_selection_reserves_audio_and_keeps_the_best_estimated_fit()
     direct = {**large, "protocol": "https", "filesize": 5000}
     info = {"duration": 1, "formats": [sound, known_audio, video, large, direct], "requested_formats": [large, sound]}
     assert source_formats(info, 10_000) == [large, sound]
+    assert source_formats(info, 0) == [large, sound]
     assert source_formats(info, 9_999) == [direct, known_audio]
     assert source_formats(info, 9_999, hls_only=True) == [video, sound]
     assert source_formats(info, 1) is None
@@ -669,6 +670,70 @@ def test_peak_playlist_bandwidth_does_not_downgrade_an_hd_source():
     assert hd["filesize"] <= picture["filesize_approx"] < 950 * mib
     assert source_formats(info, 512 * mib) == [low, sound]
     assert source_formats(info, 3200 * mib) == [ultra, sound]
+
+
+@pytest.mark.parametrize("width,height", [(1920, 1080), (1080, 1920), (1280, 720)])
+def test_full_hd_selects_the_best_allowed_picture_and_sound(width, height):
+    from tools.download_source import source_formats
+
+    sound = {"format_id": "audio", "vcodec": "none", "acodec": "aac", "protocol": "m3u8_native"}
+    picture = {"format_id": "preferred", "width": width, "height": height, "vcodec": "h264",
+               "acodec": "none", "protocol": "m3u8_native"}
+    lower = {**picture, "format_id": "low", "width": 640, "height": 360}
+    excluded = [{**picture, "width": w, "height": h} for w, h in
+                [(3840, 2160), (2160, 3840), (2560, 1080), (1440, 1440), (None, 1080)]]
+    info = {**INFO, "formats": [sound, lower, picture, *excluded], "requested_formats": [excluded[0], sound]}
+    assert source_formats(info, 0, full_hd_only=True) == [picture, sound]
+    assert source_formats(info, 0, hls_only=True, full_hd_only=True) == [picture, sound]
+
+
+def test_only_4k_source_never_starts_a_transfer(environment):
+    import yt_dlp
+    from tools.download_source import perform
+
+    class Only4K(yt_dlp.YoutubeDL):
+        def extract_info(self, url, download):
+            assert download is False
+            picture = {"format_id": "4k", "width": 3840, "height": 2160, "vcodec": "vp9", "acodec": "aac"}
+            return {**INFO, "formats": [picture], "requested_formats": [picture]}
+
+        def process_ie_result(self, info, download):
+            pytest.fail("A 4K-only source reached media transfer")
+
+    with AssetStore().attempt() as attempt:
+        payload = {"url": URL, "output_template": str(attempt.directory / "source.%(ext)s"), "ffmpeg": binary("ffmpeg"),
+                   "limits": asdict(ImportLimits(full_hd_only=True, max_duration_seconds=9000))}
+        with pytest.raises(StoreError) as error:
+            perform(payload, factory=Only4K)
+        assert error.value.code == "youtube_format_unavailable"
+
+
+@pytest.mark.parametrize("size,duration,error", [
+    ("1920x1080", 9000, None), ("1080x1920", 9000, None),
+    ("1920x1080", 9001, "import_too_long"), ("3840x2160", 1, "import_resolution_limit"),
+])
+def test_local_clip_source_boundaries(api, tmp_path, monkeypatch, size, duration, error):
+    monkeypatch.setenv("CLIPR_IMPORT_MAX_DURATION_SECONDS", "9000")
+    monkeypatch.setenv("CLIPR_CLIP_SOURCE_FULL_HD_ONLY", "true")
+    get_settings.cache_clear()
+    limits = ImportLimits.configured(youtube=True)
+    if error == "import_too_long":
+        with pytest.raises(StoreError) as preflight:
+            validate_youtube_metadata({**INFO, "duration": duration}, URL, limits)
+        assert preflight.value.code == error
+    else:
+        validate_youtube_metadata({**INFO, "duration": duration}, URL, limits)
+    source = tmp_path / "boundary.mkv"
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", f"color=s={size}:r=1/{duration}",
+                 "-frames:v", "1", "-c:v", "libx264", "-threads", "1", str(source)])
+    _, client = api
+    reply = client.post("/api/v1/assets/clip-source", content=source.read_bytes(),
+                        headers={"Content-Type": "application/octet-stream"})
+    if error:
+        assert reply.status_code == 413 and reply.json()["error"]["code"] == error
+    else:
+        assert reply.status_code == 201, reply.text
+        assert reply.json()["metadata"]["duration_us"] == duration * 1_000_000
 
 
 def test_enhanced_bitrate_playlist_does_not_borrow_the_regular_tracks_size():
@@ -886,6 +951,8 @@ def test_youtube_import_uses_complete_hls_tracks_when_direct_download_is_forbidd
     from app.media.probe import validate_media
     from app.providers.retry import ProviderError
 
+    monkeypatch.setenv("CLIPR_CLIP_SOURCE_FULL_HD_ONLY", "true")
+    get_settings.cache_clear()
     for track, source in (("video", "narrow_silent.mp4"), ("audio", "audio.m4a")):
         run_process([binary("ffmpeg"), "-v", "error", "-i", str(media / source), "-map", "0:0", "-c", "copy",
                      "-f", "hls", "-hls_time", "0.35", "-hls_playlist_type", "vod", str(tmp_path / f"{track}.m3u8")])
@@ -924,10 +991,12 @@ def test_youtube_import_uses_complete_hls_tracks_when_direct_download_is_forbidd
         base = f"http://127.0.0.1:{server.server_port}"
 
         info = {**INFO, "extractor": "youtube", "webpage_url": URL, "formats": [
-            {"format_id": "direct", "url": base + "/direct.mp4", "ext": "mp4", "height": 1080,
+            {"format_id": "4k", "url": base + "/forbidden-4k.m3u8", "ext": "mp4", "width": 3840,
+             "height": 2160, "protocol": "m3u8_native", "vcodec": "vp9", "acodec": "none"},
+            {"format_id": "direct", "url": base + "/direct.mp4", "ext": "mp4", "width": 1920, "height": 1080,
              "vcodec": "h264", "acodec": "aac"},
             {"format_id": "picture", "url": base + "/video.m3u8", "protocol": "m3u8_native",
-             "ext": "mp4", "height": 400, "vcodec": "h264", "acodec": "none"},
+             "ext": "mp4", "width": 180, "height": 400, "vcodec": "h264", "acodec": "none"},
             {"format_id": "sound", "url": base + "/audio.m3u8", "protocol": "m3u8_native",
              "ext": "m4a", "acodec": "aac", "vcodec": "none"}]}
 
@@ -967,6 +1036,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     assert paths.count(target) == (1 if fault == "none" else 2)
                 assert paths.count("/audio0.ts") == paths.count("/video0.ts") == 1
                 assert paths.count("/direct.mp4") == 1
+                assert "/forbidden-4k.m3u8" not in paths
         finally:
             server.shutdown()
             thread.join(5)
@@ -1121,3 +1191,120 @@ def test_cancelled_parser_waits_for_its_writer_before_cleanup(environment, monke
     asyncio.run(scenario())
     assert finished.is_set()
     assert not list(environment.directory("tmp").iterdir())
+
+
+def test_uncapped_source_imports_long_recording_from_link_and_file(api, tmp_path, monkeypatch):
+    from app.media import youtube
+    from app.storage.job_service import JobService
+    from app.worker.runtime import Worker
+
+    app, client = api
+    source = tmp_path / "long-recording.mkv"
+    # Three real frames with a one-hour display duration each.
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=1/3600",
+                 "-frames:v", "3", "-c:v", "libx264", "-threads", "1", str(source)])
+    duration = probe_media(source).duration_us
+    assert duration > 7_200_000_000
+    raw = {"Content-Type": "application/octet-stream"}
+    endpoint = "/api/v1/assets/clip-source"
+    assert client.post(endpoint, content=source.read_bytes(), headers=raw).json()["error"]["code"] == "import_too_long"
+
+    for key in ("IMPORT_MAX_DURATION_SECONDS", "IMPORT_MAX_BYTES", "YOUTUBE_MAX_BYTES", "JOB_MAX_BYTES", "LOCAL_MAX_STORAGE_BYTES"):
+        monkeypatch.setenv("CLIPR_" + key, "0")
+    get_settings.cache_clear()
+
+    def download(attempt, url, *, limits, started):
+        info = {**INFO, "duration": duration / 1_000_000, "filesize_approx": 3 * 1024**3}
+        validate_youtube_metadata(info, url, limits)
+        path = Path(attempt.path(".mkv"))
+        shutil.copyfile(source, path)
+        return path, info, url
+
+    monkeypatch.setattr(youtube, "download_into", download)
+    repo = app.app.state.repository
+    job = JobService(repo).submit_creation("clip_extraction", {"url": URL})
+    assert Worker(repo).run_once()
+    imported = repo.get_job(job.id).stages[0]
+    assert imported.state == "completed"
+    asset, _ = repo.asset_path(imported.artifact_ids[0])
+    assert asset.provenance.provider == "youtube" and asset.metadata.duration_us == duration
+    uploaded = client.post(endpoint, files={"file": (source.name, source.read_bytes(), "video/x-matroska")})
+    assert uploaded.status_code == 201, uploaded.text
+    assert uploaded.json()["metadata"]["duration_us"] == duration
+    limits = ImportLimits.configured(youtube=True)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=limits.disk_reserve_bytes - 1))
+    with pytest.raises(StoreError) as full:
+        limits.check_disk(tmp_path)
+    assert full.value.code == "import_disk_full"
+
+
+def test_long_youtube_project_renders_a_captioned_clip_after_two_hours(api, tmp_path, monkeypatch):
+    from app.media.probe import validate_media
+    from app.providers.speech import ProviderResponse
+    from app.worker.runtime import Worker
+    from test_dialogue_ranking import saved_job
+    from test_speech import FakeProvider
+    from test_worker import finish
+
+    app, client = api
+    for key in ("IMPORT_MAX_BYTES", "YOUTUBE_MAX_BYTES", "JOB_MAX_BYTES", "LOCAL_MAX_STORAGE_BYTES"):
+        monkeypatch.setenv("CLIPR_" + key, "0")
+    monkeypatch.setenv("CLIPR_IMPORT_MAX_DURATION_SECONDS", "9000")
+    monkeypatch.setenv("CLIPR_CLIP_SOURCE_FULL_HD_ONLY", "true")
+    monkeypatch.setenv("CLIPR_SINGLE_PASS_CLIPS", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr(app, "settings", get_settings())
+    source = tmp_path / "long-video.mkv"
+    duration = 7_709
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=c=navy:s=160x90:r=1",
+                 "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", str(duration), "-c:v", "libx264",
+                 "-threads", "1", "-g", "4", "-c:a", "flac", str(source)], timeout=120)
+
+    def download(attempt, url, *, limits, started):
+        assert url == URL
+        info = {**INFO, "duration": duration}
+        validate_youtube_metadata(info, url, limits)
+        path = Path(attempt.path(".mkv"))
+        shutil.copyfile(source, path)
+        return path, info, url
+
+    monkeypatch.setattr("app.media.youtube.download_into", download)
+    late_start, late_end = 7_520, 7_527
+    line = "That last decision changed the result."
+    speech = FakeProvider()
+
+    def transcribe(audio):
+        start = late_start - audio.source_start_us / 1_000_000
+        end = late_end - audio.source_start_us / 1_000_000
+        segments = [{"start": start, "end": end, "text": line}] if 0 <= start < end <= audio.duration_us / 1_000_000 else []
+        return ProviderResponse(json.dumps({"language": "en", "text": line if segments else "", "segments": segments}).encode())
+
+    monkeypatch.setattr(speech, "transcribe", transcribe)
+    monkeypatch.setattr("app.storage.speech_service.GroqTranscriptionProvider", lambda: speech)
+
+    def choose(contents, **kwargs):
+        passage, = json.loads(contents.split("\nPassages:\n", 1)[1])
+        row, = passage["lines"]
+        assert row[2] == line
+        return SimpleNamespace(text=json.dumps([{"start_line": row[0], "end_line": row[0], "title": "The last decision",
+            "why_viral": "The speaker explains the result.", "content_type": "fact", "viral_score": 8}]))
+
+    monkeypatch.setattr("analyzer.generate_text", choose)
+    created = saved_job(client, min_duration_seconds=4, max_duration_seconds=12, max_clips=1,
+                        include_gameplay=False, include_captions=True)
+    repository = app.app.state.repository
+    job = finish(Worker(repository), created["id"])
+    assert job.state == "completed", job.errors
+    status = client.get(f"/status/{job.id}").json()
+    original = repository.get_asset(status["source_asset_id"])
+    assert original.provenance.provider == "youtube" and original.metadata.duration_us == duration * 1_000_000
+    clip, = status["clips"]
+    asset = repository.get_asset(clip["asset_id"])
+    response = client.get(clip["download_url"])
+    assert response.status_code == 200 and hashlib.sha256(response.content).hexdigest() == asset.sha256
+    output = tmp_path / "late-clip.mp4"
+    output.write_bytes(response.content)
+    assert abs(validate_media(output, required=("video", "audio")).duration - (late_end - late_start)) < .1
+    recipe = client.get(f"/api/v1/jobs/{job.id}/outputs/{asset.id}/playback?revision={job.revision}").json()
+    assert recipe["sequence"]["audio"][0]["source"] == {"start_us": late_start * 1_000_000, "end_us": late_end * 1_000_000}
+    assert [group["text"] for group in recipe["captions"]["groups"]] == [line]

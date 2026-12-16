@@ -4,6 +4,7 @@ from pathlib import Path
 from app.domain.base import new_id, utc_now
 from app.domain.export import ExportSpec
 from app.domain.hashing import digest
+from app.domain.output_transform import OutputClock, retime_captions
 from app.domain.preview import PreviewRequest
 from app.domain.records import CaptionSidecars, Export, MediaMetadata, Provenance
 from app.media.ass_captions import render_srt
@@ -102,7 +103,10 @@ class PreviewService:
 
         request, sequence, final, spec, paths, images, captions, warnings, preset, input_hash = self.prepare(project_id, request, kind=kind)
         record_export = record_export or self.repository.record_export
-        with_sidecars = bool(kind == "export" and (sequence.reviewed_cut or sequence.captured_clip) and captions and captions.groups)
+        rates = self.repository.output_rates(project_id, request.revision, sequence.id)
+        clock = OutputClock(spec, rates.clip_rate)
+        sidecar_track = retime_captions(captions, clock) if kind == "export" and (sequence.reviewed_cut or sequence.captured_clip) else None
+        with_sidecars = sidecar_track is not None
         cache_options = dict(kind=kind, with_sidecars=with_sidecars, record_export=record_export)
         cached = self._cached(project_id, request, input_hash, **cache_options)
         if cached is not None:
@@ -114,8 +118,9 @@ class PreviewService:
             with self.store.attempt() as attempt:
                 temporary = attempt.path(".mp4")
                 options = captured_render_options(self.repository, sequence)
+                options.update(clip_rate=rates.clip_rate, gameplay_rate=rates.gameplay_rate)
                 if report_progress is not None:
-                    options["progress"] = _render_progress(report_progress, spec.frame_count)
+                    options["progress"] = _render_progress(report_progress, clock.frame_count)
                 if with_sidecars:
                     ass_path = Path(attempt.path(".ass"))
                     options["capture_ass"] = ass_path.write_bytes
@@ -129,7 +134,7 @@ class PreviewService:
                     self._publish(attempt, temporary, asset, paths, published)
                     if with_sidecars:
                         srt_path = Path(attempt.path(".srt"))
-                        srt_path.write_bytes(render_srt(captions).encode("utf-8"))
+                        srt_path.write_bytes(render_srt(sidecar_track).encode("utf-8"))
                         for path, subtitle_type in ((ass_path, "text/x-ssa"), (srt_path, "application/x-subrip")):
                             format_name = path.suffix[1:]
                             subtitle = self.assets._record(path, MediaMetadata(kind="data", format_name=format_name),

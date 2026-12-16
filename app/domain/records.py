@@ -105,6 +105,7 @@ class ProjectRevision(Versioned):
 class RevisionSave(Versioned):
     expected_revision: PositiveInt
     snapshot: EditSnapshot
+    restore_from_revision: PositiveInt | None = None
 
 
 class ProjectUpdate(Versioned):

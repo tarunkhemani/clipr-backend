@@ -33,9 +33,9 @@ REJECTABLE = {"asset_missing", "asset_expired", "asset_changed", "cache_record_c
 
 
 class CacheService:
-    def __init__(self, repository):
+    def __init__(self, repository, *, assets=None):
         self.repository, self.engine = repository, repository.engine
-        self.assets = AssetService(repository)
+        self.assets = assets if assets is not None else AssetService(repository)
 
     def _load(self, kind, record_id, connection=None):
         table = TABLES[kind]

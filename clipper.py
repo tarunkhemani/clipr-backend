@@ -83,6 +83,8 @@ def process_all_clips(video_path: str, clips_data: list, segments: list, output_
 def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: str, unique_id: str,
                add_captions: bool = True, *, clip_numbers=None, layouts=None, fit_caption_band=True,
                fill_frame=True, arcade_loop="bundled"):
+    from app.media.export import EXPORT_VALIDATOR_VERSION
+    from app.media.render_capture import relocated_render, render_validation
     from app.storage.resource_service import check_execution
     # A job passes its captured identity or None for a clip-only render.
     if arcade_loop == "bundled":
@@ -131,11 +133,11 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                     extract_clip(video_path, start, end, rendered, vertical=True, captions=track, **framing_options)
                 else:
                     extract_clip(video_path, start, end, rendered, vertical=True, **framing_options)
-                store.publish(attempt, rendered, final_path,
-                              validate=lambda p: validate_media(p, required=required), inputs=(video_path,))
+                checked = render_validation(rendered, EXPORT_VALIDATOR_VERSION, required=required)
+                validate = checked.verify if checked else lambda path: validate_media(path, required=required)
+                store.publish(attempt, rendered, final_path, validate=validate, inputs=(video_path,))
             duration = (clip["end_us"] - clip["start_us"]) / 1_000_000 if "recommendation" in clip else end - start
-            from app.media.render_capture import relocated_render
-            relocated_render(rendered, final_path)
+            relocated_render(rendered, final_path, keep_validation=checked is not None)
             result = {**item, "duration": duration, "output_path": final_path,
                       "filename": os.path.basename(final_path), "status": "success"}
         except Exception as error:

@@ -10,7 +10,7 @@ from app.domain.speech import Language, text_key
 from app.domain.timeline import Interval, Transcript, Word
 from app.media.errors import MediaError
 
-NORMALIZER_VERSION = "speech-normalizer-v9"
+NORMALIZER_VERSION = "speech-normalizer-v10"
 
 # Whisper reports English language names, whereas the shared contract uses codes.
 LANGUAGES = dict(pair.split(":") for pair in (
@@ -26,6 +26,8 @@ LANGUAGES = dict(pair.split(":") for pair in (
     "myanmar:my tibetan:bo tagalog:tl malagasy:mg assamese:as tatar:tt hawaiian:haw lingala:ln hausa:ha "
     "bashkir:ba javanese:jw sundanese:su cantonese:yue"
 ).split())
+# Groq can emit the ISO 639 language name instead of Whisper's "Greek".
+LANGUAGES["modern greek (1453-)"] = "el"
 
 
 class ProviderModel(BaseModel):
@@ -190,11 +192,22 @@ def normalize_response(body: bytes, *, analysis_id: Id, source_asset_id: Id, raw
         try:
             word_intervals = intervals(words, source_start_us, duration_us)
         except MediaError as error:
-            if not segment_intervals or not (error.code == "transcription_order" or (tail_gap and error.code == "transcription_bounds")):
+            if not segment_intervals:
+                raise
+            if error.code == "transcription_order":
+                warnings.append("Word timestamps are out of order. Using segment timing without word highlighting.")
+            elif error.code == "transcription_bounds":
+                if tail_gap is None:
+                    # Groq's word alignment can extend its final word beyond the
+                    # request even when its separate phrase track stays in bounds.
+                    last = words[-1]
+                    if not Decimal(str(last.start)) * 1_000_000 < duration_us < Decimal(str(last.end)) * 1_000_000:
+                        raise
+                    intervals(words[:-1], source_start_us, duration_us)
+                warnings.append("Word timestamps exceed the audio duration. Using measured segment timing.")
+            else:
                 raise
             words, word_intervals = [], []
-            warnings.append("Word timestamps are out of order. Using segment timing without word highlighting." if error.code == "transcription_order"
-                            else "Word timestamps exceed the audio duration. Using measured segment timing.")
         conflicts = []
         text = result.text.strip()
         if breaks or tail_gap:

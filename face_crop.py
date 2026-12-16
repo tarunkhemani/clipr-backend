@@ -1,4 +1,5 @@
 from app.media.probe import binary as media_binary
+from contextlib import closing
 import cv2
 import subprocess
 import os
@@ -20,13 +21,6 @@ def get_video_dimensions(video_path: str) -> tuple:
     from app.media.probe import probe_media
     stream = probe_media(video_path, required=("video",)).video
     return stream.width, stream.height
-
-
-def extract_frame(video_path: str, timestamp: float, output_path: str) -> bool:
-    from app.media.captions import seconds_us
-    from app.media.frames import extract_source_frame
-    extract_source_frame(video_path, seconds_us(timestamp), output_path)
-    return True
 
 
 def detect_all_faces(frame_path: str) -> list:
@@ -214,11 +208,13 @@ def portrait_group_center(faces, aperture_width):
     return (left + right) / 2 if right - left <= aperture_width * .6 else None
 
 
-def analyze_face_positions(video_path: str, clip_duration: float, source_start_us: int = 0, aperture_width=None) -> dict:
+def analyze_face_positions(video_path: str, clip_duration: float, source_start_us: int = 0, aperture_width=None,
+                           *, metadata=None) -> dict:
     """
     Samples frames every 2s, detects all faces, computes smooth crop positions.
     """
-    from app.media.assets import AssetStore
+    from app.media.captions import seconds_us
+    from app.media.frames import iter_source_frames
 
     # Sample every 2 seconds
     sample_times = []
@@ -236,24 +232,26 @@ def analyze_face_positions(video_path: str, clip_duration: float, source_start_u
     detections = []
     uncertain_samples = 0
 
-    for i, timestamp in enumerate(sample_times):
-        with AssetStore().attempt() as attempt:
-            frame_path = attempt.path(".png")
+    source_times = [seconds_us(source_start_us / 1_000_000 + time) for time in sample_times]
+    with closing(iter_source_frames(video_path, source_times, metadata=metadata)) as frames:
+        for timestamp, frame_path in zip(sample_times, frames, strict=True):
+            if frame_path is None:
+                log_event("face_sample_failed", cause="MediaError", outcome="failed")
+                continue
             try:
-                if extract_frame(video_path, source_start_us / 1_000_000 + timestamp, frame_path):
-                    faces       = detect_all_faces(frame_path)
-                    if aperture_width is not None:
-                        crop_center = portrait_group_center(faces, aperture_width)
-                    else:
-                        crop_center = get_frame_crop_center(faces)
-                    if aperture_width is None and faces and (len(faces) != 1 or faces[0].get("kind", "face") != "face"):
-                        uncertain_samples += 1
-                    if crop_center is not None:
-                        detections.append({
-                            "time":        timestamp,
-                            "cx_fraction": crop_center,
-                            "face_count":  len(faces),
-                        })
+                faces = detect_all_faces(frame_path)
+                if aperture_width is not None:
+                    crop_center = portrait_group_center(faces, aperture_width)
+                else:
+                    crop_center = get_frame_crop_center(faces)
+                if aperture_width is None and faces and (len(faces) != 1 or faces[0].get("kind", "face") != "face"):
+                    uncertain_samples += 1
+                if crop_center is not None:
+                    detections.append({
+                        "time":        timestamp,
+                        "cx_fraction": crop_center,
+                        "face_count":  len(faces),
+                    })
             except Exception as e:
                 log_event("face_sample_failed", cause=type(e).__name__, outcome="failed")
 
@@ -390,10 +388,8 @@ def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float,
         if framing == "auto_fill":
             mode = "fill"
         if geometry.scaled_width > picture.width:
-            if framing == "auto_fill":
-                face_data = analyze_face_positions(video_path, duration, start_us, picture.width / geometry.scaled_width)
-            else:
-                face_data = analyze_face_positions(video_path, duration, start_us)
+            aperture = picture.width / geometry.scaled_width if framing == "auto_fill" else None
+            face_data = analyze_face_positions(video_path, duration, start_us, aperture, metadata=metadata)
             rate = face_data.get("detection_rate", 0)
             if isinstance(rate, (int, float)) and math.isfinite(rate) and 0.5 <= rate <= 1:
                 if face_data.get("mode") == "dynamic" and face_data.get("detections"):

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -413,6 +414,141 @@ def test_empty_render_is_failed_and_partial_outputs_keep_all_item_errors(repo, m
         data={"clips": [{"asset_id": source.id}], "failures": [{"clip_number": 2, "error": error}]})), partial_job.id)
     assert result.state == "partial" and result.errors[0].code == "clip_failed"
     assert creation_status(queue, result)["failures"][0]["clip_number"] == 2
+
+
+def change_file_without_changing_size_or_mtime(path):
+    original = path.stat()
+    with path.open("r+b") as output:
+        byte = output.read(1)
+        output.seek(0)
+        output.write(bytes([byte[0] ^ 255]))
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert path.stat().st_size == original.st_size and path.stat().st_mtime_ns == original.st_mtime_ns
+
+
+@pytest.mark.parametrize("fault", ["none", "silent", "wrong_streams", "interrupted_validation", "changed_during_validation",
+                                  "temporary_changed", "temporary_missing", "final_changed", "final_missing", "cancel"])
+def test_automatic_clip_reuses_only_completed_validation_for_unchanged_bytes(repo, media, monkeypatch, fault):
+    import clipper
+    from app.media import export, probe
+    from app.media.render_capture import capture_renders
+    from app.worker.workflows import clip_results
+
+    original = AssetService(repo).import_source_path(media / (
+        "narrow_silent.mp4" if fault == "silent" else "landscape_audio.mp4"))
+    project = repo.create_project(ProjectCreate(name="Clip publication fixture"))
+    revision = repo.save(project.id, 1, EditSnapshot(asset_ids=[original.id]))
+    queue = JobQueue(repo)
+    job = queue.submit(JobRequest(project_id=project.id, revision=revision.revision, kind="clip_extraction",
+                                  idempotency_key="publication"),
+                       WorkPlan(workflow="clip_extraction", stages=["render"]))
+    source = repo.asset_path(original.id)[1]
+    directory = repo.store.root / "clips" / job.id
+    decodes, count_frames = [], []
+    decode, count, extract = probe.run_process, export.run_process, clipper.extract_clip
+    validate_export = export.validate_export
+
+    def observe_decode(args, **kwargs):
+        if args[-3:] == ["-f", "null", "-"]:
+            decodes.append(args)
+        return decode(args, **kwargs)
+
+    def observe_count(args, **kwargs):
+        if "-count_frames" in args:
+            count_frames.append(args)
+        return count(args, **kwargs)
+
+    def verify_export(*args):
+        validate_export(*args)
+        if fault == "interrupted_validation":
+            raise MediaError("validation_interrupted", "Fixture interrupted export checks.", stage="validation")
+        if fault == "changed_during_validation":
+            change_file_without_changing_size_or_mtime(args[0])
+
+    def alter(path):
+        if fault.endswith("_changed"):
+            change_file_without_changing_size_or_mtime(path)
+        else:
+            path.unlink()
+
+    def after_validation(*args, **kwargs):
+        if fault == "wrong_streams":
+            args = (str(media / "narrow_silent.mp4"), *args[1:])
+        path = extract(*args, **kwargs)
+        if fault.startswith("temporary_"):
+            alter(Path(path))
+        elif fault == "cancel":
+            queue.cancel(job.id)
+        return path
+
+    def render(context):
+        with capture_renders(clip_validation=True) as records:
+            context.render_recipes = records
+            item, = clipper.iter_clips(str(source), [{"start_time": 0, "end_time": .6,
+                "selection_method": "model_transcript"}], [], str(directory), job.id,
+                False, fill_frame=False, arcade_loop=None)
+            if fault.startswith("final_"):
+                alter(Path(item["output_path"]))
+            return clip_results(context, [item])
+
+    monkeypatch.setattr(probe, "run_process", observe_decode)
+    monkeypatch.setattr(export, "run_process", observe_count)
+    monkeypatch.setattr(export, "validate_export", verify_export)
+    monkeypatch.setattr(clipper, "extract_clip", after_validation)
+    assert Worker(repo, handler=render).run_once()
+    job = repo.get_job(job.id)
+    assert len(decodes) == len(count_frames) == 1
+    if fault in {"none", "silent"}:
+        assert job.state == "completed"
+        asset, path = AssetService(repo).resolve(repo.resolve_alias("clip", job.id, 1))
+        assert asset.metadata.has_audio == (fault == "none")
+        assert asset.metadata.duration_us == 600_000 and sha256_file(path) == asset.sha256
+    else:
+        assert job.state == ("cancelled" if fault == "cancel" else "failed") and not job.artifact_ids
+        with pytest.raises(StoreError) as rejected:
+            repo.resolve_alias("clip", job.id, 1)
+        assert rejected.value.code == "asset_missing"
+        if fault != "cancel":
+            failure, = queue.results(job.id)["render"].data["failures"]
+            expected = {"temporary_missing": "media_missing", "final_missing": "asset_missing",
+                        "interrupted_validation": "validation_interrupted", "wrong_streams": "no_audio"}
+            assert failure["error"]["code"] == expected.get(fault, "asset_changed")
+        if not fault.startswith("final_"):
+            assert not list(directory.glob("*.mp4"))
+    assert not list((repo.store.root / "tmp").iterdir())
+
+
+@pytest.mark.parametrize("fault", ["same_size", "missing"])
+def test_checkpoint_hash_reuse_is_local_to_one_verification(repo, media, monkeypatch, fault):
+    from app.storage import asset_service
+
+    project_id, revision, source = saved(repo, media)
+    queue = JobQueue(repo)
+    job = queue.submit(JobRequest(project_id=project_id, revision=revision.revision,
+        kind="analysis", idempotency_key="checkpoint-hashes"),
+        WorkPlan(workflow="analysis", stages=["one", "two", "three"]))
+    worker = Worker(repo, handler=lambda _: StageOutput(artifact_ids=[source.id]))
+    assert worker.run_once() and worker.run_once()
+    claim = queue.claim(new_id())
+    assert claim.job.id == job.id and claim.stage == "three"
+    path = repo.asset_path(source.id)[1]
+    reads = []
+
+    def observe(file):
+        reads.append(file)
+        return sha256_file(file)
+
+    monkeypatch.setattr(asset_service, "sha256_file", observe)
+    queue.validate_results(claim)
+    assert reads == [path]  # Project revision and both completed stages refer to it.
+    if fault == "same_size":
+        change_file_without_changing_size_or_mtime(path)
+    else:
+        path.unlink()
+    with pytest.raises(StoreError) as rejected:
+        queue.validate_results(claim)
+    assert rejected.value.code == ("asset_changed" if fault == "same_size" else "asset_missing")
+    assert len(reads) == (2 if fault == "same_size" else 1)
 
 
 def test_failed_intermediate_stage_cannot_claim_narration_as_a_finished_video(repo, media):

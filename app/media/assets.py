@@ -1,5 +1,6 @@
 """Generated temporary paths, contained storage and validated atomic publication."""
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,11 @@ from app.core.settings import get_settings
 from app.media.errors import MediaError
 
 _publish_lock = threading.Lock()
+
+
+def sha256_file(path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def safe_id(value: str) -> str:
@@ -143,15 +149,28 @@ class Attempt:
 
 
 @contextmanager
-def staged_output(output_path, *, inputs=(), required=("video",), image=False, cancel=None, validate=None):
+def staged_output(output_path, *, inputs=(), required=("video",), image=False, cancel=None, validate=None,
+                  validation_version=None):
     from app.media.probe import validate_media, validate_image
     store = AssetStore()
     destination = store.output(output_path, inputs=inputs)
     with store.attempt() as attempt:
         temporary = attempt.path(destination.suffix.lower())
         yield temporary
+        checked = None
+
         def validator(path):
+            nonlocal checked
+            before = sha256_file(path) if validation_version else None
             metadata = validate_image(path) if image else validate_media(path, required=required)
             if validate is not None:
                 validate(path, metadata)
-        store.publish(attempt, temporary, destination, validate=validator, inputs=inputs, cancel=cancel)
+            if before is not None:
+                from app.media.render_capture import RenderValidation
+                checked = RenderValidation(validation_version, required, before, metadata)
+                checked.verify(path)
+
+        published = store.publish(attempt, temporary, destination, validate=validator, inputs=inputs, cancel=cancel)
+        if checked is not None:
+            from app.media.render_capture import record_validation
+            record_validation(published, checked)

@@ -209,7 +209,7 @@ def get_revision(project_id: Id, revision: int, repo: Repo):
 @router.post("/projects/{project_id}/revisions", response_model=ProjectRevision, status_code=201, tags=["revisions"],
              description="Save a complete edit snapshot against expected_revision. 409 preserves both saved edits and the unsaved client snapshot; reload/merge before retrying.")
 def save_revision(project_id: Id, body: RevisionSave, repo: Repo):
-    return repo.save(project_id, body.expected_revision, body.snapshot)
+    return repo.save(project_id, body.expected_revision, body.snapshot, restore_from_revision=body.restore_from_revision)
 
 
 @router.post("/projects/{project_id}/assets", response_model=ProjectRevision, status_code=201, tags=["assets"])

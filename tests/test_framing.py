@@ -136,6 +136,22 @@ def test_manual_zoom_and_changing_rectangular_aspect_keep_position_and_square_pi
         assert abs((x.max() - x.min()) - (y.max() - y.min())) <= 3
 
 
+@pytest.mark.parametrize("resize", [False, True])
+def test_accelerated_framing_samples_keys_on_the_original_clock(environment, media, resize):
+    aid = new_id()
+    span = Interval(start_us=0, end_us=3_000_000)
+    crop = [CropKeyframe(time_us=600_000, x=.1, y=.1, width=.2, height=.4),
+            CropKeyframe(time_us=1_600_000, x=.4, y=.3, width=.5 if resize else .2, height=.6 if resize else .4)]
+    sequence = Sequence(id=new_id(), width=96, height=160, duration_us=span.end_us, items=[
+        SequenceItem(id=new_id(), asset_id=aid, source=span, timeline=span, framing="manual", crop=crop)])
+    paths = {aid: str(media / "coordinates.mp4")}
+    spec = ExportSpec.from_sequence(sequence, preset="ultrafast", crf=0)
+    normal, faster = output(environment, "normal.mp4"), output(environment, "faster.mp4")
+    render_sequence(sequence, paths, normal, spec=spec)
+    render_sequence(sequence, paths, faster, spec=spec, clip_rate="2/1")
+    assert np.array_equal(rgb(faster), rgb(normal)[::2])
+
+
 def test_manual_keyframe_clock_includes_fractional_first_frame_after_ntsc_cut(environment, media):
     aid = new_id()
     rate = Rational(numerator=30000, denominator=1001)
@@ -175,13 +191,39 @@ def test_legacy_dynamic_crop_holds_opening_position_until_first_detection(enviro
     assert frames[0, 80, 48, 0] < 65 and frames[60, 80, 48, 0] > 170
 
 
+@pytest.mark.parametrize("framing", ["fixed fill", "moving fill", "manual pan"])
+def test_odd_crop_offsets_keep_high_depth_chroma_intact(environment, tmp_path, framing):
+    source = tmp_path / "chroma.mkv"
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i",
+                 "nullsrc=s=160x90:r=30,format=yuv420p10le,geq=lum=600:cb='if(lt(X,25),512,400)':"
+                 "cr='if(lt(X,25),512,640)'", "-frames:v", "6", "-c:v", "ffv1", "-threads", "1", str(source)])
+    assert probe_media(source).video.pixel_format == "yuv420p10le"
+    spec = ExportSpec(width=80, height=90, duration_us=200_000, preset="ultrafast", crf=0)
+    target = output(environment)
+    if framing == "manual pan":
+        # Both axes cross odd offsets, with an odd-sized crop rectangle.
+        crop = [CropKeyframe(time_us=time, x=x / 160, y=y / 90, width=81 / 160, height=83 / 90)
+                for time, x, y in ((0, 7, 3), (166_667, 12, 6))]
+        render_source(str(source), target, spec, crop=crop)
+    else:
+        render_source(str(source), target, spec, fit="fill", crop_x="7" if framing == "fixed fill" else "6+n")
+
+    frames = rgb(target).astype(int)
+    assert frames.shape == (6, 90, 80, 3)
+    neutral = frames[:, 35:55, 12:28]
+    assert np.ptp(neutral, axis=-1).max() <= 3
+    warm = frames[:, 35:55, 60:72]
+    assert (warm[..., 0] - warm[..., 1]).min() >= 35
+    assert (warm[..., 0] - warm[..., 2]).min() >= 60
+
+
 @pytest.mark.parametrize("data", [{"mode": "fit", "detection_rate": 0},
                                  {"mode": "center", "detection_rate": .2},
                                  {"mode": "static", "detection_rate": .1, "median_cx": .8},
                                  {"mode": "static", "detection_rate": .9, "median_cx": float("nan")}])
 def test_uncertain_face_analysis_preserves_all_source_corners(environment, media, monkeypatch, data):
     import face_crop
-    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args: data)
+    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args, **kwargs: data)
     target = output(environment)
     face_crop.smart_crop_to_vertical(str(media / "source.mp4"), target, 0, .2,
                                     spec=ExportSpec(width=96, height=160, duration_us=200000, preset="ultrafast"))
@@ -194,7 +236,9 @@ def test_uncertain_face_analysis_preserves_all_source_corners(environment, media
                                     [{"cx_fraction": .2, "size_fraction": .1}, {"cx_fraction": .8, "size_fraction": .1}]])
 def test_face_analysis_uses_whole_frame_for_missing_body_only_and_multiple_subjects(environment, monkeypatch, faces):
     import face_crop
-    monkeypatch.setattr(face_crop, "extract_frame", lambda *args: True)
+    from app.media import frames
+    monkeypatch.setattr(frames, "iter_source_frames",
+                        lambda path, times, **kwargs: ("frame.png" for _ in times))
     monkeypatch.setattr(face_crop, "detect_all_faces", lambda *args: faces)
     result = face_crop.analyze_face_positions("unused.mp4", 6)
     assert result["mode"] == "fit" and result["reason"]
@@ -202,11 +246,13 @@ def test_face_analysis_uses_whole_frame_for_missing_body_only_and_multiple_subje
 
 def test_portrait_crop_follows_foreground_faces_across_a_crowd_sample(environment, monkeypatch):
     import face_crop
+    from app.media import frames
     def face(x, size):
         return {"kind": "face", "cx_fraction": x, "size_fraction": size}
     samples = iter(([face(.2, .12), face(.8, .01)], [face(.2, .1), face(.8, .1)],
                     [face(.7, .12), face(.75, .08)], [face(.75, .12)]))
-    monkeypatch.setattr(face_crop, "extract_frame", lambda *args: True)
+    monkeypatch.setattr(frames, "iter_source_frames",
+                        lambda path, times, **kwargs: ("frame.png" for _ in times))
     monkeypatch.setattr(face_crop, "detect_all_faces", lambda path: next(samples))
     tracked = face_crop.analyze_face_positions("unused.mp4", 8, 0, .32)
     assert tracked["mode"] == "dynamic" and tracked["detection_rate"] == .75
@@ -231,7 +277,7 @@ def test_generated_cut_fills_its_panel_and_uses_source_face_coordinates(environm
     from app.media.render_capture import capture_renders, path_key
 
     face = {"mode": "fit"} if center is None else {"mode": "static", "median_cx": center, "detection_rate": 1}
-    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args: face)
+    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args, **kwargs: face)
     spec = ExportSpec(width=96, height=160, duration_us=200000, preset="ultrafast")
     extract = clipper.extract_clip
     monkeypatch.setattr(clipper, "extract_clip", lambda *args, **kwargs: extract(*args, **kwargs, spec=spec))
@@ -252,7 +298,7 @@ def test_generated_cut_fills_its_panel_and_uses_source_face_coordinates(environm
 
 def test_narrow_auto_source_is_preserved_without_vertical_tracking(environment, media, monkeypatch):
     import face_crop
-    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args: {
+    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args, **kwargs: {
         "mode": "static", "median_cx": .5, "detection_rate": 1})
     target = output(environment)
     face_crop.smart_crop_to_vertical(str(media / "narrow.mp4"), target, 0, .2,
@@ -263,7 +309,8 @@ def test_narrow_auto_source_is_preserved_without_vertical_tracking(environment, 
         assert np.any(np.max(np.abs(frame.astype(int) - color), axis=2) < 30)
 
 
-def test_caption_occurrences_coarse_phrases_and_protected_area_survive_manual_render(environment, media):
+@pytest.mark.parametrize("clip_rate", ["1/1", "3/2"])
+def test_caption_occurrences_coarse_phrases_and_protected_area_survive_manual_render(environment, media, clip_rate):
     from app.domain.captions import ProtectedArea
     from app.domain.timeline import CaptionStyle
     from app.media.captions import track_from_entries
@@ -276,21 +323,25 @@ def test_caption_occurrences_coarse_phrases_and_protected_area_survive_manual_re
     before = track.model_dump()
     spec = ExportSpec(width=216, height=384, duration_us=1000000, preset="ultrafast")
     target = output(environment)
-    render_source(str(media / "source.mp4"), target, spec, captions=track,
-                  crop=[CropKeyframe(time_us=100003, x=0, y=.5, width=.5, height=.5)])
+    aid = new_id()
+    span = Interval(start_us=0, end_us=spec.duration_us)
+    sequence = Sequence(id=new_id(), width=spec.width, height=spec.height, duration_us=span.end_us, items=[
+        SequenceItem(id=new_id(), asset_id=aid, source=span, timeline=span, framing="manual",
+                     crop=[CropKeyframe(time_us=100003, x=0, y=.5, width=.5, height=.5)])])
+    render_sequence(sequence, {aid: str(media / "source.mp4")}, target, spec=spec, captions=track, clip_rate=clip_rate)
     frames = rgb(target)
     assert track.model_dump() == before
     assert [w.id for g in track.groups for w in g.words] == ["1" * 32, "2" * 32]
     assert not track.groups[-1].words and track.groups[-1].text == "Keep it whole."
     assert frames[:, 277:].max() < 15
     centers = []
-    for index in (4, 13):
+    for index in ((4, 13) if clip_rate == "1/1" else (3, 9)):
         frame = frames[index]
         yellow = (frame[:, :, 0] > 170) & (frame[:, :, 1] > 150) & (frame[:, :, 2] < 80)
         assert yellow.sum() >= 5
         centers.append(np.nonzero(yellow)[1].mean())
     assert centers[0] < centers[1]  # Same spelling, distinct occurrence positions.
-    for index in (0, 10, 23):
+    for index in ((0, 10, 23) if clip_rate == "1/1" else (0, 7, 16)):
         frame = frames[index]
         yellow = (frame[:, :, 0] > 170) & (frame[:, :, 1] > 150) & (frame[:, :, 2] < 80)
         assert not yellow.any()  # Leading silence, pause and explicit coarse phrase.

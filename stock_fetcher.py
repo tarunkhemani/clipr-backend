@@ -134,7 +134,7 @@ def download_video(url: str, output_path: str) -> bool:
                 with requests.get(url, stream=True, timeout=transport_timeout(30)) as response:
                     receipt.status(response.status_code)
                     response.raise_for_status()
-                    response_file(response, temporary, maximum=get_settings().import_max_bytes, started=started, seconds=30)
+                    response_file(response, temporary, maximum=get_settings().import_max_bytes or float("inf"), started=started, seconds=30)
             return True
         return request_with_retry(download, "stock-download", "media", stage="scene_assets")
     except (StoreError, ProviderError):

@@ -45,7 +45,7 @@ def generate_ai_image(description: str, output_path: str,
                 with requests.get(url, stream=True, timeout=transport_timeout(90)) as resp:
                     receipt.status(resp.status_code)
                     resp.raise_for_status()
-                    response_file(resp, temporary, maximum=min(get_settings().import_max_bytes, 32 * 1024 * 1024),
+                    response_file(resp, temporary, maximum=min(get_settings().import_max_bytes or float("inf"), 32 * 1024 * 1024),
                                   started=started, seconds=90)
             return True
         return request_with_retry(generate, "pollinations", get_settings().image_model, stage="scene_assets",

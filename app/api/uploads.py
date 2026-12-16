@@ -167,13 +167,13 @@ async def receive_upload(request, store, *, file_field="file", fields=(), limits
     boundary = options.get(b"boundary")
     if not raw and (content_type != b"multipart/form-data" or not boundary or len(boundary) > 200):
         raise StoreError("invalid_upload", "Use multipart form data or an application/octet-stream upload.", 415)
-    maximum = limits.max_bytes + (0 if raw else FORM_BYTES)
+    maximum = limits.max_bytes + (0 if raw else FORM_BYTES) if limits.max_bytes else None
     length = request.headers.get("content-length")
     if length is not None:
         try:
             if int(length) < 0:
                 raise ValueError()
-            if int(length) > maximum:
+            if maximum is not None and int(length) > maximum:
                 raise StoreError("import_too_large", "Upload exceeds the configured byte limit.", 413)
         except ValueError as error:
             raise StoreError("invalid_upload", "Invalid upload content length.") from error
@@ -193,7 +193,7 @@ async def receive_upload(request, store, *, file_field="file", fields=(), limits
                 except StopAsyncIteration:
                     break
                 total += len(chunk)
-                if total > maximum:
+                if maximum is not None and total > maximum:
                     raise StoreError("import_too_large", "Upload exceeds the configured byte limit.", 413)
                 for offset in range(0, len(chunk), CHUNK_BYTES):
                     piece = chunk[offset:offset + CHUNK_BYTES]

@@ -302,6 +302,76 @@ def test_automatic_device_file_upload_is_private_and_retries_the_same_original(r
     assert not repo.saved_youtube_source_ids(URL)
 
 
+def test_url_and_uploaded_source_each_validate_and_publish_the_same_captioned_clip(repo, wired, tmp_path, monkeypatch):
+    from app.media import probe
+
+    client, source, speech = wired
+    monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
+    get_settings.cache_clear()
+    url_imports = []
+
+    def import_url(service, url):
+        url_imports.append(url)
+        return source
+
+    monkeypatch.setattr(AssetService, "import_youtube", import_url)
+    speech.body = wire(long_payload([(111, 118, QUESTION), (120, 145, LONG_ANSWER), (147, 153, QUALIFICATION)])).encode()
+    choice = {**DETAILS, "setup": "L1", "anchor": "L2", "payoff": "L3"}
+    monkeypatch.setattr("app.worker.dialogue_selection.generate_text", lambda *a, **k: SimpleNamespace(text=wire([choice])))
+    options = dict(audience=BRIEF, min_duration_seconds=30, max_duration_seconds=50, max_clips=1,
+                   include_gameplay=False, include_captions=True)
+    url_job = saved_job(client, **options)
+    with repo.asset_path(source.id)[1].open("rb") as recording:
+        upload = client.post("/api/v1/assets/clip-source", files={"file": ("recording.mp4", recording)})
+    assert upload.status_code == 201, upload.json()
+    uploaded = upload.json()
+    assert uploaded["sha256"] == source.sha256 and uploaded["id"] != source.id
+    project = client.post("/api/v1/projects", json={"name": "Uploaded dialogue", "kind": "clips"}).json()
+    project_path = f"/api/v1/projects/{project['id']}"
+    draft = {"kind": "clips", "source_asset_id": uploaded["id"], "file_mode": "automatic", **options}
+    saved = client.put(f"{project_path}/draft", json={"expected_revision": 1, "save_id": new_id(),
+                                                     "name": project["name"], "draft": draft})
+    assert saved.status_code == 200, saved.json()
+    submitted = client.post(f"{project_path}/creations", json={"expected_revision": 2, "idempotency_key": "upload",
+                                                               "file_mode": "automatic"})
+    assert submitted.status_code == 202, submitted.json()
+    file_job = submitted.json()
+    worker, receipts = Worker(repo), []
+    run_process = probe.run_process
+    decoded, contents = [], []
+
+    def observe(args, **kwargs):
+        if args[-3:] == ["-f", "null", "-"]:
+            decoded.append(args)
+        return run_process(args, **kwargs)
+
+    for route, job, asset_id in (("url", url_job, source.id), ("device", file_job, uploaded["id"])):
+        for _ in range(3):
+            assert worker.run_once()
+        assert repo.get_job(job["id"]).stages[-1].state == "pending"
+        with monkeypatch.context() as capture:
+            capture.setattr(probe, "run_process", observe)
+            assert worker.run_once()
+        assert len(decoded) == 1
+        decoded.clear()
+        assert repo.get_job(job["id"]).state == "completed"
+        results = worker.queue.results(job["id"])
+        assert results["import"].artifact_ids == [asset_id]
+        cut, = results["selection"].data["candidates"]
+        clip, = results["render"].data["clips"]
+        asset, path = AssetService(repo).resolve(clip["asset_id"])
+        download = client.get(clip["download_url"])
+        assert download.status_code == 200 and download.headers["etag"].strip('"') == asset.sha256
+        assert download.content == path.read_bytes()
+        assert validate_media(path, required=("video", "audio")).duration == 42
+        assert (cut["start_us"], cut["end_us"], clip["title"]) == (111_000_000, 153_000_000, DETAILS["title"])
+        contents.append(download.content)
+        receipts.append({"route": route, "job_id": job["id"], "source_id": asset_id, "output_sha256": asset.sha256,
+                         "full_render_decodes": 1, "download_status": download.status_code})
+    assert contents[0] == contents[1] and url_imports == [URL]
+    (tmp_path / "validation-route-evidence.json").write_text(json.dumps(receipts, indent=2), encoding="utf-8")
+
+
 @pytest.mark.parametrize("interruption", ["deadline", "restart", "partial"])
 def test_render_recovery_preserves_validated_clips_and_selection(repo, wired, monkeypatch, interruption):
     import clipper

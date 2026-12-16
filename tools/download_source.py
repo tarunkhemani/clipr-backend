@@ -7,7 +7,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.media.errors import MediaError
-from app.media.import_limits import ImportLimits
+from app.media.import_limits import ImportLimits, fits_full_hd
 from app.media.youtube import validate_youtube_metadata
 from app.providers.retry import ProviderError, error_chain, provider_error
 from app.storage.repository import StoreError
@@ -82,11 +82,11 @@ def picture_encoding(track):
             track.get("dynamic_range") or "SDR", premium)
 
 
-def source_formats(info, max_bytes, *, hls_only=False):
+def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
     """Choose the largest usable picture that fits together with its sound."""
     if not isinstance(info, dict):
         return None
-    formats = info.get("formats") or []
+    formats = info.get("formats") or info.get("requested_formats") or ([info] if info.get("url") else [])
     duration = info.get("duration")
     if not formats or not isinstance(duration, (int, float)) or duration <= 0:
         return None
@@ -99,6 +99,8 @@ def source_formats(info, max_bytes, *, hls_only=False):
         return 0
 
     ranked = [f for f in reversed(formats) if f.get("vcodec") != "images" and not f.get("has_drm")]
+    if full_hd_only:
+        ranked = [f for f in ranked if f.get("vcodec") == "none" or fits_full_hd(f.get("width"), f.get("height"))]
     exact_sizes = {}
     for track in ranked:
         encoding = picture_encoding(track)
@@ -128,7 +130,7 @@ def source_formats(info, max_bytes, *, hls_only=False):
             # with headroom for the container; actual transfer bytes remain capped.
             estimate = (exact * 105 + 99) // 100
             picture = {**picture, "filesize_approx": min(size(picture) or estimate, estimate)}
-        remaining = max_bytes - size(picture)
+        remaining = (max_bytes or float("inf")) - size(picture)
         if remaining < 0:
             continue
         if picture.get("acodec") != "none":
@@ -208,7 +210,7 @@ def perform(payload, factory=None):
                "socket_timeout": 15, "retries": 2, "fragment_retries": 2, "extractor_retries": 0,
                "retry_sleep_functions": {"http": lambda n: n + 1, "fragment": lambda n: n + 1},
                "file_access_retries": 0, "concurrent_fragment_downloads": 1,
-               "max_filesize": limits.max_bytes, "progress_hooks": [progress], "overwrites": False,
+               "max_filesize": limits.max_bytes or None, "progress_hooks": [progress], "overwrites": False,
                "postprocessor_args": {"ffmpeg": ["-threads", "2"]}}
     if payload.get("cookie_file"):
         # yt-dlp saves its cookie jar on close; preserve the configured original.
@@ -222,6 +224,9 @@ def perform(payload, factory=None):
         fractions.clear()
         preflight = {**info, "requested_formats": tracks} if tracks else info
         validate_youtube_metadata(preflight, payload["url"], limits)
+        if limits.full_hd_only and not tracks:
+            raise StoreError("youtube_format_unavailable",
+                "YouTube did not offer a video with audio at 1080p or lower within the import limits.", 422, stage="import")
         if tracks:
             info = {**info, "formats": tracks}
             info.pop("requested_formats", None)  # yt-dlp reselects from these tracks before transfer.
@@ -246,7 +251,7 @@ def perform(payload, factory=None):
 
     with SourceDownloader(options) as ydl:
         info = ydl.extract_info(payload["url"], download=False)
-        tracks = source_formats(info, limits.max_bytes)
+        tracks = source_formats(info, limits.max_bytes, full_hd_only=limits.full_hd_only)
         try:
             return download(ydl, info, tracks)
         except ProviderError as error:
@@ -254,7 +259,7 @@ def perform(payload, factory=None):
             # once with complete playlists in a distinct path owned by this attempt.
             if error.status_code != 403 or not tracks or all(is_hls(track) for track in tracks):
                 raise
-            playlists = source_formats(info, limits.max_bytes, hls_only=True)
+            playlists = source_formats(info, limits.max_bytes, hls_only=True, full_hd_only=limits.full_hd_only)
             if not playlists:
                 raise
     with SourceDownloader({**options, "outtmpl": str(directory / "playlist-%(ext)s")}) as ydl:

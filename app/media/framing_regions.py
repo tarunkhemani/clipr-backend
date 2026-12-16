@@ -38,11 +38,12 @@ def union_areas(areas):
     return ProtectedArea(x=x, y=y, width=right - x, height=bottom - y)
 
 
-def project_sequence_regions(sequence, spec, videos, captions=None):
+def project_sequence_regions(sequence, spec, videos, captions=None, *, source_fps=None):
     exclusions, count = [], 0
-    frame_us = Fraction(1_000_000, 1) / spec.frame_rate.fraction()
+    frame_us = Fraction(1_000_000, 1) / (source_fps or spec.frame_rate.fraction())
     for item in sequence.items:
-        if not item.protected_regions:
+        if (not item.protected_regions
+                or math.ceil(item.timeline.start_us / frame_us) == math.ceil(item.timeline.end_us / frame_us)):
             continue
         video = videos[item.asset_id]
         continuous = bool(item.crop) and any((key.width, key.height) != (item.crop[0].width, item.crop[0].height) for key in item.crop)

@@ -11,12 +11,13 @@ import sqlalchemy as sa
 
 from app.domain.base import new_id
 from app.domain.hashing import digest
+from app.domain.output_transform import NORMAL_RATE, OutputClock, retime_captions
 from app.domain.playback import (PLAYBACK_VERSION, PlaybackManifest, PlaybackSource, PlaybackThumbnail, RenderRecipe)
 from app.domain.records import MediaMetadata, Provenance
 from app.domain.timeline import Sequence
 from app.media.arcade_split import picture_spec
 from app.media.captions import entries_from_transcript, track_from_entries, track_from_sequence
-from app.media.export import EXPORT_VERSION, render_sequence
+from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION, render_sequence
 from app.media.frames import extract_source_frame
 from app.media.framing import resized_crop_x
 from app.media.preview import preview_spec
@@ -33,6 +34,16 @@ MAX_RECORD_BYTES = 8 * 1024 * 1024
 
 def source_ids(sequence):
     return {i.asset_id for i in sequence.items if i.asset_id} | {a.asset_id for a in sequence.audio}
+
+
+def playback_alias(recipe):
+    # Older readers can keep their own prepared, source-clock previews.
+    return "playback_clip_rate_v1" if recipe.clip_rate != NORMAL_RATE else "playback"
+
+
+def has_captioned_preview(recipe):
+    return bool((recipe.caption_exclusions or recipe.sequence.arcade_loop)
+                and retime_captions(recipe.captions, OutputClock(recipe.spec, recipe.clip_rate)))
 
 
 def write_playback_data(repository, record):
@@ -145,12 +156,16 @@ class PlaybackService:
             options = captured_render_options(self.repository, sequence)
             videos = {item.asset_id: probe_media(self.assets.resolve(item.asset_id)[1]).video
                       for item in sequence.items if item.protected_regions}
-            exclusions = project_sequence_regions(sequence, picture_spec(spec, sequence.arcade_loop), videos, captions) if captions else []
+            rates = self.repository.exported_rates(export)
+            clock = OutputClock(spec, rates.clip_rate)
+            exclusions = project_sequence_regions(sequence, picture_spec(spec, sequence.arcade_loop), videos,
+                                                  captions, source_fps=clock.source_fps) if captions else []
             if captions:
                 exclusions.extend(TimedCaptionArea(timeline=item.timeline, area=panel.destination)
                                   for item in sequence.items for panel in item.panels)
             recipe = RenderRecipe(job_id=job.id, project_id=job.project_id, revision=job.revision,
                 output_asset_id=asset_id, sequence=sequence, spec=spec, captions=captions, caption_exclusions=exclusions, **options,
+                clip_rate=rates.clip_rate, gameplay_rate=rates.gameplay_rate,
                 image_asset_ids=sorted(images), renderer_version=export.renderer_version,
                 dependency_versions=export.dependency_versions)
         else:
@@ -188,7 +203,8 @@ class PlaybackService:
 
     def _manifest(self, recipe):
         warnings = list(dict.fromkeys(item.framing_review for item in recipe.sequence.items if item.framing_review))
-        captions = recipe.captions or self._hidden_transcript(recipe)
+        clock = OutputClock(recipe.spec, recipe.clip_rate)
+        captions = retime_captions(recipe.captions or self._hidden_transcript(recipe), clock)
         if captions is None:
             warnings.append("No timed transcript was saved for this output.")
         elif any(not group.words for group in captions.groups):
@@ -197,12 +213,14 @@ class PlaybackService:
             duration_us=asset.metadata.duration_us, availability=asset.availability) for aid in sorted(source_ids(recipe.sequence))]
         return PlaybackManifest(job_id=recipe.job_id, project_id=recipe.project_id, revision=recipe.revision,
             output_asset_id=recipe.output_asset_id, recipe_hash=digest(recipe), sequence=recipe.sequence,
-            captions=captions, captions_burned=bool(recipe.captions), sources=sources,
+            clip_rate=recipe.clip_rate, output_duration_us=clock.duration_us(bool(recipe.sequence.audio))
+                if recipe.clip_rate != NORMAL_RATE else None,
+            captions=captions, captions_burned=bool(recipe.captions and captions), sources=sources,
             loop_asset_ids=recipe.loop_asset_ids, warnings=warnings)
 
     def _prepared(self, recipe):
         with self.repository.engine.connect() as connection:
-            ids = connection.execute(sa.select(t.aliases.c.asset_id).where(t.aliases.c.kind == "playback",
+            ids = connection.execute(sa.select(t.aliases.c.asset_id).where(t.aliases.c.kind == playback_alias(recipe),
                 t.aliases.c.legacy_id == recipe.output_asset_id).order_by(t.aliases.c.item.desc())).scalars().all()
         for asset_id in ids:
             try:
@@ -215,7 +233,7 @@ class PlaybackService:
                 clean, _ = self.assets.resolve(record.clean_asset_id)
                 if clean.metadata.kind != "video" or clean.provenance.parent_asset_ids != sorted(source_ids(recipe.sequence)):
                     raise StoreError("playback_invalid", "The clean preview does not match its retained sources.", 409)
-                if bool(record.captioned_asset_id) != bool(recipe.caption_exclusions or recipe.sequence.arcade_loop and recipe.captions):
+                if bool(record.captioned_asset_id) != has_captioned_preview(recipe):
                     raise StoreError("playback_invalid", "The prepared preview does not match its saved caption protection.", 409)
                 if record.captioned_asset_id:
                     captioned, _ = self.assets.resolve(record.captioned_asset_id)
@@ -258,7 +276,8 @@ class PlaybackService:
         versions = render_fingerprints()
         if "caption_fallback" not in recipe.dependency_versions:
             versions.pop("caption_fallback", None)
-        if recipe.renderer_version != EXPORT_VERSION or any(recipe.dependency_versions.get(k) != value for k, value in versions.items()):
+        if (recipe.renderer_version not in {EXPORT_VERSION, LEGACY_EXPORT_VERSION}
+                or any(recipe.dependency_versions.get(k) != value for k, value in versions.items())):
             raise StoreError("playback_renderer_changed", "The renderer changed since this output was saved. Its exact output remains available.", 409)
         record = self._prepared(recipe)
         if record:
@@ -272,6 +291,8 @@ class PlaybackService:
                     return record
                 paths = {aid: str(self.assets.resolve(aid)[1]) for aid in source_ids(recipe.sequence)}
                 spec = preview_spec(recipe.spec, "draft")
+                record = self._manifest(recipe)
+                duration_us = record.output_duration_us or recipe.spec.duration_us
                 sequence = recipe.sequence.model_copy(deep=True, update={"width": spec.width, "height": spec.height,
                     "captions_required": False, "captions": []})
                 crop_x = recipe.crop_x
@@ -281,29 +302,31 @@ class PlaybackService:
                 with self.store.attempt() as attempt:
                     temporary = attempt.path(".mp4")
                     render_sequence(sequence, paths, temporary, spec=spec, captions=None, fit=recipe.fit,
-                        loop_asset_ids=recipe.loop_asset_ids, image_asset_ids=recipe.image_asset_ids, crop_x=crop_x)
+                        loop_asset_ids=recipe.loop_asset_ids, image_asset_ids=recipe.image_asset_ids, crop_x=crop_x,
+                        clip_rate=recipe.clip_rate, gameplay_rate=recipe.gameplay_rate)
                     clean = self._publish_media(attempt, temporary, parents=source_ids(recipe.sequence))
                     published.append(clean)
                     captioned_id = None
-                    if recipe.caption_exclusions or recipe.sequence.arcade_loop and recipe.captions:
+                    if has_captioned_preview(recipe):
                         temporary = attempt.path(".mp4")
                         render_sequence(sequence, paths, temporary, spec=spec, captions=recipe.captions, fit=recipe.fit,
                             loop_asset_ids=recipe.loop_asset_ids, image_asset_ids=recipe.image_asset_ids, crop_x=crop_x,
-                            caption_exclusions=recipe.caption_exclusions, caption_canvas=(recipe.spec.width, recipe.spec.height))
+                            caption_exclusions=recipe.caption_exclusions, caption_canvas=(recipe.spec.width, recipe.spec.height),
+                            clip_rate=recipe.clip_rate, gameplay_rate=recipe.gameplay_rate)
                         captioned = self._publish_media(attempt, temporary, parents=source_ids(recipe.sequence) | {recipe.output_asset_id})
                         published.append(captioned)
                         captioned_id = captioned[0].id
                     thumbnails = []
-                    count = min(8, max(1, recipe.spec.frame_count))
+                    count = min(8, OutputClock(spec, recipe.clip_rate).frame_count)
                     for index in range(count):
                         check_execution()
-                        time_us = min(recipe.spec.duration_us - 1, index * recipe.spec.duration_us // count)
+                        time_us = min(duration_us - 1, index * duration_us // count)
                         image_path = attempt.path(".png")
                         extract_source_frame(str(clean[1]), time_us, image_path, max_side=160)
                         image = self._publish_media(attempt, image_path, parents=[clean[0].id], image=True)
                         published.append(image)
                         thumbnails.append(PlaybackThumbnail(asset_id=image[0].id, time_us=time_us))
-                record = self._manifest(recipe).model_copy(update={"clean_asset_id": clean[0].id,
+                record = record.model_copy(update={"clean_asset_id": clean[0].id,
                     "captioned_asset_id": captioned_id, "thumbnails": thumbnails})
                 saved = write_playback_data(self.repository, record)
                 published.append(saved)
@@ -313,8 +336,8 @@ class PlaybackService:
                     for asset, path in published:
                         self.repository.register_asset(asset, path, connection=connection)
                     next_item = connection.execute(sa.select(sa.func.coalesce(sa.func.max(t.aliases.c.item), -1) + 1).where(
-                        t.aliases.c.kind == "playback", t.aliases.c.legacy_id == asset_id)).scalar_one()
-                    self.repository.register_asset(saved[0], saved[1], alias=("playback", asset_id, next_item), connection=connection)
+                        t.aliases.c.kind == playback_alias(recipe), t.aliases.c.legacy_id == asset_id)).scalar_one()
+                    self.repository.register_asset(saved[0], saved[1], alias=(playback_alias(recipe), asset_id, next_item), connection=connection)
                 return record
         except BaseException:
             for asset, path in reversed(published):

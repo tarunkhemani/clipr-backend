@@ -14,7 +14,7 @@ from app.media.assets import AssetStore
 from app.media.captions import track_from_entries
 from app.media.errors import MediaError
 from app.media.export import render_sequence, render_source
-from app.media.frames import extract_source_frame
+from app.media.frames import extract_source_frame, iter_source_frames
 from app.media.probe import binary, probe_media
 from app.media.process import run_process
 
@@ -105,10 +105,65 @@ def test_analysis_frame_uses_the_same_rotation_and_display_aspect_as_final_rende
         assert np.max(np.abs(value - ImageColor.getrgb(color))) < 20
 
 
+@pytest.mark.parametrize("name,times", [
+    ("rotated_sar.mp4", [500000, 0, 250000, 250000, 999999]),
+    ("vfr.mp4", [0, 99999, 100000, 349999, 350000, 999999]),
+    ("offset-vfr.mkv", [0, 99999, 100000, 349999, 350000, 999999]),
+])
+def test_batched_samples_match_single_frame_pixels(environment, media, monkeypatch, name, times):
+    from app.media import frames
+
+    source = media / name
+    metadata = probe_media(source)
+    with AssetStore().attempt() as attempt:
+        expected = []
+        for timestamp in times:
+            path = extract_source_frame(source, timestamp, attempt.path(".png"))
+            with Image.open(path) as image:
+                expected.append((image.size, image.tobytes()))
+    def unexpected(*args, **kwargs):
+        pytest.fail("The batch must reuse the source probe and avoid single-frame fallback")
+    monkeypatch.setattr(frames, "probe_media", unexpected)
+    monkeypatch.setattr(frames, "extract_source_frame", unexpected)
+    actual = []
+    for path in iter_source_frames(source, times, metadata=metadata):
+        with Image.open(path) as image:
+            actual.append((image.size, image.tobytes()))
+    assert actual == expected
+    assert not list(environment.directory("tmp").iterdir())
+
+
+def test_failed_frame_batch_retries_valid_times_independently(environment, media, monkeypatch):
+    from app.media import frames
+
+    batch_calls = []
+    read_frame = frames.extract_source_frame
+
+    def fail_batch(*args, **kwargs):
+        batch_calls.append(args[0].count("-i"))
+        raise MediaError("process_failed", "Batch failed")
+
+    def read_one(source, timestamp, path, **kwargs):
+        if timestamp == 350000:
+            raise MediaError("process_failed", "One sample failed")
+        return read_frame(source, timestamp, path, **kwargs)
+
+    monkeypatch.setattr(frames, "run_process", fail_batch)
+    monkeypatch.setattr(frames, "extract_source_frame", read_one)
+    source = media / "vfr.mp4"
+    with AssetStore().attempt() as attempt:
+        expected = Path(extract_source_frame(source, 100000, attempt.path(".png"))).read_bytes()
+    actual = [Path(path).read_bytes() if path else None for path in iter_source_frames(source, [100000, 350000])]
+    assert batch_calls == [2]
+    assert actual == [expected, None]
+    assert not list(environment.directory("tmp").iterdir())
+
+
 def test_automatic_crop_uses_original_picture_and_only_one_final_encode(environment, media, encodes, monkeypatch):
     import face_crop
     observed = []
-    def analyze(path, duration, start_us):
+    def analyze(path, duration, start_us, aperture, *, metadata):
+        assert aperture is None and metadata.video.width == 320
         observed.append((Path(path), duration, start_us))
         return {"mode": "fit", "detection_rate": 0}
     monkeypatch.setattr(face_crop, "analyze_face_positions", analyze)
@@ -128,11 +183,15 @@ def test_automatic_crop_uses_original_picture_and_only_one_final_encode(environm
 
 def test_face_samples_keep_clip_relative_crop_times_and_absolute_source_positions(environment, monkeypatch):
     import face_crop
+    from app.media import frames
     times = []
-    monkeypatch.setattr(face_crop, "extract_frame", lambda path, time, out: times.append(time) or True)
+    def samples(path, requested, *, metadata):
+        times.extend(requested)
+        yield from ("frame.png" for _ in requested)
+    monkeypatch.setattr(frames, "iter_source_frames", samples)
     monkeypatch.setattr(face_crop, "detect_all_faces", lambda path: [{"kind": "face", "cx_fraction": .25, "size_fraction": .2}])
     data = face_crop.analyze_face_positions("source", 7, 10_123_456)
-    assert times == [11.123456, 13.123456, 15.123456]
+    assert times == [11_123_456, 13_123_456, 15_123_456]
     assert data["mode"] == "static" and data["detection_rate"] == 1
 
 
@@ -140,7 +199,7 @@ def test_captioned_clip_renders_once_and_retains_occurrence_ids(environment, med
     import clipper
     import face_crop
     import app.media.export as exporter
-    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args: {"mode": "fit"})
+    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args, **kwargs: {"mode": "fit"})
     entries = [{"id": f"{i:032x}", "word": "Go!", "start_us": start, "end_us": end}
                for i, start, end in ((1, 400003, 520007), (2, 700009, 900003))]
     segments = SimpleNamespace(caption_entries=entries)

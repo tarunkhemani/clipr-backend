@@ -520,17 +520,19 @@ class JobQueue:
         return [JobEvent(id=row["id"], **row["record"]) for row in rows]
 
     def validate_results(self, claim):
-        assets = AssetService(self.repository)
+        assets = AssetService(self.repository, reuse_checkpoint_hashes=True)
         revision = self.repository.get_revision(claim.job.project_id, claim.job.revision)
         for asset_id in revision.snapshot.asset_ids:
             assets.resolve(asset_id)
-        self._validate_checkpoints(claim.job, claim.results)
+        self._validate_checkpoints(claim.job, claim.results, assets=assets)
 
-    def _checkpoint_hash(self, stage, result, *, connection=None):
+    def _checkpoint_hash(self, stage, result, *, connection=None, assets=None):
         from app.storage.cache_service import CacheService
         records, dependencies = {}, {}
-        cache = CacheService(self.repository)
-        artifacts = {aid: digest(AssetService(self.repository).resolve(aid, connection=connection)[0]) for aid in result.artifact_ids}
+        if assets is None:
+            assets = AssetService(self.repository, reuse_checkpoint_hashes=True)
+        cache = CacheService(self.repository, assets=assets)
+        artifacts = {aid: digest(assets.resolve(aid, connection=connection)[0]) for aid in result.artifact_ids}
         for kind, field in (("export", "export_ids"), ("speech", "transcription_ids"), ("narration", "narration_ids")):
             for record_id in getattr(result, field):
                 record = cache._load(kind, record_id, connection)
@@ -544,14 +546,18 @@ class JobQueue:
         return digest({"version": CHECKPOINT_VERSION, "stage_input": stage.input_hash, "result": result.model_dump(mode="json"),
                        "assets": artifacts, "records": records, "dependencies": dependencies})
 
-    def _validate_checkpoints(self, job, results, *, connection=None):
+    def _validate_checkpoints(self, job, results, *, connection=None, assets=None):
+        # Share byte verification within this walk. Later claims and writers
+        # build their own evidence, even when they reference the same assets.
+        if assets is None:
+            assets = AssetService(self.repository, reuse_checkpoint_hashes=True)
         for stage in job.stages:
             if stage.state != "completed":
                 continue
             result = results.get(stage.name)
             if result is None or result.errors or stage.artifact_ids != result.artifact_ids:
                 raise StoreError("checkpoint_mismatch", "A saved stage no longer matches its completed checkpoint.", 409)
-            actual = self._checkpoint_hash(stage, result, connection=connection)
+            actual = self._checkpoint_hash(stage, result, connection=connection, assets=assets)
             if stage.checkpoint_hash is not None and stage.checkpoint_version != CHECKPOINT_VERSION:
                 raise StoreError("checkpoint_version_mismatch", "A saved checkpoint uses a different validation implementation. Review it before a new submission.", 409)
             if stage.checkpoint_hash is not None and actual != stage.checkpoint_hash:

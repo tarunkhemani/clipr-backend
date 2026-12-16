@@ -32,6 +32,7 @@ class Settings:
     image_model: str = "flux"
     import_max_bytes: int = 512 * 1024 * 1024
     youtube_max_bytes: int = 1024 * 1024 * 1024
+    clip_source_full_hd_only: bool = False
     reuse_saved_youtube_sources: bool = False
     youtube_commons_fallback: bool = False
     import_max_duration_seconds: int = 7200
@@ -131,7 +132,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         return result in {"true", "1"}
 
     data_dir = absolute_path(value("CLIPR_DATA_DIR", ".data/development"))
-    import_max_bytes = positive("CLIPR_IMPORT_MAX_BYTES", Settings.import_max_bytes)
+    import_max_bytes = nonnegative("CLIPR_IMPORT_MAX_BYTES", Settings.import_max_bytes)
     import_timeout = positive("CLIPR_IMPORT_TIMEOUT_SECONDS", Settings.import_timeout_seconds)
     download_timeout = positive("CLIPR_YOUTUBE_DOWNLOAD_TIMEOUT_SECONDS",
         import_timeout if value("CLIPR_IMPORT_TIMEOUT_SECONDS") else Settings.youtube_download_timeout_seconds)
@@ -175,11 +176,12 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         transcription_model=value("CLIPR_TRANSCRIPTION_MODEL", "whisper-large-v3-turbo"),
         image_model=value("CLIPR_IMAGE_MODEL", "flux"),
         import_max_bytes=import_max_bytes,
-        youtube_max_bytes=positive("CLIPR_YOUTUBE_MAX_BYTES", import_max_bytes
-                                   if value("CLIPR_IMPORT_MAX_BYTES") else Settings.youtube_max_bytes),
+        youtube_max_bytes=nonnegative("CLIPR_YOUTUBE_MAX_BYTES", import_max_bytes
+                                      if value("CLIPR_IMPORT_MAX_BYTES") else Settings.youtube_max_bytes),
+        clip_source_full_hd_only=boolean("CLIPR_CLIP_SOURCE_FULL_HD_ONLY", False),
         reuse_saved_youtube_sources=boolean("CLIPR_REUSE_SAVED_YOUTUBE_SOURCES", False),
         youtube_commons_fallback=boolean("CLIPR_YOUTUBE_COMMONS_FALLBACK", False),
-        import_max_duration_seconds=positive("CLIPR_IMPORT_MAX_DURATION_SECONDS", 7200),
+        import_max_duration_seconds=nonnegative("CLIPR_IMPORT_MAX_DURATION_SECONDS", Settings.import_max_duration_seconds),
         import_timeout_seconds=import_timeout, youtube_download_timeout_seconds=download_timeout,
         youtube_download_idle_seconds=positive("CLIPR_YOUTUBE_DOWNLOAD_IDLE_SECONDS", Settings.youtube_download_idle_seconds),
         youtube_validation_timeout_seconds=validation_timeout,
@@ -192,7 +194,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         job_timeout_seconds=job_timeout,
         youtube_job_timeout_seconds=youtube_job_timeout,
         saved_youtube_job_min_seconds=nonnegative("CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS"),
-        job_max_bytes=positive("CLIPR_JOB_MAX_BYTES", 2 * 1024 * 1024 * 1024),
+        job_max_bytes=nonnegative("CLIPR_JOB_MAX_BYTES", Settings.job_max_bytes),
         job_max_provider_calls=positive("CLIPR_JOB_MAX_PROVIDER_CALLS", 256),
         worker_poll_ms=positive("CLIPR_WORKER_POLL_MS", 500),
         worker_heartbeat_seconds=worker_heartbeat,
@@ -208,7 +210,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         provider_retry_timeout_seconds=bounded("CLIPR_PROVIDER_RETRY_TIMEOUT_SECONDS", 180, 1, 1800),
         model_repair_attempts=bounded("CLIPR_MODEL_REPAIR_ATTEMPTS", 1, 0, 2),
         local_max_pending_jobs=positive("CLIPR_LOCAL_MAX_PENDING_JOBS", 16),
-        local_max_storage_bytes=positive("CLIPR_LOCAL_MAX_STORAGE_BYTES", 20 * 1024 * 1024 * 1024),
+        local_max_storage_bytes=nonnegative("CLIPR_LOCAL_MAX_STORAGE_BYTES", Settings.local_max_storage_bytes),
         local_max_reserved_seconds=positive("CLIPR_LOCAL_MAX_RESERVED_SECONDS", 12 * 60 * 60),
         local_job_reserve_seconds=positive("CLIPR_LOCAL_JOB_RESERVE_SECONDS", 30 * 60),
         local_job_reserve_bytes=positive("CLIPR_LOCAL_JOB_RESERVE_BYTES", 512 * 1024 * 1024),

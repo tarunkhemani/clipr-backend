@@ -456,7 +456,7 @@ def test_job_outcomes_and_item_failures(media, api, monkeypatch, outcome):
     try:
         repo = Repository(database)
         asset = AssetService(repo).import_source_path(media / "landscape_audio.mp4")
-        monkeypatch.setattr(workflows, "publish_creation", lambda *args: asset)
+        monkeypatch.setattr(workflows, "publish_creation", lambda *args, saved_recipe=None: asset)
         queue = JobQueue(repo)
         project = repo.create_project(ProjectCreate(name="Aggregation fixture"))
         submitted = queue.submit(JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="fixture"),

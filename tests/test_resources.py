@@ -701,10 +701,19 @@ def test_resources_and_measured_usage_api_are_checked_and_keep_paths_private(rep
 
 
 @pytest.mark.parametrize("name", ["CLIPR_RENDER_CONCURRENCY", "CLIPR_PROVIDER_CONCURRENCY", "CLIPR_SCENE_CONCURRENCY",
-                                  "CLIPR_JOB_TIMEOUT_SECONDS", "CLIPR_JOB_MAX_BYTES", "CLIPR_JOB_MAX_PROVIDER_CALLS"])
+                                  "CLIPR_JOB_TIMEOUT_SECONDS", "CLIPR_JOB_MAX_PROVIDER_CALLS"])
 def test_execution_settings_reject_zero(name):
     with pytest.raises(ValueError):
         load_settings({"CLIPR_ENV_FILE": "", name: "0"})
+
+
+@pytest.mark.parametrize("name", ["CLIPR_JOB_MAX_BYTES", "CLIPR_LOCAL_MAX_STORAGE_BYTES", "CLIPR_IMPORT_MAX_BYTES",
+                                  "CLIPR_YOUTUBE_MAX_BYTES", "CLIPR_IMPORT_MAX_DURATION_SECONDS"])
+def test_optional_media_caps_accept_zero_and_reject_negative_values(name):
+    settings = load_settings({"CLIPR_ENV_FILE": "", name: "0"})
+    assert getattr(settings, name.removeprefix("CLIPR_").lower()) == 0
+    with pytest.raises(ValueError):
+        load_settings({"CLIPR_ENV_FILE": "", name: "-1"})
 
 
 def test_execution_migration_preserves_existing_job_hashes_and_does_not_invent_usage(tmp_path):

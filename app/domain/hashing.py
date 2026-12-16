@@ -1,9 +1,11 @@
 """Deterministic dependencies, independent of mutable project names/revision numbers."""
 import hashlib
 import json
+from dataclasses import asdict
 
 from pydantic import BaseModel
 
+from app.domain.output_transform import NORMAL_RATE, OutputRates
 from app.domain.timeline import EditSnapshot
 
 
@@ -14,7 +16,8 @@ def digest(value) -> str:
 
 
 def dependency_hashes(snapshot: EditSnapshot, asset_hashes: dict[str, str], *, language: str,
-                      profile: str, versions: dict[str, str] | None = None) -> dict[str, str]:
+                      profile: str, versions: dict[str, str] | None = None,
+                      output_rates: dict[str, OutputRates] | None = None) -> dict[str, str]:
     """Edit dependencies, independent of unrelated assets and mutable revisions.
 
     Visual preparation and narration timing are separate. Displayed captions do
@@ -75,8 +78,11 @@ def dependency_hashes(snapshot: EditSnapshot, asset_hashes: dict[str, str], *, l
                                       "assets": [asset(i.asset_id) for i in sequence.items],
                                       "format": [sequence.width, sequence.height, sequence.frame_rate.model_dump()]})
         scene_keys = [f"{kind}:{i.scene_id}" for i in sequence.items if i.scene_id for kind in ("visuals", "scene_timing")]
+        rates = (output_rates or {}).get(sequence.id)
+        transform = {name: rate for name, rate in asdict(rates).items() if rate != NORMAL_RATE} if rates else {}
         key(f"render:{sequence.id}", {"sequence": sequence.model_dump(mode="json", exclude={"captured_clip": True, "items": {"__all__": {"framing_override"}}}),
                                      "versions": {k: versions[k] for k in ("schema", "renderer", "preset", "font", "ffmpeg") if k in versions},
-                                     "audio": [asset(a.asset_id) for a in sequence.audio]},
+                                     "audio": [asset(a.asset_id) for a in sequence.audio],
+                                     **({"output_transform_v1": transform} if transform else {})},
             f"captions:{sequence.id}", f"framing:{sequence.id}", *scene_keys)
     return result

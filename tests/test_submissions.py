@@ -298,6 +298,10 @@ def test_source_duration_is_validated_before_reservation(repo, media):
         JobService(repo, settings=replace(get_settings(), import_max_duration_seconds=1)).submit(request)
     assert error.value.code == "job_duration_limit"
     assert counts(repo)["job_admissions"] == 0
+    unlimited = JobService(repo, settings=replace(get_settings(), import_max_duration_seconds=0))
+    job = unlimited.submit(request)
+    estimate = unlimited.queue.usage(job.id).admission.estimate
+    assert estimate.source_duration_us == source.metadata.duration_us and estimate.source_duration_limit_us == 0
 
 
 def test_reported_provider_usage_is_not_the_admission_estimate_and_releases_capacity(repo):

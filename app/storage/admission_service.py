@@ -66,7 +66,8 @@ class AdmissionService:
     def check(self, connection, estimate, now, *, additional_input_bytes=0, retry_job_id=None):
         estimate = ResourceEstimate.model_validate(estimate.model_dump(mode="json"))
         s = self.settings
-        if estimate.source_duration_us is not None and estimate.source_duration_us > estimate.source_duration_limit_us:
+        if (estimate.source_duration_limit_us and estimate.source_duration_us is not None
+                and estimate.source_duration_us > estimate.source_duration_limit_us):
             raise StoreError("job_duration_limit", "This job's source duration exceeds the configured local limit.", 413)
         pending = connection.execute(sa.select(sa.func.count()).select_from(t.job_queue)
             .where(t.job_queue.c.state.in_(["queued", "running"]))).scalar_one()
@@ -76,12 +77,13 @@ class AdmissionService:
         reserved = [a.estimate for a in admissions if a.state == "reserved"]
         if sum(r.runtime_seconds for r in reserved) + estimate.runtime_seconds > s.local_max_reserved_seconds:
             raise StoreError("job_time_capacity", "The queued processing time reaches the configured local limit. Wait and retry.", 429, retryable=True)
-        stored = connection.execute(sa.select(sa.func.coalesce(sa.func.sum(t.assets.c.record["size_bytes"].as_integer()), 0))).scalar_one()
-        from app.storage.resource_service import ResourceService
-        stored = max(stored + additional_input_bytes, ResourceService(self.repository, s).stored_media_bytes())
         storage = sum(r.storage_bytes for r in reserved) + estimate.storage_bytes
-        if stored + storage > s.local_max_storage_bytes:
-            raise StoreError("job_storage_limit", "Stored media and job reservations exceed the configured storage limit.", 429, retryable=True)
+        if s.local_max_storage_bytes:
+            from app.storage.resource_service import ResourceService
+            registered = connection.execute(sa.select(sa.func.coalesce(sa.func.sum(t.assets.c.record["size_bytes"].as_integer()), 0))).scalar_one()
+            stored = max(registered + additional_input_bytes, ResourceService(self.repository, s).stored_media_bytes())
+            if stored + storage > s.local_max_storage_bytes:
+                raise StoreError("job_storage_limit", "Stored media and job reservations exceed the configured storage limit.", 429, retryable=True)
         if shutil.disk_usage(self.repository.store.root).free < storage + s.import_disk_reserve_bytes:
             raise StoreError("job_disk_capacity", "Not enough free disk space remains for this job's reservation.", 429, retryable=True)
         if s.local_daily_job_limit and retry_job_id is None:

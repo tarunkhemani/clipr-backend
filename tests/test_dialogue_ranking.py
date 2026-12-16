@@ -196,8 +196,12 @@ def test_ranked_form_options_and_sparse_retry_keep_published_clip(repo, wired, t
             max_duration_us=8_000_000, max_choices=2), ranking_settings={"audience": BRIEF, "profile": "dialogue"})
 
 
-@pytest.mark.parametrize("change_captions", [False, True])
-def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, monkeypatch, change_captions):
+@pytest.mark.parametrize(("change_captions", "upgrade_renderer"), [(False, False), (True, False), (False, True)])
+def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, monkeypatch, change_captions, upgrade_renderer):
+    from app.media.export import LEGACY_EXPORT_VERSION
+
+    if upgrade_renderer:
+        monkeypatch.setattr("app.worker.workflows.shot_evidence", lambda *args: {})
     client, _, speech = wired
     speech.body = wire(long_payload(SOURCE)).encode()
     calls, renders = [], []
@@ -211,9 +215,13 @@ def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, mo
         return extract(path, start, end, output, **kwargs)
 
     monkeypatch.setattr(clipper, "extract_clip", interrupted)
-    saved = saved_job(client, **SETTINGS, include_gameplay=False, include_captions=False)
     worker = Worker(repo)
-    first = finish(worker, saved["id"])
+    with monkeypatch.context() as previous:
+        if upgrade_renderer:
+            previous.setattr("app.worker.versions.EXPORT_VERSION", LEGACY_EXPORT_VERSION)
+            previous.setattr("app.storage.playback_service.EXPORT_VERSION", LEGACY_EXPORT_VERSION)
+        saved = saved_job(client, **SETTINGS, include_gameplay=False, include_captions=False)
+        first = finish(worker, saved["id"])
     assert first.state == "partial" and first.stages[-1].state == "failed"
     status = client.get("/status/" + first.id).json()
     old, = status["clips"]
@@ -234,7 +242,7 @@ def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, mo
     assert second.state == "completed" and second.transcription_ids == first.transcription_ids
     assert len(speech.calls) == 1 and len(calls) == count
     first_cut, second_cut = renders[:2]
-    assert renders[2:] == ([first_cut, second_cut] if change_captions else [second_cut])
+    assert renders[2:] == ([first_cut, second_cut] if change_captions or upgrade_renderer else [second_cut])
     cards = client.get("/status/" + second.id).json()["clips"]
     assert [card["clip_number"] for card in cards] == [1, 2]
     assert cards[0]["asset_id"] != old["asset_id"]

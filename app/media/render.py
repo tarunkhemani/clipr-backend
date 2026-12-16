@@ -43,8 +43,10 @@ def _run_encoder(command, *, timeout, cancel, progress, use_job_deadline):
 
 
 def render_media(arguments: list[str], output_path: str, *, inputs=(), required=("video",), image=False,
-                 timeout: float = 300, cancel=None, progress=None, validate=None, use_job_deadline=False) -> str:
-    with staged_output(output_path, inputs=inputs, required=required, image=image, cancel=cancel, validate=validate) as temporary:
+                 timeout: float = 300, cancel=None, progress=None, validate=None, use_job_deadline=False,
+                 validation_version=None) -> str:
+    with staged_output(output_path, inputs=inputs, required=required, image=image, cancel=cancel,
+                       validate=validate, validation_version=validation_version) as temporary:
         # Bound decoder/filter/encoder threads. Application-wide admission is P05.
         args = []
         for argument in arguments:

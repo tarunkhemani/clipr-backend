@@ -10,6 +10,7 @@ from app.core.settings import get_settings, initialize_storage
 from app.domain.base import Rational, new_id
 from app.domain.export import ExportSpec
 from app.domain.timeline import AudioItem, Interval, Sequence, SequenceItem
+from app.media.arcade_split import LEGACY_ID, LOOP, STOCK_FRAMES, accelerated_gameplay
 from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.export import render_sequence, render_source
@@ -76,6 +77,66 @@ def item(asset_id, start, end, source_start=0):
                         timeline=Interval(start_us=start, end_us=end))
 
 
+@pytest.mark.parametrize(("rate", "output_frames", "duration_us", "start"), [
+    ("5/4", 48, 1_600_000, 454), ("3/2", 48, 1_600_000, 454), ("2/1", 48, 1_600_000, 454),
+    ("2/1", 600, 30_000_000, 430),
+])
+def test_gameplay_clock_keeps_start_and_wraps_at_exact_frame(environment, rate, output_frames, duration_us, start):
+    spec = ExportSpec(width=128, height=192, duration_us=duration_us)
+    source_offset = start * 30
+    tail_count = STOCK_FRAMES - source_offset
+    offsets = [int(i * Fraction(rate)) for i in range(output_frames)]
+    head_count = offsets[-1] - tail_count + 1
+    assert head_count > 0
+
+    def frames(args, graph, count):
+        scan = run_process([binary("ffmpeg"), "-v", "error", "-copyts", *args,
+                            "-filter_complex", graph, "-map", "[out]", "-an", "-frames:v", str(count),
+                            "-fps_mode", "passthrough", "-f", "framemd5", "-"])
+        return [line.rsplit(",", 1)[1].strip() for line in scan.stdout.splitlines() if line.startswith("0,")]
+
+    resize = "scale=64:48,format=gray[out]"
+    path = str(LOOP)
+    tail = frames(["-ss", str(start), "-i", path], "[0:v:0]" + resize, tail_count)
+    head = frames(["-i", path], "[0:v:0]" + resize, head_count)
+    args, _, filters, label, clock = accelerated_gameplay(path, 0, start, spec, rate, frame_count=output_frames)
+    actual = frames(args, ";".join([*filters, f"{label}{clock},{resize}"]), output_frames)
+    assert len(tail) == tail_count and len(head) == head_count
+    assert actual == [(tail + head)[index] for index in offsets]
+
+
+def test_gameplay_speed_keeps_the_main_panel_and_audio_before_encoding(environment, media, monkeypatch):
+    from app.media import export
+
+    asset_id = new_id()
+    interval = Interval(start_us=0, end_us=800_000)
+    sequence = Sequence(id=new_id(), width=128, height=192, duration_us=interval.end_us, arcade_loop=LEGACY_ID,
+        items=[item(asset_id, 0, interval.end_us)], audio=[AudioItem(id=new_id(), asset_id=asset_id, source=interval,
+            timeline=interval, role="original")])
+    clocks = []
+    render = export.render_media
+
+    def inspect(options, *args, **kwargs):
+        graph_index = options.index("-filter_complex_script")
+        filters = Path(options[graph_index + 1]).read_text().splitlines()
+        # The original clocks end before the reel and composite are introduced.
+        end = next(index for index, line in enumerate(filters) if line.rstrip(";").endswith("[audio]"))
+        command = options[:graph_index] + ["-filter_complex", "\n".join(filters[:end + 1]).rstrip(";"),
+            "-map", "[picture]", "-map", "[audio]", "-c:v", "rawvideo", "-threads:v", "1", "-c:a", "pcm_s16le",
+            "-f", "streamhash", "-"]
+        clocks.append(run_process([binary("ffmpeg"), "-v", "error", *command]).stdout)
+        return render(options, *args, **kwargs)
+
+    monkeypatch.setattr(export, "render_media", inspect)
+    original = destination(environment, "gameplay-normal.mp4")
+    faster = destination(environment, "gameplay-faster.mp4")
+    paths = {asset_id: str(media / "delayed_audio.mp4")}
+    render_sequence(sequence, paths, original)
+    render_sequence(sequence, paths, faster, gameplay_rate="2/1")
+    assert len(clocks) == 2 and clocks[0] == clocks[1] and "0,v," in clocks[0] and "1,a," in clocks[0]
+    assert np.array_equal(pcm(original), pcm(faster))
+
+
 def test_exact_absolute_frame_and_sample_boundaries_and_reverse_mapping():
     spec = ExportSpec(width=128, height=128, duration_us=600_003,
                       frame_rate=Rational(numerator=30000, denominator=1001))
@@ -140,7 +201,8 @@ def test_encoded_rotation_matches_visible_corners(environment, media, rotation, 
         assert np.max(np.abs(frame[int(y * 128), int(x * 128)].astype(int) - color)) < 25
 
 
-def test_fractional_cuts_share_one_global_grid_and_select_original_frames(environment, media):
+@pytest.mark.parametrize("clip_rate", ["1/1", "5/4", "3/2", "2/1"])
+def test_fractional_cuts_share_one_global_grid_and_select_original_frames(environment, media, clip_rate):
     aid = new_id()
     cuts = (0, 17777, 278111, 600003)
     source_starts = (0, 133467, 33367)
@@ -149,20 +211,54 @@ def test_fractional_cuts_share_one_global_grid_and_select_original_frames(enviro
     # The six-colour NTSC fixture is too short for all intervals; loop it explicitly.
     output = destination(environment)
     render_sequence(sequence, {aid: str(media / "ntsc.mp4")}, output, loop_asset_ids={aid},
-                    spec=ExportSpec.from_sequence(sequence, preset="ultrafast"))
+                    spec=ExportSpec.from_sequence(sequence, preset="ultrafast"), clip_rate=clip_rate)
     frames = rgb(output)
     spec = ExportSpec.from_sequence(sequence)
-    assert len(frames) == spec.frame_count
+    fps = spec.frame_rate.fraction()
+    speed = Fraction(clip_rate)
+    assert len(frames) == -(-Fraction(sequence.duration_us, 1_000_000) * fps // speed)
     original = rgb(media / "ntsc.mp4")[:, 32, 48].astype(int)
     observed = np.square(frames[:, 32, 48].astype(int)[:, None] - original[None, :]).sum(axis=2).argmin(axis=1)
     # Exact source frame for each output grid point, including the subframe cut.
     for edit in sequence.items:
-        first, end = spec.frame_boundary(edit.timeline.start_us), spec.frame_boundary(edit.timeline.end_us)
+        first, end = (-(-Fraction(us, 1_000_000) * fps // speed) for us in (edit.timeline.start_us, edit.timeline.end_us))
         for index in range(first, end):
-            time = Fraction(index, 1) / sequence.frame_rate.fraction()
+            time = index * speed / fps
             source_time = time + Fraction(edit.source.start_us - edit.timeline.start_us, 1_000_000)
             expected = int(source_time * sequence.frame_rate.fraction()) % len(original)
             assert observed[index] == expected
+
+
+def test_thirty_seconds_becomes_twenty_with_the_original_pitch(environment):
+    source = destination(environment, "timed-source.mp4")
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30:duration=32",
+                 "-f", "lavfi", "-i", r"aevalsrc=0.25*sin(2*PI*if(lt(t\,8)\,440\,if(lt(t\,17)\,660\,880))*t):s=48000:d=32",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "0", "-c:a", "aac", source])
+    asset_id = new_id()
+    interval = Interval(start_us=0, end_us=30_000_000)
+    shot = item(asset_id, 0, interval.end_us, source_start=1_000_000)
+    sequence = Sequence(id=new_id(), width=96, height=64, duration_us=interval.end_us, items=[shot],
+        audio=[AudioItem(id=new_id(), asset_id=asset_id, source=shot.source, timeline=interval, role="original")])
+    output = destination(environment, "twenty-seconds.mp4")
+    render_sequence(sequence, {asset_id: source}, output, clip_rate="3/2",
+                    spec=ExportSpec.from_sequence(sequence, crf=0, preset="ultrafast"))
+    media = probe_media(output)
+    assert media.video.duration_us == media.audio.duration_us == 20_000_000
+    source_frames, output_frames = rgb(source), rgb(output)
+    assert len(output_frames) == 600
+    assert np.array_equal(output_frames, source_frames[30 + np.arange(600) * 3 // 2])
+    samples = pcm(output)
+    assert 960_000 <= len(samples) <= 961_023
+    for second, frequency in ((1, 440), (6, 660), (12, 880), (19, 880)):
+        window = samples[second * 48000:(second + 1) * 48000]
+        spectrum = np.abs(np.fft.rfft(window * np.hanning(len(window))))
+        assert abs(int(spectrum.argmax()) - frequency) <= 1
+    # The two pitch changes follow the retimed source within the tempo window.
+    for center, before, after in ((7 / 1.5, 440, 660), (16 / 1.5, 660, 880)):
+        for sign, frequency in ((-1, before), (1, after)):
+            first = round((center + sign * 0.12) * 48000)
+            window = samples[first:first + 2400]
+            assert abs(int(np.abs(np.fft.rfft(window)).argmax()) * 20 - frequency) <= 20
 
 
 @pytest.mark.parametrize("start,duration", [(0, 1_000_000), (250000, 500000)])
@@ -305,7 +401,7 @@ def test_vertical_clip_adapter_uses_original_audio_and_bounded_normalized_geomet
     import clipper
     data = {"mode": mode, "median_cx": .25, "detection_rate": 1,
             "detections": [{"time": .1, "cx_fraction": .1}, {"time": .3, "cx_fraction": .9}]}
-    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args: data)
+    monkeypatch.setattr(face_crop, "analyze_face_positions", lambda *args, **kwargs: data)
     output = destination(environment)
     clipper.extract_clip(str(media / "delayed_audio.mp4"), .25, .75, output)
     result = probe_media(output)

@@ -1,4 +1,5 @@
 """Saved output clocks and caption tracks. Public records contain only asset IDs."""
+from fractions import Fraction
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -6,6 +7,7 @@ from pydantic import Field, model_validator
 from app.domain.base import Contract, Digest, Id, PositiveInt, TimeUs, Versioned, unique
 from app.domain.captions import CaptionTrack, TimedCaptionArea
 from app.domain.export import ExportSpec
+from app.domain.output_transform import NORMAL_RATE, SpeedRate, output_time_us
 from app.domain.timeline import Sequence
 
 PLAYBACK_VERSION = "result-playback-v1"
@@ -35,6 +37,8 @@ class PlaybackManifest(Versioned):
     output_asset_id: Id
     recipe_hash: Digest
     sequence: Sequence
+    clip_rate: SpeedRate = Field(default=NORMAL_RATE, exclude_if=lambda rate: rate == NORMAL_RATE)
+    output_duration_us: TimeUs | None = Field(default=None, exclude_if=lambda value: value is None)
     captions: CaptionTrack | None = None
     captions_burned: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     sources: list[PlaybackSource] = Field(max_length=128)
@@ -52,10 +56,14 @@ class PlaybackManifest(Versioned):
         needed = {i.asset_id for i in self.sequence.items if i.asset_id} | {a.asset_id for a in self.sequence.audio}
         if not needed <= ids or not set(self.loop_asset_ids) <= ids:
             raise ValueError("Playback references missing source metadata")
-        if self.captions and self.captions.duration_us != self.sequence.duration_us:
+        caption_duration = output_time_us(self.sequence.duration_us, Fraction(self.clip_rate))
+        if ((self.clip_rate != NORMAL_RATE) != (self.output_duration_us is not None)
+                or self.output_duration_us is not None and self.output_duration_us < caption_duration):
+            raise ValueError("Playback duration must cover the transformed sequence")
+        if self.captions and self.captions.duration_us != caption_duration:
             raise ValueError("Caption and playback clocks must match")
-        if any(t.time_us >= self.sequence.duration_us for t in self.thumbnails):
-            raise ValueError("Thumbnail lies outside the sequence")
+        if any(t.time_us >= (self.output_duration_us or self.sequence.duration_us) for t in self.thumbnails):
+            raise ValueError("Thumbnail lies outside playback")
         if any(b.time_us <= a.time_us for a, b in zip(self.thumbnails, self.thumbnails[1:])):
             raise ValueError("Thumbnails must follow sequence time")
         if self.thumbnails and not self.clean_asset_id:
@@ -74,6 +82,8 @@ class RenderRecipe(Versioned):
     revision: PositiveInt
     output_asset_id: Id
     sequence: Sequence
+    clip_rate: SpeedRate = Field(default=NORMAL_RATE, exclude_if=lambda rate: rate == NORMAL_RATE)
+    gameplay_rate: SpeedRate = Field(default=NORMAL_RATE, exclude_if=lambda rate: rate == NORMAL_RATE)
     spec: ExportSpec
     captions: CaptionTrack | None = None
     caption_exclusions: list[TimedCaptionArea] = Field(default_factory=list, max_length=10_000, exclude_if=lambda areas: not areas)
@@ -86,6 +96,8 @@ class RenderRecipe(Versioned):
 
     @model_validator(mode="after")
     def clocks(self):
+        if self.gameplay_rate != NORMAL_RATE and not self.sequence.arcade_loop:
+            raise ValueError("Gameplay speed requires a gameplay panel")
         if (self.sequence.width, self.sequence.height, self.sequence.frame_rate.fraction(), self.sequence.duration_us) != (
                 self.spec.width, self.spec.height, self.spec.frame_rate.fraction(), self.spec.duration_us):
             raise ValueError("Recipe and render specification must match")

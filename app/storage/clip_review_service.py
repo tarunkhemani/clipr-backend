@@ -9,6 +9,7 @@ from app.domain.clip_review import ClipReview, ClipReviewEdit, ClipReviewFrames,
 from app.domain.dialogue import dialogue_boundaries
 from app.domain.export import ExportSpec
 from app.domain.hashing import digest
+from app.domain.output_transform import NORMAL_RATE, OutputRates
 from app.domain.proxy import round_fraction
 from app.domain.timeline import AudioItem, CaptionStyle, ClipReviewDecision, Interval, ReviewedCut, Sequence
 from app.media.captions import captions_for_fit_clip, fit_clip_phrases, reflow_fit_captions, seconds_us, track_from_sequence
@@ -180,11 +181,13 @@ class ClipReviewService:
         if sequence and sequence.reviewed_cut:
             include_captions = sequence.reviewed_cut.captions_enabled
         include_gameplay = bool(sequence.arcade_loop if sequence else original_loop)
+        rates = self.repository.output_rates(job.project_id, current.revision, sequence.id) if sequence else OutputRates()
         before, after = _neighboring_turns(analysis, proposed or (decision.source if decision else None))
         return ClipReview(project_id=job.project_id, job_id=job_id, job_revision=revision, current_revision=current.revision,
             source_asset=asset, analysis_id=analysis_id, output_asset_id=output_id, cut_id=cut_id, selection_method=method,
             proposed=proposed, before=before, after=after, decision=decision, sequence=sequence, captions=captions,
-            include_gameplay=include_gameplay, include_captions=include_captions), current, analysis, recipe, original_loop
+            include_gameplay=include_gameplay, include_captions=include_captions,
+            clip_rate=rates.clip_rate, gameplay_rate=rates.gameplay_rate), current, analysis, recipe, original_loop
 
     def read(self, job_id, revision, output_id=None):
         return self._workspace(job_id, revision, output_id)[0]
@@ -224,7 +227,8 @@ class ClipReviewService:
             previous = self.repository.get_revision(job.project_id, options.expected_revision)
             prior = next((s for s in previous.snapshot.sequences if s.captured_clip and
                           s.captured_clip.output_asset_id == output_id), None)
-            if prior != review.sequence:
+            prior_rates = self.repository.output_rates(job.project_id, previous.revision, prior.id) if prior else OutputRates()
+            if prior != review.sequence or prior_rates != OutputRates(review.clip_rate, review.gameplay_rate):
                 raise StoreError("revision_conflict", "This clip has newer edits. Check its saved version and try again.",
                                  409, current_revision=review.current_revision)
         interval = review.sequence.reviewed_cut.source if review.sequence and review.sequence.reviewed_cut else review.proposed
@@ -258,6 +262,10 @@ class ClipReviewService:
             arcade_loop = None
         elif request.include_gameplay and not arcade_loop:
             arcade_loop = original_loop or loop_identity()
+        if not arcade_loop and request.gameplay_rate not in (None, NORMAL_RATE):
+            raise StoreError("gameplay_speed_without_panel", "Enable gameplay before changing its speed.", 422)
+        clip_rate = request.clip_rate or workspace.clip_rate
+        gameplay_rate = (request.gameplay_rate or workspace.gameplay_rate) if arcade_loop else NORMAL_RATE
         style = request.caption_style or (base.caption_style if base else CaptionStyle())
         cues = base.captions if base else []
         try:
@@ -301,7 +309,8 @@ class ClipReviewService:
         if not recipe:
             decision = ClipReviewDecision(job_id=job_id, source_asset_id=asset.id, analysis_id=workspace.analysis_id, choice="manual", source=source)
             reviews = [entry for entry in reviews if (entry.job_id, entry.output_asset_id) != (job_id, None)] + [decision]
-        if sequence == previous and decision == workspace.decision:
+        rates = OutputRates(clip_rate, gameplay_rate)
+        if sequence == previous and decision == workspace.decision and rates == OutputRates(workspace.clip_rate, workspace.gameplay_rate):
             return workspace
         if request.expected_revision != current.revision:
             raise StoreError("revision_conflict", "Newer edits exist. Reload the review before saving.", 409,
@@ -325,11 +334,13 @@ class ClipReviewService:
         snapshot = current.snapshot.model_copy(update={"asset_ids": sorted(set(current.snapshot.asset_ids) | needed),
             "transcripts": transcripts, "clip_reviews": reviews, "sequences": [
                 entry for entry in current.snapshot.sequences if entry.id != sequence_id] + [sequence]})
-        saved = self.repository.save(workspace.project_id, current.revision, snapshot)
+        saved = self.repository.save(workspace.project_id, current.revision, snapshot,
+                                     output_rates_change=(sequence.id, rates))
         before, after = (workspace.before, workspace.after) if recipe else _neighboring_turns(analysis, source)
         return workspace.model_copy(update={"current_revision": saved.revision, "decision": decision, "before": before,
                                             "after": after, "sequence": sequence, "captions": captions,
-                                            "include_gameplay": bool(arcade_loop), "include_captions": enabled})
+                                            "include_gameplay": bool(arcade_loop), "include_captions": enabled,
+                                            "clip_rate": clip_rate, "gameplay_rate": gameplay_rate})
 
     @bounded_operation("proxy")
     def frames(self, job_id, revision, output_id, at_us):

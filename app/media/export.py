@@ -1,4 +1,4 @@
-"""Render validated 1:1 timeline intervals on one rational frame/sample grid.
+"""Render validated source intervals on a rational output frame/sample grid.
 
 Canonical source time is relative to the measured media origin, not the first
 packet of each stream. Video holds the first/last frame across media-only audio
@@ -13,9 +13,11 @@ from pathlib import Path
 from app.domain.base import new_id
 from app.domain.captions import TimedCaptionArea
 from app.domain.export import ExportSpec, seconds_text
+from app.domain.output_transform import NORMAL_RATE, OutputClock, SpeedRate, retime_captions, retime_interval
 from app.domain.timeline import AudioItem, CropKeyframe, Interval, ProtectedArea, Sequence, SequenceItem
 from app.media.assets import AssetStore
-from app.media.arcade_split import STOCK_CREDIT, STOCK_ID, gameplay_start_seconds, picture_spec, resolve_loop, source_panel_height
+from app.media.arcade_split import (STOCK_CREDIT, STOCK_ID, accelerated_gameplay, gameplay_start_seconds, picture_spec,
+                                  resolve_loop, source_panel_height)
 from app.media.errors import MediaError
 from app.media.framing import framing_filters, layout_mode, panel_filters, project_protected_area
 from app.media.probe import MediaStream, binary, probe_media, validate_image
@@ -23,7 +25,9 @@ from app.media.process import run_process
 from app.media.render import render_media
 from app.media.speech_audio import measured_audio_origin
 
-EXPORT_VERSION = "ass-original-export-v4"
+LEGACY_EXPORT_VERSION = "ass-original-export-v4"
+EXPORT_VERSION = "ass-original-export-v5"
+EXPORT_VALIDATOR_VERSION = "decode-frame-count-export-v1"
 
 
 def fail(code, message):
@@ -54,13 +58,14 @@ def _video_clock(video, offset, rate):
     return [f"settb=expr=1/{denominator}", f"setpts=PTS-({offset * denominator})"]
 
 
-def validate_export(path, media, spec, has_audio):
+def validate_export(path, media, spec, has_audio, clip_rate=NORMAL_RATE):
     video, audio, rate = media.video, media.audio, spec.frame_rate.fraction()
+    clock = OutputClock(spec, clip_rate)
     if (video.width, video.height, video.codec, video.pixel_format) != (spec.width, spec.height, "h264", "yuv420p"):
         raise fail("export_format_mismatch", "Encoded video does not match the export format.")
     if video.rotation not in (None, 0) or video.sample_aspect_ratio != 1 or video.start_us != 0 or video.frame_rate != rate:
         raise fail("export_video_timing", "Encoded video geometry or timestamps do not match the export.")
-    expected_duration = Fraction(spec.frame_count * 1_000_000, 1) / rate
+    expected_duration = Fraction(clock.frame_count * 1_000_000, 1) / rate
     if video.duration_us is None or abs(video.duration_us - expected_duration) > 2:
         raise fail("export_video_timing", "Encoded video duration does not match its frame grid.")
     counted = run_process([binary("ffprobe"), "-v", "error", "-threads", "2", "-select_streams", "v:0", "-count_frames",
@@ -69,14 +74,14 @@ def validate_export(path, media, spec, has_audio):
         count = int(json.loads(counted.stdout)["streams"][0]["nb_read_frames"])
     except (ValueError, KeyError, IndexError, TypeError) as error:
         raise fail("export_video_timing", "Encoded video frame count could not be verified.") from error
-    if count != spec.frame_count:
+    if count != clock.frame_count:
         raise fail("export_video_timing", "Encoded video is missing expected timeline frames.")
     if has_audio:
         if not audio or (audio.codec, audio.sample_rate, audio.channels) != ("aac", spec.sample_rate, spec.channels):
             raise fail("export_audio_format", "Encoded audio does not match the export format.")
         # AAC priming is represented by MP4 edit lists; ffprobe's logical stream
         # duration is checked separately from raw decoder padding (<=1023 samples).
-        if audio.start_us != 0 or audio.duration_us is None or abs(audio.duration_us - Fraction(spec.sample_count * 1_000_000, spec.sample_rate)) > 2:
+        if audio.start_us != 0 or audio.duration_us is None or abs(audio.duration_us - Fraction(clock.sample_count * 1_000_000, spec.sample_rate)) > 2:
             raise fail("export_audio_timing", "Encoded audio does not cover the intended timeline.")
     elif audio is not None:
         raise fail("export_audio_format", "The export contains unrequested audio.")
@@ -84,7 +89,8 @@ def validate_export(path, media, spec, has_audio):
 
 def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str, *, spec: ExportSpec | None = None,
                     captions=None, fit="contain", loop_asset_ids=(), image_asset_ids=(), crop_x=None,
-                    caption_exclusions=(), caption_canvas=None, cancel=None, progress=None, capture_ass=None):
+                    caption_exclusions=(), caption_canvas=None, cancel=None, progress=None, capture_ass=None,
+                    clip_rate: SpeedRate = NORMAL_RATE, gameplay_rate: SpeedRate = NORMAL_RATE):
     sequence = Sequence.model_validate(sequence.model_dump())
     spec = ExportSpec.model_validate((spec or ExportSpec.from_sequence(sequence)).model_dump())
     if (sequence.width, sequence.height, sequence.frame_rate.fraction(), sequence.duration_us) != (
@@ -112,6 +118,8 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
                 if reserved not in caption_exclusions:
                     caption_exclusions.append(reserved)
     rate = spec.frame_rate.fraction()
+    clock = OutputClock(spec, clip_rate)
+    speed, source_fps = clock.speed, clock.source_fps
     args, filters, inputs, video_labels, audio_labels = [], [], [], [], []
     input_index = 0
     probes = {}
@@ -145,10 +153,12 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
         return index, media, media_origin(path, media)
 
     for item in sequence.items:
-        first, end = (spec.frame_boundary(t) for t in (item.timeline.start_us, item.timeline.end_us))
+        first, end = (clock.frame_boundary(t) for t in (item.timeline.start_us, item.timeline.end_us))
         count = end - first
         if not count:
-            raise fail("edit_shorter_than_frame", "An edit contains no output frame. Extend it or increase the frame rate.")
+            if clip_rate == NORMAL_RATE:
+                raise fail("edit_shorter_than_frame", "An edit contains no output frame. Extend it or increase the frame rate.")
+            continue
         label = f"v{len(video_labels)}"
         if item.intentional_black:
             filters.append(f"color=c=black:s={picture.width}x{picture.height}:r={_ratio(rate)},trim=end_frame={count}[{label}]")
@@ -173,12 +183,12 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
                 video = media.video
                 # Offset the source to the exact first eligible global frame.
                 # Separately rounding scene durations would accumulate frames.
-                offset = Fraction(origin + item.source.start_us - item.timeline.start_us, 1_000_000) + Fraction(first, 1) / rate
-                chain = _video_clock(video, offset, rate)
+                offset = Fraction(origin + item.source.start_us - item.timeline.start_us, 1_000_000) + Fraction(first, 1) / source_fps
+                chain = _video_clock(video, offset, source_fps)
                 chain += [f"tpad=stop_mode=clone:stop_duration={seconds_text(item.source.end_us)}",
-                          f"fps=fps={_ratio(rate)}:start_time=0:round=up:eof_action=pass", f"trim=end_frame={count}",
+                          f"fps=fps={_ratio(source_fps)}:start_time=0:round=up:eof_action=pass", f"trim=end_frame={count}",
                           f"settb=expr=1/{rate.numerator}", f"setpts=N*{rate.denominator}"]
-            phase = Fraction(first, 1) / rate - Fraction(item.timeline.start_us, 1_000_000)
+            phase = Fraction(first, 1) / source_fps - Fraction(item.timeline.start_us, 1_000_000)
             mode = item.framing or ("manual" if item.crop else default_mode)
             if mode == "panels":
                 if crop_x is not None:
@@ -187,13 +197,18 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
                 filters.append(f"[{index}:{video.index}]" + ",".join(chain) + f"[{timed_label}]")
                 filters.extend(panel_filters(video, picture, item.panels, timed_label, label, phase=phase))
             else:
-                chain += framing_filters(video, picture, mode, crop=item.crop, crop_x=crop_x, phase=phase)
+                chain += framing_filters(video, picture, mode, crop=item.crop, crop_x=crop_x, phase=phase, speed=speed)
                 filters.append(f"[{index}:{video.index}]" + ",".join(chain) + f"[{label}]")
         video_labels.append(f"[{label}]")
     join = "".join(video_labels) + (f"concat=n={len(video_labels)}:v=1:a=0," if len(video_labels) > 1 else "")
+    output_timing = f"settb=expr=1/{rate.numerator},setpts=N*{rate.denominator},"
+    if clip_rate != NORMAL_RATE:
+        # Advertise the output cadence so the MP4 last-frame duration uses
+        # the same grid as the already positioned frames.
+        output_timing += f"fps={_ratio(rate)}:start_time=0:round=up:eof_action=pass,trim=end_frame={clock.frame_count},"
     # JPEG/RGB stills can carry full-range colour into H.264 even when the
     # encoder requests yuv420p. Convert sample values and signal limited range.
-    filters.append(join + f"settb=expr=1/{rate.numerator},setpts=N*{rate.denominator},"
+    filters.append(join + output_timing +
                    "scale=iw:ih:in_range=auto:out_range=tv,format=yuv420p,setparams=range=limited[picture]")
 
     layout = "mono" if spec.channels == 1 else "stereo"
@@ -211,35 +226,54 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
         audio_labels.append(f"[{label}]")
     if audio_labels:
         filters.append(f"anullsrc=r={spec.sample_rate}:cl={layout},atrim=end_sample={spec.sample_count}[silence]")
-        filters.append("[silence]" + "".join(audio_labels) + f"amix=inputs={len(audio_labels) + 1}:duration=first:normalize=0,"
-                       f"atrim=end_sample={spec.sample_count},asetpts=N/{spec.sample_rate}/TB[audio]")
+        mix = f"amix=inputs={len(audio_labels) + 1}:duration=first:normalize=0,atrim=end_sample={spec.sample_count}"
+        if clip_rate != NORMAL_RATE:
+            # Flush the overlap window without reading beyond the source cut.
+            mix += (f",apad=pad_dur=0.1,atempo={float(speed)},"
+                    f"apad=whole_len={clock.sample_count},atrim=end_sample={clock.sample_count}")
+        filters.append("[silence]" + "".join(audio_labels) + f"{mix},asetpts=N/{spec.sample_rate}/TB[audio]")
 
     visual = "picture"
     if sequence.arcade_loop:
         loop = str(resolve_loop(sequence.arcade_loop))
         first_source = sequence.items[0].source
         start = gameplay_start_seconds(sequence.arcade_loop, first_source.start_us if first_source else 0, spec.duration_us)
-        args.extend(["-ss", str(start)] if start else ["-stream_loop", "-1"])
-        args.extend(["-i", loop])
-        inputs.append(loop)
+        if gameplay_rate == NORMAL_RATE:
+            args.extend(["-ss", str(start)] if start else ["-stream_loop", "-1"])
+            args.extend(["-i", loop])
+            inputs.append(loop)
+            label = f"[{input_index}:v:0]"
+            reel_clock = f"setpts=PTS-STARTPTS,fps={_ratio(rate)}:eof_action=pass" if start else f"fps={_ratio(rate)}"
+        else:
+            reel_args, reel_inputs, reel_filters, label, reel_clock = accelerated_gameplay(
+                loop, input_index, start, spec, gameplay_rate, frame_count=clock.frame_count)
+            args.extend(reel_args)
+            inputs.extend(reel_inputs)
+            filters.extend(reel_filters)
         bottom = spec.height - picture.height
-        clock = f"setpts=PTS-STARTPTS,fps={_ratio(rate)}:eof_action=pass" if start else f"fps={_ratio(rate)}"
-        filters.append(f"[{input_index}:v:0]{clock},trim=end_frame={spec.frame_count},"
+        filters.append(f"{label}{reel_clock},trim=end_frame={clock.frame_count},"
                        f"settb=expr=1/{rate.numerator},setpts=N*{rate.denominator},"
                        f"scale={spec.width}:{bottom}:force_original_aspect_ratio=increase,"
                        f"crop={spec.width}:{bottom},setsar=1[game]")
         filters.append("[picture][game]vstack=inputs=2:shortest=1[stacked]")
         visual = "stacked"
+    output_captions = retime_captions(captions, clock)
     with AssetStore().attempt() as attempt:
-        if captions is not None:
+        if output_captions is not None:
             from app.media.framing_regions import project_sequence_regions
-            videos = {item.asset_id: probes[str(paths[item.asset_id])].video for item in sequence.items if item.protected_regions}
-            caption_exclusions.extend(project_sequence_regions(sequence, picture, videos, captions))
+            videos = {item.asset_id: probes[str(paths[item.asset_id])].video for item in sequence.items
+                      if item.protected_regions and str(paths[item.asset_id]) in probes}
+            caption_exclusions.extend(project_sequence_regions(sequence, picture, videos, captions, source_fps=source_fps))
+            output_exclusions = caption_exclusions
+            if clip_rate != NORMAL_RATE:
+                output_exclusions = [area.model_copy(update={"timeline": timeline}) for area in caption_exclusions
+                                     if (timeline := retime_interval(area.timeline, speed)) is not None]
             from app.media.ass_captions import _filter_value, caption_fonts_directory, render_ass
             subtitle = Path(attempt.path(".ass"))
             width, height = caption_canvas or (spec.width, spec.height)
             layout_height = source_panel_height(height) if sequence.arcade_loop else height
-            subtitle.write_text(render_ass(captions, width, height, layout_height=layout_height, exclusions=caption_exclusions), encoding="utf-8")
+            subtitle.write_text(render_ass(output_captions, width, height, layout_height=layout_height,
+                                           exclusions=output_exclusions), encoding="utf-8")
             fonts = caption_fonts_directory(attempt)
             filters.append(f"[{visual}]ass=filename={_filter_value(subtitle)}:fontsdir={_filter_value(fonts)}:shaping=complex[captioned]")
             visual = "captioned"
@@ -257,12 +291,13 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
                     "-movie_timescale", str(spec.movie_timescale), "-avoid_negative_ts", "disabled"]
         if sequence.arcade_loop == STOCK_ID:
             options.extend(["-metadata", f"comment={STOCK_CREDIT}"])
+        from app.media.render_capture import captures_clip_validation, record_render
         result = render_media(options, output_path, inputs=inputs, required=("video", "audio") if audio_labels else ("video",),
                             timeout=600, cancel=cancel, progress=progress, use_job_deadline=True,
-                            validate=lambda path, media: validate_export(path, media, spec, bool(audio_labels)))
-        if capture_ass is not None and captions is not None:
+                            validate=lambda path, media: validate_export(path, media, spec, bool(audio_labels), clip_rate),
+                            validation_version=EXPORT_VALIDATOR_VERSION if captures_clip_validation() else None)
+        if capture_ass is not None and output_captions is not None:
             capture_ass(subtitle.read_bytes())
-        from app.media.render_capture import record_render
         record_render(output_path, sequence, paths, spec, captions=captions, fit=fit,
             loop_asset_ids=loop_asset_ids, image_asset_ids=image_asset_ids, crop_x=crop_x, caption_exclusions=caption_exclusions)
         return result

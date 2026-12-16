@@ -1,5 +1,4 @@
 """Validated import/publication and database-only artifact resolution."""
-import hashlib
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -8,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.domain.base import new_id, utc_now
 from app.domain.records import Asset, MediaMetadata, Provenance
+from app.media.assets import sha256_file
 from app.media.probe import probe_media, validate_image, validate_media
 from app.media.import_limits import ImportLimits
 from app.storage.repository import StoreError
@@ -35,11 +35,6 @@ class PreparedImport:
     started: float
 
 
-def sha256_file(path):
-    with open(path, "rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
 def inspect_asset(path, *, image=False, require_audio=False, limits=None, started=None):
     if image:
         from PIL import Image
@@ -51,6 +46,9 @@ def inspect_asset(path, *, image=False, require_audio=False, limits=None, starte
     if limits:
         probe = probe_media(path, required=required, allowed_formats=IMPORT_FORMATS, timeout=min(30, limits.remaining(started)))
         limits.check_duration(probe.duration_us)
+        for stream in probe.streams:
+            if stream.kind == "video" and not stream.attached_picture:
+                limits.check_picture(stream.width, stream.height)
         if any(s.width and s.width * s.height > 33_554_432 for s in probe.streams):
             raise StoreError("import_dimensions", "Import exceeds the supported 8K image area.", 413)
         from app.providers.usage import current_recorder
@@ -70,6 +68,10 @@ def inspect_asset(path, *, image=False, require_audio=False, limits=None, starte
                        **({"progress": progress} if progress else {}))
     else:
         probe = validate_media(path, required=required)
+    return media_record(probe)
+
+
+def media_record(probe):
     video = probe.video
     if not video and not probe.audio:
         raise StoreError("unsupported_media", "Import a video, image or audio file.")
@@ -136,9 +138,14 @@ def inspect_import(path, limits, started):
     return metadata, media_type, suffix
 
 
+def _file_signature(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 class AssetService:
-    def __init__(self, repository):
+    def __init__(self, repository, *, reuse_checkpoint_hashes=False):
         self.repository, self.store = repository, repository.store
+        self._checkpoint_hashes = {} if reuse_checkpoint_hashes else None
 
     def _record(self, path, metadata, media_type, provenance, *, validator_version=VALIDATOR_VERSION):
         now = utc_now()
@@ -282,8 +289,9 @@ class AssetService:
                 asset, _ = self.resolve(asset_id)
                 limits.check_bytes(asset.size_bytes)
                 limits.check_duration(asset.metadata.duration_us)
+                limits.check_picture(asset.metadata.width, asset.metadata.height)
             except StoreError as unavailable:
-                if unavailable.code in {"asset_missing", "asset_changed", "asset_expired", "import_too_large", "import_too_long"}:
+                if unavailable.code in {"asset_missing", "asset_changed", "asset_expired", "import_too_large", "import_too_long", "import_resolution_limit"}:
                     continue
                 raise
             log_event("youtube_saved_source_reused", stage="import", asset_id=asset.id, outcome="completed")
@@ -300,9 +308,29 @@ class AssetService:
             path = self.repository._path(key)
             if not path.is_file():
                 raise StoreError("asset_missing", "The stored asset is missing. Reimport the original.", 404)
-        if asset.validator_version not in ASSET_VALIDATORS or path.stat().st_size != asset.size_bytes or sha256_file(path) != asset.sha256:
+        path = self.store.check(path)
+        try:
+            info = path.stat()
+            valid = (asset.validator_version in ASSET_VALIDATORS and info.st_size == asset.size_bytes
+                     and self._matches_hash(path, asset.sha256, info))
+        except FileNotFoundError as error:
+            raise StoreError("asset_missing", "The stored asset is missing. Reimport the original.", 404) from error
+        if not valid:
             raise StoreError("asset_changed", "The artifact no longer matches its validated bytes. Reimport it.", 409)
         return asset, self.store.check(path)
+
+    def _matches_hash(self, path, expected, info):
+        verified = self._checkpoint_hashes
+        if verified is None:
+            return sha256_file(path) == expected
+        key = path, expected
+        signature = _file_signature(info)
+        if verified.get(key) == signature:
+            return True
+        if sha256_file(path) != expected or _file_signature(path.stat()) != signature:
+            return False
+        verified[key] = signature
+        return True
 
     def discard_unregistered_asset(self, asset, path):
         """A lost commit acknowledgement cannot authorize deleting a checkpoint."""

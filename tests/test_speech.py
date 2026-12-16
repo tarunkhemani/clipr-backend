@@ -52,6 +52,19 @@ def test_word_occurrences_preserve_pause_confidence_and_microseconds():
     assert first.segment_texts == ["Go, go!"] and first.raw_asr_asset_id == "3" * 32
 
 
+@pytest.mark.parametrize("requested_language", [None, "el"])
+def test_groq_modern_greek_label_keeps_measured_text_and_source_offset(requested_language):
+    payload = {"text": "Γεια σας!", "language": "Modern Greek (1453-)", "words": [
+        {"word": "Γεια", "start": 0.12, "end": 0.3},
+        {"word": "σας!", "start": 0.32, "end": 0.6}],
+        "segments": [{"text": "Γεια σας!", "start": 0.1, "end": 0.64}]}
+    transcript, warnings = normalized(payload, requested_language=requested_language, source_start_us=7_000_000)
+    assert transcript.language == "el" and transcript.timing_granularity == "word"
+    assert transcript.text == "Γεια σας!" and not warnings
+    assert [(word.text, word.source.start_us, word.source.end_us) for word in transcript.words] == [
+        ("Γεια", 7_120_000, 7_300_000), ("σας!", 7_320_000, 7_600_000)]
+
+
 def test_segment_timing_is_never_split_into_fabricated_words():
     payload = response()
     payload.pop("words")
@@ -75,6 +88,22 @@ def test_conflicting_word_track_can_use_complete_valid_segments():
         normalized(payload)
     del payload["segments"]
     with pytest.raises(MediaError, match="no timed segments"):
+        normalized(payload)
+
+
+def test_last_word_overrun_retains_bounded_phrases_without_clamping():
+    payload = response()
+    payload["words"][-1]["end"] = 1.48
+    transcript, warnings = normalized(payload, source_start_us=62_780_000)
+    assert transcript.timing_granularity == "segment" and not transcript.words
+    assert transcript.segment_texts == ["Go, go!"]
+    assert transcript.segments == [Interval(start_us=62_880_000, end_us=63_730_000)]
+    assert any("exceed the audio duration" in warning for warning in warnings)
+
+    with pytest.raises(MediaError, match="outside"):
+        normalized({**payload, "segments": []})
+    payload["words"][0]["end"] = 1.1
+    with pytest.raises(MediaError, match="outside"):
         normalized(payload)
 
 

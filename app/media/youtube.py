@@ -225,7 +225,7 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
                         current_sizes[path] = length
             except FileNotFoundError:
                 continue  # A finished merge may remove its own input streams.
-        if size > 2 * limits.max_bytes + 1024 * 1024:
+        if limits.max_bytes and size > 2 * limits.max_bytes + 1024 * 1024:
             raise StoreError("import_too_large", "Download temporary files exceeded the byte limit.", 413)
         # Track each media file: audio and the merged output can grow while a
         # completed video track is removed. Sidecar writes do not renew the clock.

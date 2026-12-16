@@ -114,8 +114,10 @@ def _candidate(page, links, video_id, youtube, limits):
     if suffix not in VIDEO_TYPES or file.get("mime") != VIDEO_TYPES[suffix] or not all(type(file.get(k)) is int and file[k] > 0 for k in ("size", "width", "height")):
         return None
     duration = file.get("duration")
-    if (type(duration) not in {int, float} or not 0 < duration <= limits.max_duration_seconds or not math.isfinite(duration)
-            or file["size"] > limits.max_bytes or not re.fullmatch(r"[0-9a-f]{40}", file.get("sha1", ""))):
+    if (type(duration) not in {int, float} or duration <= 0 or not math.isfinite(duration)
+            or (limits.max_duration_seconds and duration > limits.max_duration_seconds)
+            or (limits.max_bytes and file["size"] > limits.max_bytes)
+            or not re.fullmatch(r"[0-9a-f]{40}", file.get("sha1", ""))):
         return None
     media = urlsplit(file["url"])
     if (media.scheme != "https" or media.netloc != "upload.wikimedia.org" or media.fragment

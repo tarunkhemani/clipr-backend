@@ -1,5 +1,6 @@
 """Resolve the selected MP4 for a generated clip and reuse its saved exports."""
 from app.domain.clip_review import ClipOutput, clip_picture_and_sound_hash
+from app.domain.output_transform import OutputRates
 from app.domain.records import JobRequest
 from app.storage.clip_review_service import ClipReviewService
 from app.storage.repository import StoreError
@@ -10,13 +11,19 @@ class ClipOutputService:
         self.jobs = jobs
         self.repo = jobs.repository
 
-    def _matching_export(self, job, sequence):
+    def _matching_export(self, job, sequence, rates):
         offset = 0
         while True:
             page = self.repo.list_jobs(job.project_id, kind="export", sequence_id=sequence.id, limit=20, offset=offset)
             for render in page:
-                if render.client_id == job.client_id and sequence in self.repo.get_revision(job.project_id, render.revision).snapshot.sequences:
-                    return render
+                if (render.client_id != job.client_id
+                        or self.repo.output_rates(job.project_id, render.revision, sequence.id) != rates
+                        or sequence not in self.repo.get_revision(job.project_id, render.revision).snapshot.sequences):
+                    continue
+                if (render.state == "completed" and rates != OutputRates()
+                        and self.repo.exported_rates(self.repo.get_export(render.export_ids[0])) != rates):
+                    continue
+                return render
             if len(page) < 20:
                 return None
             offset += len(page)
@@ -41,14 +48,18 @@ class ClipOutputService:
         if sequence is None:
             return original, None
         original.include_gameplay = bool(sequence.arcade_loop)
+        rates = self.repo.output_rates(job.project_id, revision.revision, sequence.id)
+        original.clip_rate, original.gameplay_rate = rates.clip_rate, rates.gameplay_rate
         original.include_captions = sequence.reviewed_cut.captions_enabled if sequence.reviewed_cut else bool(sequence.captions)
-        if sequence.captured_clip.original_sequence_hash == clip_picture_and_sound_hash(sequence):
+        if (rates == OutputRates()
+                and sequence.captured_clip.original_sequence_hash == clip_picture_and_sound_hash(sequence)):
             return original, None
-        render = self._matching_export(job, sequence)
+        render = self._matching_export(job, sequence, rates)
         if render and render.state == "completed":
             export = self.repo.get_export(render.export_ids[0])
+            duration_us = self.repo.get_asset(export.asset_id).metadata.duration_us
             return original.model_copy(update={"media_job_id": render.id, "media_revision": render.revision,
-                                               "media_asset_id": export.asset_id, "export_id": export.id}), render
+                "media_asset_id": export.asset_id, "export_id": export.id, "media_duration_us": duration_us}), render
         return original.model_copy(update={"state": render.state if render else "unscheduled"}), render
 
     def read(self, job, output_id, *, revision=None, parameters=None):

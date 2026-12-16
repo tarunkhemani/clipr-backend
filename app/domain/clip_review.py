@@ -7,6 +7,7 @@ from app.domain.base import Contract, Id, PositiveInt, Text, TimeUs, Versioned
 from app.domain.captions import CaptionTrack
 from app.domain.dialogue import DialogueUnit
 from app.domain.hashing import digest
+from app.domain.output_transform import NORMAL_RATE, SpeedRate
 from app.domain.records import Asset
 from app.domain.timeline import CaptionStyle, ClipReviewDecision, FramingOverride, Interval, Sequence
 
@@ -28,11 +29,13 @@ class ClipOutputOptions(Contract):
     expected_revision: PositiveInt
     include_captions: bool | None = Field(default=None, strict=True)
     include_gameplay: bool | None = Field(default=None, strict=True)
+    clip_rate: SpeedRate | None = None
+    gameplay_rate: SpeedRate | None = None
 
     @model_validator(mode="after")
     def has_choice(self):
-        if self.include_captions is None and self.include_gameplay is None:
-            raise ValueError("Choose captions or gameplay for this clip")
+        if all(value is None for value in (self.include_captions, self.include_gameplay, self.clip_rate, self.gameplay_rate)):
+            raise ValueError("Choose captions, gameplay or speed for this clip")
         return self
 
 
@@ -44,10 +47,13 @@ class ClipOutput(Versioned):
     editable: bool
     include_captions: bool
     include_gameplay: bool
+    clip_rate: SpeedRate = Field(default=NORMAL_RATE, exclude_if=lambda rate: rate == NORMAL_RATE)
+    gameplay_rate: SpeedRate = Field(default=NORMAL_RATE, exclude_if=lambda rate: rate == NORMAL_RATE)
     state: Literal["ready", "unscheduled", "queued", "running", "failed", "partial", "cancelled"]
     media_job_id: Id
     media_revision: PositiveInt
     media_asset_id: Id
+    media_duration_us: TimeUs | None = Field(default=None, exclude_if=lambda value: value is None)
     export_id: Id | None = None
 
 
@@ -62,6 +68,8 @@ class ClipReview(Versioned):
     cut_id: Id | None = None
     selection_method: Literal["reviewed", "model_transcript", "model_shortlist", "transcript_draft", "legacy", "manual"]
     include_gameplay: bool
+    clip_rate: SpeedRate = Field(default=NORMAL_RATE, exclude_if=lambda rate: rate == NORMAL_RATE)
+    gameplay_rate: SpeedRate = Field(default=NORMAL_RATE, exclude_if=lambda rate: rate == NORMAL_RATE)
     include_captions: bool
     proposed: Interval | None = None
     before: DialogueUnit | None = None
@@ -94,6 +102,8 @@ class ClipReviewEdit(Versioned):
     output_asset_id: Id | None = None
     interval: Interval
     include_gameplay: bool | None = Field(default=None, strict=True)
+    clip_rate: SpeedRate | None = None
+    gameplay_rate: SpeedRate | None = None
     include_captions: bool | None = Field(default=None, strict=True)
     caption_text: dict[Id, Text] = Field(default_factory=dict, max_length=10_000)
     caption_style: CaptionStyle | None = None

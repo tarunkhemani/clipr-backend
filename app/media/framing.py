@@ -16,6 +16,7 @@ from app.media.errors import MediaError
 from app.media.normalization import geometry_for
 
 FRAMING_VERSION = "framing-v1"
+INTERLEAVED_CHROMA_FORMATS = {"nv12", "nv16", "nv21", "uyvy422", "yuyv422", "yvyu422"}
 
 
 def fail(code, message):
@@ -81,6 +82,16 @@ def _fixed_size(width, height, sar, key, spec):
     cw, ch = math.floor(width * key.width), math.floor(height * key.height)
     sw, sh = _contain(Fraction(cw, ch) * sar, spec)
     return cw, ch, sw, sh
+
+
+def _exact_crop(video, width, height, x, y):
+    pixel_format = video.pixel_format or ""
+    if pixel_format.endswith(("le", "be")) or pixel_format in INTERLEAVED_CHROMA_FORMATS:
+        # An unaligned exact crop can start inside a multi-byte chroma sample.
+        # Align the origin on the filter's negotiated grid and keep the aperture size.
+        x = f"hsub*floor((({x})+0.5)/hsub)"
+        y = f"vsub*floor((({y})+0.5)/vsub)"
+    return f"crop={width}:{height}:x='{x}':y='{y}':exact=1"
 
 
 def panel_geometry(spec, destination):
@@ -158,12 +169,13 @@ def panel_filters(video, spec, panels, input_label, output_label, *, phase=Fract
     return filters
 
 
-def framing_filters(video, spec, mode, *, crop=(), crop_x=None, phase=Fraction(0)):
+def framing_filters(video, spec, mode, *, crop=(), crop_x=None, phase=Fraction(0), speed=Fraction(1)):
     mode = layout_mode(mode)
     geometry = framing_geometry(video, spec, mode)
     rotation = geometry.rotation_degrees
     filters = {0: [], 90: ["transpose=cclock"], 180: ["hflip", "vflip"], 270: ["transpose=clock"]}[rotation]
-    clock = f"(t+{phase.numerator}/{phase.denominator})"
+    seconds = "t" if speed == 1 else f"t*{speed.numerator}/{speed.denominator}"
+    clock = f"({seconds}+{phase.numerator}/{phase.denominator})"
     if mode != "manual":
         if crop:
             raise fail("invalid_framing", "Saved crop rectangles require manual framing.")
@@ -178,8 +190,8 @@ def framing_filters(video, spec, mode, *, crop=(), crop_x=None, phase=Fraction(0
             if len(expression) > 16000 or not re.fullmatch(r"[a-z0-9.,()+*/ -]+", expression):
                 raise fail("invalid_crop_expression", "The crop position is not a supported expression.")
             expression = re.sub(r"\bt\b", clock, expression)
-            x = f"'max(0,min(({expression}),{geometry.scaled_width - spec.width}))'"
-        return filters + [f"crop={spec.width}:{spec.height}:{x}:{-geometry.offset_y}:exact=1"]
+            x = f"max(0,min(({expression}),{geometry.scaled_width - spec.width}))"
+        return filters + [_exact_crop(video, spec.width, spec.height, x, -geometry.offset_y)]
 
     if not crop or crop_x is not None:
         raise fail("invalid_framing", "Manual framing requires saved rectangles without a second crop expression.")
@@ -196,7 +208,7 @@ def framing_filters(video, spec, mode, *, crop=(), crop_x=None, phase=Fraction(0
         # Crop directly for fixed apertures: no perspective resampling is needed.
         cw, ch, sw, sh = _fixed_size(width, height, sar, crop[0], spec)
         x, y = (_linear(crop, field, clock) for field in ("x", "y"))
-        filters += [f"crop={cw}:{ch}:x='max(0,min(iw-ow,iw*({x})))':y='max(0,min(ih-oh,ih*({y})))':exact=1"]
+        filters.append(_exact_crop(video, cw, ch, f"max(0,min(iw-ow,iw*({x})))", f"max(0,min(ih-oh,ih*({y})))"))
         filters += [f"scale={sw}:{sh}:flags=lanczos", "setsar=1"]
     else:
         # The crop filter evaluates width/height only at initialization. Mapping
@@ -204,7 +216,10 @@ def framing_filters(video, spec, mode, *, crop=(), crop_x=None, phase=Fraction(0
         # the following scale restores the rectangle's actual display aspect.
         rate = spec.frame_rate.fraction()
         def frame_clock(variable):
-            return f"({variable}*{rate.denominator}/{rate.numerator}+{phase.numerator}/{phase.denominator})"
+            # These filters count the first frame as 1. Keep the saved
+            # one-frame phase while spacing subsequent samples on the source clock.
+            index = variable if speed == 1 else f"({variable}*{speed.numerator}-{speed.numerator - speed.denominator})"
+            return f"({index}*{rate.denominator}/{rate.numerator * speed.denominator}+{phase.numerator}/{phase.denominator})"
         x, y, w, h = (_linear(crop, field, frame_clock("in")) for field in ("x", "y", "width", "height"))
         x, y = f"max(0,min(1-({w}),({x})))", f"max(0,min(1-({h}),({y})))"
         filters += [f"perspective=x0='W*({x})':y0='H*({y})':x1='W*(({x})+({w}))':y1='H*({y})':"

@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from app.core.settings import get_settings
 from app.domain.base import new_id
 from app.domain.dialogue_discovery import wire
+from app.domain.output_transform import OutputRates
 from app.domain.timeline import CaptionCue, CaptionStyle, Interval, ReviewedCut, Sequence, SequenceItem, Transcript, Word
 from app.media.captions import track_from_sequence
 from app.media.clip_edit import retimed_cues, reviewed_shots
@@ -68,6 +69,23 @@ def test_uploaded_clip_reopens_without_speech_and_exports_original_streams(repo,
             assert sequence["reviewed_cut"]["source"] == interval and not sequence["reviewed_cut"]["captions_enabled"]
             assert edited["captions"] is None and bool(sequence["audio"]) == has_audio
             assert client.post(review + "/sequence", json=edit).json() == edited
+            first_revision = edited["current_revision"]
+            speed = client.post(review + "/sequence", json={**edit, "expected_revision": first_revision, "gameplay_rate": "5/4"})
+            if has_audio:
+                assert speed.status_code == 200, speed.text
+                edited = speed.json()
+                assert edited["gameplay_rate"] == "5/4" and edited["sequence"] == sequence
+                before_hashes = repo.hashes(project["id"], first_revision)
+                assert {key for key, value in repo.hashes(project["id"], edited["current_revision"]).items()
+                        if value != before_hashes[key]} == {f"render:{sequence['id']}"}
+            else:
+                assert speed.status_code == 422 and speed.json()["error"]["code"] == "gameplay_speed_without_panel"
+            faster = client.post(review + "/sequence", json={**edit, "expected_revision": edited["current_revision"],
+                "clip_rate": "3/2"})
+            assert faster.status_code == 200, faster.text
+            edited = faster.json()
+            assert edited["sequence"] == sequence and edited["clip_rate"] == "3/2"
+            assert edited.get("gameplay_rate", "1/1") == ("5/4" if has_audio else "1/1")
             with closing(Database(repo.store.root)) as db:
                 reopened = Repository(db)
                 assert ClipReviewService(reopened).read(job.id, job.revision).model_dump(mode="json") == edited
@@ -78,10 +96,28 @@ def test_uploaded_clip_reopens_without_speech_and_exports_original_streams(repo,
                 assert export.state == "completed", export.errors
                 record = reopened.get_export(export.export_ids[0])
                 assert not record.caption_sidecars
+                assert reopened.exported_rates(record) == OutputRates("3/2", "5/4" if has_audio else "1/1")
+                if has_audio:
+                    versions = {**record.dependency_versions, "renderer": record.renderer_version, "preset": record.preset_version}
+                    key = f"render:{sequence['id']}"
+                    gameplay_hash = reopened.hashes(project["id"], edited["current_revision"], versions, ignore_clip_rate=True)[key]
+                    assert reopened.exported_rates(record.model_copy(update={"input_hash": gameplay_hash})) == OutputRates(gameplay_rate="5/4")
+                    legacy_hash = reopened.hashes(project["id"], first_revision, versions)[key]
+                    assert reopened.exported_rates(record.model_copy(update={"input_hash": legacy_hash})) == OutputRates()
                 _, result_path = AssetService(reopened).resolve(record.asset_id)
                 video = validate_media(result_path, required=("video", "audio") if has_audio else ("video",))
                 assert (video.audio is not None) == has_audio
-                assert abs(video.duration_us - 720_000) < 1_000_000 / 30
+                assert video.video.duration_us == 500_000
+                if has_audio:
+                    assert video.audio.duration_us == 480_000
+            if has_audio:
+                old = client.get(f"{path}/revisions/{first_revision}").json()
+                restored = client.post(f"{path}/revisions", json={"expected_revision": edited["current_revision"],
+                    "snapshot": old["snapshot"], "restore_from_revision": first_revision})
+                assert restored.status_code == 201, restored.text
+                restored_review = client.get(review, params={"revision": job.revision}).json()
+                assert "gameplay_rate" not in restored_review and "clip_rate" not in restored_review
+                assert repo.hashes(project["id"], restored.json()["revision"]) == before_hashes
             assert client.get(f"/api/v1/assets/{source['id']}/content").content == original.read_bytes()
 from test_whole_transcript import DETAILS
 
@@ -127,17 +163,50 @@ def test_uploaded_audio_can_opt_into_captions_and_hide_them_after_saving(repo, m
         initial = client.get(review, params={"revision": job.revision}).json()
         assert initial["include_captions"] and initial["analysis_id"] in job.transcription_ids
         edit = {"revision": job.revision, "expected_revision": initial["current_revision"],
-                "interval": {"start_us": 0, "end_us": 1_000_000}}
+                "interval": {"start_us": 0, "end_us": 1_000_000}, "gameplay_rate": "3/2", "clip_rate": "3/2"}
         saved = client.post(review + "/sequence", json=edit)
         assert saved.status_code == 200, saved.text
         track = saved.json()["captions"]
         assert track["groups"]
+        edit.pop("gameplay_rate")
+        edit.pop("clip_rate")
         hidden = client.post(review + "/sequence", json={**edit, "include_captions": False,
             "expected_revision": saved.json()["current_revision"]}).json()
         assert hidden["captions"] is None and not hidden["include_captions"]
+        assert hidden["gameplay_rate"] == hidden["clip_rate"] == "3/2"
         restored = client.post(review + "/sequence", json={**edit, "include_captions": True,
             "expected_revision": hidden["current_revision"]}).json()
-        assert restored["captions"] == track and len(provider.calls) == 1
+        assert restored["captions"] == track and restored["gameplay_rate"] == restored["clip_rate"] == "3/2"
+        assert len(provider.calls) == 1
+        sequence_id = restored["sequence"]["id"]
+        request = {"project_id": project["id"], "revision": restored["current_revision"], "sequence_id": sequence_id}
+        preview = client.post(path + "/previews", json={"revision": request["revision"], "sequence_id": sequence_id, "mode": "exact"})
+        assert preview.status_code == 201, preview.text
+        response = client.post("/api/v1/jobs", json={**request, "kind": "export", "idempotency_key": "captioned-speed"})
+        assert response.status_code == 202, response.text
+        exported = finish(Worker(repo), response.json()["id"])
+        assert exported.state == "completed", exported.errors
+        record = repo.get_export(exported.export_ids[0])
+        assert repo.get_asset(record.asset_id).sha256 == repo.get_asset(preview.json()["asset_id"]).sha256
+        manifest = client.get(f"/api/v1/jobs/{exported.id}/outputs/{record.asset_id}/playback",
+                              params={"revision": record.revision})
+        assert manifest.status_code == 200, manifest.text
+        playback = manifest.json()
+        assert playback["clip_rate"] == "3/2" and playback["output_duration_us"] == 666_667
+        assert playback["sequence"]["duration_us"] == 1_000_000
+        assert playback["captions"]["duration_us"] == 666_667 and playback["captions_burned"]
+        for canonical, timed in zip(track["groups"], playback["captions"]["groups"], strict=True):
+            assert canonical["word_ids"] == timed["word_ids"] and canonical["text"] == timed["text"]
+            assert timed["timeline"] == {key: (source * 2 + 2) // 3 for key, source in canonical["timeline"].items()}
+        from app.domain.captions import CaptionTrack
+        from app.media.ass_captions import render_srt
+        for extension in ("ass", "srt"):
+            sidecar = client.get(f"/api/v1/exports/{record.id}/captions/{extension}")
+            assert sidecar.status_code == 200, sidecar.text
+            if extension == "srt":
+                assert sidecar.text == render_srt(CaptionTrack.model_validate(playback["captions"]))
+            else:
+                assert "Dialogue: 0," in sidecar.text
 
 
 def test_trim_preserves_reviewed_phrase_splits_on_the_original_clock():

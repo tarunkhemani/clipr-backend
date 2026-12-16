@@ -303,7 +303,7 @@ class ResourceService:
         record = ExecutionUsage.model_validate(row)
         if self.clock() >= record.deadline_at:
             raise StoreError("job_time_limit", "This job exceeded its execution deadline. Completed earlier work is preserved.", 408)
-        if storage:
+        if storage and record.max_generated_bytes:
             paths = {r["path"]: r["directory"] for r in connection.execute(sa.select(t.execution_paths).where(
                 t.execution_paths.c.execution_id == record.id)).mappings()}
             if self.owned_bytes(paths) > record.max_generated_bytes:
@@ -448,6 +448,7 @@ class ExecutionContext:
         self.id, self.owner_id = job_id or new_id(), owner_id or new_id()
         self.owner_check, self.on_wait = owner_check, on_wait
         self.paths, self.generated_bytes, self.peak_bytes = {}, 0, 0
+        self.stored_bytes = 0
         self.failure, self.record, self.monitor = None, None, None
         self.async_import_lease = False
         self.lock, self.stopped = threading.RLock(), threading.Event()
@@ -513,9 +514,10 @@ class ExecutionContext:
         if check_owner and self.owner_check and (force or now - self.last_owner >= .25):
             self.owner_check()
             self.last_owner = now
+        storage_limit = self.service.settings.local_max_storage_bytes
         with self.files_lock:
             generated = self.service.owned_bytes(paths)
-            stored = self.service.stored_media_bytes() if force or now - self.last_global >= .25 else self.stored_bytes
+            stored = self.service.stored_media_bytes() if storage_limit and (force or now - self.last_global >= .25) else self.stored_bytes
         with self.lock:
             self.generated_bytes = generated
             self.peak_bytes = max(self.peak_bytes, generated)
@@ -525,9 +527,9 @@ class ExecutionContext:
             save = persist and (force or now - self.last_saved >= .25)
             if save:
                 self.last_saved = now
-        if generated + additional_bytes > self.record.max_generated_bytes:
+        if self.record.max_generated_bytes and generated + additional_bytes > self.record.max_generated_bytes:
             self.abort(StoreError("job_storage_budget", "This execution exceeded its generated-media budget. Original assets are preserved.", 413))
-        if (generated or additional_bytes) and stored + additional_bytes > self.service.settings.local_max_storage_bytes:
+        if storage_limit and (generated or additional_bytes) and stored + additional_bytes > storage_limit:
             self.abort(StoreError("execution_storage_limit", "Media storage reached the configured local byte limit.", 413))
         if (generated or additional_bytes) and shutil.disk_usage(self.service.store.root).free < additional_bytes + self.service.settings.import_disk_reserve_bytes:
             self.abort(StoreError("execution_disk_capacity", "Free disk space reached the configured media reserve.", 429, retryable=True))

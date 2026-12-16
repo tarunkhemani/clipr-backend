@@ -1,10 +1,12 @@
 from pathlib import PurePosixPath
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 
 import sqlalchemy as sa
 
 from app.domain.base import new_id, utc_now
 from app.domain.hashing import dependency_hashes, digest
+from app.domain.output_transform import NORMAL_RATE, OutputRates
 from app.domain.records import Asset, Export, Job, Project, ProjectCreate, ProjectRevision
 from app.domain.proxy import AnalysisProxy
 from app.domain.speech import SpeechAnalysis
@@ -12,6 +14,8 @@ from app.domain.narration import Narration
 from app.domain.timeline import EditSnapshot
 from app.media.errors import MediaError
 from app.storage import tables as t
+
+RATE_COLUMNS = (t.clip_rates.c.clip_rate, t.render_transforms.c.gameplay_rate)
 
 
 class StoreError(MediaError):
@@ -415,13 +419,46 @@ class Repository:
             connection.execute(t.revision_assets.insert(), [{"project_id": project_id, "revision": number, "asset_id": a} for a in snapshot.asset_ids])
         return revision
 
-    def save(self, project_id, expected_revision, snapshot=None, *, name=None, archived=None, add_asset=None, connection=None):
+    def _output_rates(self, connection, project_id, revision, sequence_id=None):
+        rates = {}
+        for column in RATE_COLUMNS:
+            table = column.table
+            query = sa.select(table.c.sequence_id, column).where(
+                table.c.project_id == project_id, table.c.revision == revision)
+            if sequence_id is not None:
+                query = query.where(table.c.sequence_id == sequence_id)
+            for target, rate in connection.execute(query):
+                rates[target] = replace(rates.get(target, OutputRates()), **{column.name: rate})
+        return rates
+
+    def output_rates(self, project_id, revision, sequence_id):
+        with self.engine.connect() as connection:
+            return self._output_rates(connection, project_id, revision, sequence_id).get(sequence_id, OutputRates())
+
+    def exported_rates(self, export):
+        rates = self.output_rates(export.project_id, export.revision, export.sequence_id)
+        if rates == OutputRates():
+            return rates
+        versions = {**export.dependency_versions, "renderer": export.renderer_version, "preset": export.preset_version}
+        key = f"render:{export.sequence_id}"
+        if export.input_hash == self.hashes(export.project_id, export.revision, versions)[key]:
+            return rates
+        # Session 5 workers honored gameplay speed and left the main clip at 1×.
+        if rates.clip_rate != NORMAL_RATE and rates.gameplay_rate != NORMAL_RATE and export.input_hash == self.hashes(
+                export.project_id, export.revision, versions, ignore_clip_rate=True)[key]:
+            return OutputRates(gameplay_rate=rates.gameplay_rate)
+        return OutputRates()
+
+    def save(self, project_id, expected_revision, snapshot=None, *, name=None, archived=None, add_asset=None,
+             restore_from_revision=None, output_rates_change=None, connection=None):
         with (self.engine.begin() if connection is None else nullcontext(connection)) as connection:
             project = self._project(connection, project_id)
             if project.current_revision != expected_revision:
                 raise StoreError("revision_conflict", "Newer edits exist. Reload the current revision before saving.", 409, current_revision=project.current_revision)
             if snapshot is None:
                 snapshot = self._revision(connection, project_id).snapshot
+            if restore_from_revision is not None and snapshot != self._revision(connection, project_id, restore_from_revision).snapshot:
+                raise StoreError("restore_snapshot_mismatch", "The snapshot does not match the revision being restored.", 409)
             if add_asset and add_asset not in snapshot.asset_ids:
                 snapshot = snapshot.model_copy(update={"asset_ids": [*snapshot.asset_ids, add_asset]})
             snapshot = self._validate_snapshot(connection, snapshot)
@@ -433,14 +470,31 @@ class Repository:
                 raise StoreError("revision_conflict", "Newer edits exist. Reload the current revision before saving.", 409,
                                  current_revision=self._project(connection, project_id).current_revision)
             revision = self._insert_revision(connection, project_id, updated.current_revision, snapshot)
+            rates = self._output_rates(connection, project_id, restore_from_revision or expected_revision)
+            if output_rates_change:
+                sequence_id, choice = output_rates_change
+                rates[sequence_id] = choice
+            for column in RATE_COLUMNS:
+                rows = []
+                for sequence in snapshot.sequences:
+                    rate = getattr(rates.get(sequence.id, OutputRates()), column.name)
+                    if rate != NORMAL_RATE and (column.name == "clip_rate" or sequence.arcade_loop):
+                        rows.append({"project_id": project_id, "revision": revision.revision,
+                                     "sequence_id": sequence.id, column.name: rate})
+                if rows:
+                    connection.execute(column.table.insert(), rows)
         return revision
 
-    def hashes(self, project_id, revision, versions=None, *, connection=None):
+    def hashes(self, project_id, revision, versions=None, *, connection=None, ignore_clip_rate=False):
         with (self.engine.connect() if connection is None else nullcontext(connection)) as connection:
             project = self._project(connection, project_id)
             snapshot = self._revision(connection, project_id, revision).snapshot
             hashes = {a: self._asset(connection, a)[0].sha256 for a in snapshot.asset_ids}
-        return dependency_hashes(snapshot, hashes, language=project.language, profile=project.content_profile, versions=versions)
+            rates = self._output_rates(connection, project_id, revision)
+        if ignore_clip_rate:
+            rates = {key: replace(value, clip_rate=NORMAL_RATE) for key, value in rates.items()}
+        return dependency_hashes(snapshot, hashes, language=project.language, profile=project.content_profile,
+                                 versions=versions, output_rates=rates)
 
     def record_export(self, export: Export, *, artifact=None, sidecar_artifacts=(), connection=None):
         export = Export.model_validate(export.model_dump(mode="json"))

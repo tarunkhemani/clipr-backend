@@ -14,6 +14,7 @@ from app.domain.speech import TranscriptionRequest
 from app.domain.timeline import Interval, ScriptWord
 from app.domain.hashing import digest
 from app.media.errors import MediaError, public_error
+from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION
 from app.media.subject_tracking import SHOT_REGIONS_VERSION
 from app.storage.asset_service import AssetService, inspect_asset
 from app.storage.narration_service import NarrationService
@@ -120,6 +121,9 @@ def select_clips(context, source, path):
                           if key not in {"shot_detection", "subject_tracking", "shot_composition", "shot_regions",
                                          "shot_caption_clearance", "shot_panels", "transcript_framing", "fit_caption_band", "clip_framing",
                                          "caption_fallback"}}
+    if selection_versions.get("renderer") == EXPORT_VERSION:
+        # Keep saved selection hashes stable across the crop-only renderer update.
+        selection_versions["renderer"] = LEGACY_EXPORT_VERSION
     selection_hash = digest({"source": source_hash, "options": options.model_dump(mode="json"),
                              "versions": selection_versions, "model": plan.parameters.get("text_model", plan.parameters.get("gemini_model")),
                              **({"provider": plan.parameters["text_provider"]} if "text_provider" in plan.parameters else {}),
@@ -224,12 +228,21 @@ def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=
     if cached:
         return cached
     path = context.repository.store.check(path)
-    metadata, media_type = inspect_asset(path, require_audio=kind == "short")
+    from app.media.export import EXPORT_VALIDATOR_VERSION
+    from app.media.render_capture import render_validation
+    from app.storage.asset_service import media_record
+    checked = render_validation(path, EXPORT_VALIDATOR_VERSION) if kind == "clip" else None
+    metadata, media_type = media_record(checked.metadata) if checked else inspect_asset(path, require_audio=kind == "short")
     if metadata.kind != "video":
         raise StoreError("invalid_export", "Creation outputs must be validated videos.")
     parents = sorted({aid for stage, result in context.claim.results.items() if stage != context.claim.stage
                       for aid in result.artifact_ids})
-    asset = assets._record(path, metadata, media_type, Provenance(origin="derived", parent_asset_ids=parents))
+    try:
+        asset = assets._record(path, metadata, media_type, Provenance(origin="derived", parent_asset_ids=parents))
+    except FileNotFoundError as error:
+        raise StoreError("asset_missing", "The rendered file is missing.", 404) from error
+    if checked:
+        checked.verify_hash(asset.sha256)
     from app.storage.playback_service import captured_recipe, write_playback_data
     if saved_recipe is None:
         recipe = captured_recipe(context.repository, job, asset.id, getattr(context, "render_recipes", {}), path)
@@ -280,7 +293,6 @@ def clip_results(context, processed, *, shot_analysis=None):
 def recover_rendered_clips(context, candidates, directory):
     """Carry checked MP4s into a saved-selection retry with revision-bound playback."""
     from shutil import copyfile
-    from app.media.export import EXPORT_VERSION
     from app.media.versions import render_fingerprints
     from app.storage.asset_service import sha256_file
     from app.storage.playback_service import PlaybackService
@@ -346,7 +358,8 @@ def execute(context):
     from app.media.versions import caption_fallback_enabled
     fonts = caption_fallback_enabled.set("caption_fallback" in context.claim.plan.versions)
     try:
-        with capture_renders() as records:
+        with capture_renders(clip_validation=context.claim.stage == "render" and
+                             context.claim.plan.workflow == "clip_extraction") as records:
             context.render_recipes = records
             return _execute(context)
     finally:
