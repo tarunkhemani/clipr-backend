@@ -20,7 +20,7 @@ from app.media.import_limits import ImportLimits
 from app.media.normalization import read_frame_timing
 from app.media.probe import probe_media
 from app.storage.asset_service import AssetService
-from app.storage.playback_service import PlaybackService
+from app.storage.playback_service import PlaybackService, clip_edit_sequence
 from app.storage.repository import StoreError
 from app.storage.resource_service import bounded_operation, capacity
 from app.worker.queue import JobQueue
@@ -154,8 +154,11 @@ class ClipReviewService:
                          or (proposed and decision.source != proposed)
                          or decision.source.end_us > asset.metadata.duration_us):
             raise StoreError("clip_review_decision_mismatch", "The saved review belongs to a different cut or source interval.", 409)
-        sequence_id = recipe.sequence.id if recipe else _manual_sequence_id(job_id, asset.id)
-        sequence = next((entry for entry in current.snapshot.sequences if entry.id == sequence_id), None)
+        if recipe:
+            automatic, sequence = clip_edit_sequence(recipe, current.snapshot.sequences)
+        else:
+            sequence_id = _manual_sequence_id(job_id, asset.id)
+            sequence = next((entry for entry in current.snapshot.sequences if entry.id == sequence_id), None)
         if sequence:
             capture, edit = sequence.captured_clip, sequence.reviewed_cut
             if ((recipe and (not capture or (capture.job_id, capture.job_revision, capture.output_asset_id, capture.cut_id,
@@ -166,7 +169,7 @@ class ClipReviewService:
                 raise StoreError("clip_review_sequence_mismatch", "The saved sequence belongs to a different clip or analysis.", 409)
             captions, _ = track_from_sequence(sequence, current.snapshot.transcripts)
         elif recipe and recipe.captions:
-            cues = caption_cues(recipe.captions, recipe.sequence.id)
+            cues = caption_cues(recipe.captions, automatic.id)
             captions = recipe.captions.model_copy(update={"groups": [
                 group.model_copy(update={"id": cue.id}) for group, cue in zip(recipe.captions.groups, cues, strict=True)]})
         else:
@@ -247,7 +250,8 @@ class ClipReviewService:
         if not recipe:
             automatic = None
         elif previous is None or previous.reviewed_cut and previous.reviewed_cut.source != source:
-            _, _, automatic, *_ = framing._capture(job_id, request.output_asset_id, request.revision, workspace.cut_id)
+            _, _, automatic, *_ = framing._capture(job_id, request.output_asset_id, request.revision, workspace.cut_id,
+                                                   edit_revision=current.revision)
         base = previous or automatic
         enabled = workspace.include_captions if request.include_captions is None else request.include_captions
         if enabled and analysis is None:

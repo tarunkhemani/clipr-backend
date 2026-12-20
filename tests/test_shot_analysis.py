@@ -114,7 +114,8 @@ def test_transcript_clips_render_the_opted_in_layout_after_restart(repo, origina
         if method == "model_transcript":
             choice.update(setup="L1", anchor="L1", payoff="L1")
         else:
-            choice.update(clip_number=1, hook=REACTION, start_time=1.2, end_time=4.8)
+            assert "Choose start_line and end_line by number" in contents
+            choice.update(start_line=1, end_line=1)
         return SimpleNamespace(text=wire([choice]))
 
     monkeypatch.setattr("analyzer.generate_text", choose)

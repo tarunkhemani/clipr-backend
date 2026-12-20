@@ -167,29 +167,35 @@ def review_choices(raw, allowed, aliases=None):
     return [choice.model_dump(mode="json") for choice in choices]
 
 
-def request_part(context, parts, selection_hash, kind, prompt, validate, *, cut_id=None, max_tokens=MAX_OUTPUT_TOKENS):
-    context.check()
+def selection_request_key(selection_hash, kind, prompt, cut_id=None, *, prefix=""):
     inputs = {"selection": selection_hash, "kind": kind, "prompt": prompt}
     if cut_id is not None:
         inputs["cut_id"] = cut_id
-    key = digest(inputs)
-    prior = parts.get(key)
-    if prior is not None:
-        data = prior.get("data")
-        if prior.get("hash") != digest({"input": key, "data": data}):
+    return prefix + digest(inputs)
+
+
+def request_part(context, parts, selection_hash, kind, prompt, validate, *, cut_id=None, max_tokens=MAX_OUTPUT_TOKENS,
+                 prefix="", generate_request=None, reserve_repair=None):
+    context.check()
+    key = selection_request_key(selection_hash, kind, prompt, cut_id, prefix=prefix)
+    if key in parts:
+        prior = parts[key]
+        if not isinstance(prior, dict) or "data" not in prior or prior.get("hash") != digest({"input": key, "data": prior["data"]}):
             raise StoreError("checkpoint_mismatch", "A saved selection result no longer matches its validated inputs.", 409)
         try:
-            return key, validate(wire(data)), True
+            return key, validate(wire(prior["data"])), True
         except ValueError as error:
             raise StoreError("checkpoint_mismatch", "A saved selection result has invalid source references or choices.", 409) from error
 
     def generate(contents):
+        if generate_request is not None:
+            return generate_request(contents, max_tokens=max_tokens)
         if not context.queue.resources.remaining_provider_requests(context.claim.job.id):
             raise MediaError("provider_request_budget",
                 "The provider-request budget was exhausted. Dialogue analysis is incomplete.", stage="selection")
         return generate_text(contents, temperature=.15, max_tokens=max_tokens, json_output=True, settings=context.queue.settings)
 
-    data = validated_generate(generate, prompt=prompt, stage="selection", validate=validate)
+    data = validated_generate(generate, prompt=prompt, stage="selection", validate=validate, reserve_repair=reserve_repair)
     context.queue.save_selection_part(context.claim, key, data)
     return key, data, False
 
@@ -415,7 +421,7 @@ def select_dialogue(context, dialogue, options, duration_us, audio, data):
     selector = context.claim.plan.versions["clip_selector"]
     separate_review = selector in REVIEW_VERSIONS
     ranking_settings = data.get("ranking_settings") if selector == RANK_VERSION else None
-    short_refs = context.claim.plan.parameters.get("text_provider") in {"openrouter", "codex"}
+    short_refs = context.claim.plan.parameters.get("text_provider") in {"agentrouter", "openrouter", "codex"}
     scans, reviews, proposals, finalists = [], [], [], []
     examined, reviewed = set(), set()
 

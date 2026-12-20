@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from app.domain.base import Id
+from app.domain.strict_json import strict_json
 from app.media.errors import MediaError
 from app.providers.retry import policy_for
 from app.providers.usage import current_recorder
@@ -52,19 +53,6 @@ class SceneChoice(BaseModel):
 
 CLIPS = TypeAdapter(Annotated[list[ClipChoice], Field(max_length=5)])
 SCENES = TypeAdapter(Annotated[list[SceneChoice], Field(min_length=1, max_length=32)])
-
-
-def strict_json(raw):
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("Duplicate JSON key")
-            result[key] = value
-        return result
-    def constant(value):
-        raise ValueError("Nonfinite JSON number")
-    return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
 
 
 def clip_choices(raw, candidates, duration, *, duration_bounds_us=None, max_choices=5, resolve_candidate=None):
@@ -118,7 +106,7 @@ def script_text(raw, clean):
     return result.strip()
 
 
-def validated_generate(generate, *, prompt, stage, validate):
+def validated_generate(generate, *, prompt, stage, validate, reserve_repair=None):
     """Repair only shape/content violations; never catch transport or local-limit failures."""
     recorder = current_recorder()
     policy = policy_for(recorder)
@@ -145,7 +133,10 @@ def validated_generate(generate, *, prompt, stage, validate):
                 issue = "Return one complete JSON value in the requested format."
             else:
                 issue = "The response must match the requested fields, bounds and source references."
-            available = recorder.reserve_model_repair() if recorder else repairs < policy.max_model_repairs
+            if reserve_repair is not None:
+                available = repairs < policy.max_model_repairs and reserve_repair(repairs)
+            else:
+                available = recorder.reserve_model_repair() if recorder else repairs < policy.max_model_repairs
             if not available:
                 raise MediaError("invalid_model_output", f"The model reached the response repair limit. {issue}",
                     stage=stage) from error

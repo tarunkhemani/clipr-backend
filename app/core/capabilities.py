@@ -46,6 +46,10 @@ def inspect_capabilities(settings: Settings) -> dict:
     result["cookies"] = {"configured": settings.cookie_file is not None, "exists": settings.cookie_file.is_file() if settings.cookie_file else False}
     if settings.text_provider == "codex":
         text_configured = shutil.which(settings.codex_binary)
+    elif settings.text_provider == "agentrouter":
+        text_configured = settings.agentrouter_api_key and settings.agentrouter_model
+        if settings.agentrouter_transport == "codex":
+            text_configured = text_configured and shutil.which(settings.codex_binary)
     else:
         text_configured = settings.openrouter_api_key if settings.text_provider == "openrouter" else settings.gemini_api_key
     result["providers"] = {

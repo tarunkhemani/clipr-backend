@@ -750,11 +750,13 @@ def test_enhanced_bitrate_playlist_does_not_borrow_the_regular_tracks_size():
     assert source_formats(info, 3 * 1024 ** 3)[0]["format_id"] == "616"
 
 
-def test_failed_import_accepts_original_with_saved_clip_settings(api, media, monkeypatch):
+@pytest.mark.parametrize("style", [None, "funny"], ids=["legacy", "style"])
+def test_failed_import_accepts_original_with_saved_clip_settings(api, media, monkeypatch, style):
     from app.domain.base import new_id
     from app.media import youtube
     from app.providers.retry import ProviderError
     from app.worker.runtime import Worker
+    from app.worker.versions import STYLE_SELECTOR_VERSION
     from test_dialogue_ranking import saved_job
 
     app, client = api
@@ -784,6 +786,15 @@ def test_failed_import_accepts_original_with_saved_clip_settings(api, media, mon
     assert repo.saved_youtube_source_ids(URL) == []
     request = {"expected_revision": failed["revision"], "idempotency_key": "replacement", "source_job_id": failed["id"],
                "replacement_asset_id": asset["id"]}
+    draft_url = f"/api/v1/projects/{failed['project_id']}/draft"
+    if style:
+        monkeypatch.setenv("CLIPR_STYLE_CLIPS", "true")
+        get_settings.cache_clear()
+        workspace = client.get(draft_url).json()
+        saved = client.put(draft_url, json={"expected_revision": failed["revision"], "save_id": new_id(),
+            "name": workspace["project"]["name"], "draft": {**workspace["draft"], "clip_style": style}})
+        assert saved.status_code == 200
+        request["expected_revision"] = saved.json()["draft_revision"]
     assert client.post(path, json={**request, "source_job_id": None}).status_code == 409
     other = client.post("/api/v1/assets/upload", content=png(), headers=raw).json()
     assert client.post(path, json={**request, "replacement_asset_id": other["id"]}).status_code == 409
@@ -798,6 +809,11 @@ def test_failed_import_accepts_original_with_saved_clip_settings(api, media, mon
     assert plan.parameters["url"] == URL and plan.parameters["source_asset_id"] == asset["id"]
     assert (plan.parameters["audience"], plan.parameters["include_captions"], plan.parameters["max_clips"]) == ("Comedy", False, 2)
     assert plan.stages == ["import", "transcription", "selection", "render"]
+    if style:
+        assert plan.versions["clip_selector"] == STYLE_SELECTOR_VERSION
+        assert plan.parameters["clip_style"] == plan.parameters["effective_clip_style"] == style
+    else:
+        assert "clip_style" not in plan.parameters
     assert worker.run_once() and repo.get_job(job["id"]).stages[0].artifact_ids == [asset["id"]]
     assert repo.saved_youtube_source_ids(URL) == [asset["id"]]
     def by_url(url):
@@ -810,7 +826,6 @@ def test_failed_import_accepts_original_with_saved_clip_settings(api, media, mon
     reason = "provider_source_unavailable"
     assert by_url(URL)["error"]["code"] == reason
     reason = "provider_verification_required"
-    draft_url = f"/api/v1/projects/{job['project_id']}/draft"
     draft = client.get(draft_url).json()["draft"]
     assert client.put(draft_url, json={"expected_revision": job["revision"], "save_id": new_id(), "name": "Edited source",
                                       "draft": {**draft, "url": "https://www.youtube.com/watch?v=Different_1"}}).status_code == 200
@@ -1056,7 +1071,9 @@ def test_worker_preflight_runtime_limit_and_cookie_preservation(environment, mon
             assert kind != "live", "Live source reached downloading"
             if kind == "bytes":
                 self.params["progress_hooks"][0]({"filename": "fixture", "downloaded_bytes": 101})
-            assert Path(self.params["cookiefile"]) != cookie_source
+            from io import StringIO
+            assert isinstance(self.params["cookiefile"], StringIO)
+            assert not (Path(self.params["outtmpl"]["default"]).parent / "session.cookies").exists()
             path = Path(self.params["outtmpl"]["default"].replace("%(ext)s", "mp4"))
             path.write_bytes(b"test")
             self.run_all_pps("after_move", {**info, "filepath": str(path)})
@@ -1094,6 +1111,24 @@ def test_youtube_access_error_names_the_source_without_exposing_the_stream_url(t
     assert detail["retryable"] is False
     assert detail["message"] == "YouTube denied the import request. Clipr could not download the source video."
     assert "sig=private" not in raw
+
+
+@pytest.mark.parametrize(("cause", "code", "retryable"), [
+    (PermissionError, "provider_network_blocked", False),
+    (ConnectionResetError, "provider_connection", True),
+])
+def test_youtube_network_policy_failure_is_distinct_from_a_connection_reset(cause, code, retryable):
+    from yt_dlp.networking.exceptions import TransportError
+    from yt_dlp.utils import DownloadError, ExtractorError
+    from tools.download_source import youtube_failure
+
+    transport = TransportError(cause=cause("https://example.test/media?sig=private"))
+    extraction = ExtractorError("Unable to download API page", cause=transport)
+    wrapped = DownloadError("YouTube extraction failed", exc_info=(ExtractorError, extraction, None))
+
+    failure = youtube_failure(wrapped)
+    assert (failure.code, failure.stage, failure.status_code, failure.retryable) == (code, "import", None, retryable)
+    assert "sig=private" not in failure.public()["message"]
 
 
 @pytest.mark.parametrize("kind,expected_code", [

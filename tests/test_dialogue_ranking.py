@@ -252,6 +252,49 @@ def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, mo
     for job, card in ((first, old), (second, cards[0])):
         response = client.get(f"/api/v1/jobs/{job.id}/outputs/{card['asset_id']}/playback?revision={job.revision}")
         assert response.status_code == 200 and response.json()["job_id"] == job.id
+    if change_captions or upgrade_renderer:
+        return
+
+    copied, sibling = cards
+    original_path = f"/api/v1/jobs/{first.id}/clip-review"
+    original_query = {"revision": first.revision, "output_asset_id": old["asset_id"]}
+    retry_path = f"/api/v1/jobs/{second.id}/clip-review"
+    copied_query = {"revision": second.revision, "output_asset_id": copied["asset_id"]}
+    wrong_output = client.get(retry_path, params={**copied_query, "output_asset_id": old["asset_id"]})
+    assert wrong_output.status_code == 409 and wrong_output.json()["error"]["code"] == "playback_output_mismatch"
+
+    copied_review = client.get(retry_path, params=copied_query).json()
+    output_path = f"/api/v1/jobs/{second.id}/outputs/{copied['asset_id']}"
+    framing = client.get(output_path + "/framing", params={"revision": second.revision, "cut_id": copied_review["cut_id"]}).json()
+    corrected = client.post(output_path + "/framing", json={"revision": second.revision,
+        "expected_revision": framing["current_revision"], "cut_id": framing["cut_id"], "recipe_hash": framing["recipe_hash"],
+        "item_id": framing["sequence"]["items"][0]["id"], "override": {"mode": "fill"}, "save_id": new_id()})
+    assert corrected.status_code == 200, corrected.text
+    changed = client.post(output_path + "/options", json={"expected_revision": corrected.json()["current_revision"],
+        "clip_rate": "3/2"})
+    assert changed.status_code == 200 and changed.json()["state"] == "queued", changed.text
+    edited = client.get(retry_path, params=copied_query).json()
+    assert edited["sequence"]["id"] == framing["sequence"]["id"] and edited["clip_rate"] == "3/2"
+    assert edited["sequence"]["items"][0]["framing"] == "fill"
+
+    original_review = client.get(original_path, params=original_query).json()
+    original_edit = client.post(original_path + "/sequence", json={**original_query,
+        "expected_revision": original_review["current_revision"], "interval": original_review["proposed"], "clip_rate": "5/4"})
+    assert original_edit.status_code == 200, original_edit.text
+    assert original_edit.json()["sequence"]["id"] != edited["sequence"]["id"]
+    assert client.get(retry_path, params=copied_query).json()["sequence"] == edited["sequence"]
+    sibling_review = client.get(retry_path, params={**copied_query, "output_asset_id": sibling["asset_id"]})
+    assert sibling_review.status_code == 200 and sibling_review.json()["sequence"] is None
+
+    queued, = repo.list_jobs(first.project_id, kind="export", sequence_id=edited["sequence"]["id"])
+    exported = finish(worker, queued.id)
+    assert exported.state == "completed", exported.errors
+    output = client.get(output_path + "/options").json()
+    assert output["state"] == "ready" and output["media_job_id"] == exported.id and output["clip_rate"] == "3/2"
+    media, exported_path = AssetService(repo).resolve(output["media_asset_id"])
+    assert media.id != copied["asset_id"]
+    validate_media(exported_path, required=("video", "audio"))
+    assert client.get(old["download_url"]).content == client.get(copied["download_url"]).content == original
 
 
 def test_compatibility_options_reopen_and_count_is_an_upper_bound(repo, wired, monkeypatch):
@@ -525,22 +568,27 @@ def test_saved_timestamp_failure_recovers_verified_comedy_choices(repo, wired, m
         assert card["selection_method"] == "model_shortlist" and client.get(card["download_url"]).status_code == 200
 
 
-def test_openrouter_free_model_selects_and_renders_a_clip(repo, wired, monkeypatch):
+@pytest.mark.parametrize(("provider", "model"), [("openrouter", DEFAULT_OPENROUTER_MODEL),
+                                                 ("agentrouter", "deepseek-account-fixture")])
+def test_chat_completions_selects_and_renders_a_clip(repo, wired, monkeypatch, provider, model):
     import main
     client, _, speech = wired
     speech.body = wire(long_payload(SOURCE)).encode()
-    monkeypatch.setenv("CLIPR_TEXT_PROVIDER", "openrouter")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-test-key")
+    monkeypatch.setenv("CLIPR_TEXT_PROVIDER", provider)
+    monkeypatch.setenv(f"{provider.upper()}_API_KEY", "offline-test-key")
+    if provider == "agentrouter":
+        monkeypatch.setenv("CLIPR_AGENTROUTER_MODEL", model)
     get_settings.cache_clear()
     monkeypatch.setattr(main, "settings", get_settings())
     calls = []
     fixture = ranked_model(calls)().models
 
     def post(url, *, headers, json, timeout, allow_redirects):
-        assert url == "https://openrouter.ai/api/v1/chat/completions"
+        host = "https://openrouter.ai/api" if provider == "openrouter" else "https://co.agentrouter.org"
+        assert url == f"{host}/v1/chat/completions"
         assert headers["Authorization"] == "Bearer offline-test-key"
-        assert json["model"] == DEFAULT_OPENROUTER_MODEL
-        assert json["reasoning"] == {"enabled": False}
+        assert json["model"] == model
+        assert json.get("reasoning") == ({"enabled": False} if provider == "openrouter" else None)
         assert "response_format" not in json and not allow_redirects and 0 < timeout <= 120
         messages = json["messages"]
         assert [msg["role"] for msg in messages] == ["system", "user"]
@@ -555,19 +603,19 @@ def test_openrouter_free_model_selects_and_renders_a_clip(repo, wired, monkeypat
             assert '"cut_id":"K1"' in contents
         result = fixture.generate_content(model=json["model"], contents=contents,
                                           config=SimpleNamespace(max_output_tokens=json["max_tokens"]))
-        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {
             "choices": [{"message": {"content": result.text}}], "usage": {"prompt_tokens": 14, "completion_tokens": 7}})
 
     monkeypatch.setattr("app.providers.text_generation.requests.post", post)
     saved = saved_job(client, **{**SETTINGS, "max_clips": 1})
     worker = Worker(repo)
     plan = worker.queue.plan_for(saved["id"])
-    assert (plan.parameters["text_provider"], plan.parameters["text_model"]) == ("openrouter", DEFAULT_OPENROUTER_MODEL)
+    assert (plan.parameters["text_provider"], plan.parameters["text_model"]) == (provider, model)
     assert finish(worker, saved["id"]).state == "completed"
     assert len(collect(client, worker, saved["id"])["playback"]) == 1
-    observed = [call for call in worker.queue.usage(saved["id"]).calls if call.provider == "openrouter"]
+    observed = [call for call in worker.queue.usage(saved["id"]).calls if call.provider == provider]
     assert len(observed) == len(calls) > 1
-    assert all(call.model == DEFAULT_OPENROUTER_MODEL and call.usage.output_units == 7 for call in observed)
+    assert all(call.model == model and call.usage.output_units == 7 for call in observed)
 
 
 def test_url_only_saved_draft_can_abstain_and_keep_the_input(repo, wired, monkeypatch):

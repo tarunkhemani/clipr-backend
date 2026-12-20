@@ -52,8 +52,8 @@ class StageContext:
         self.check()
         return self.queue.provider_started(self.claim, provider, model, requested_input_units, input_unit)
 
-    def provider_finished(self, call_id, outcome, usage=None, error_code=None):
-        return self.queue.provider_finished(self.claim, call_id, outcome, usage, error_code)
+    def provider_finished(self, call_id, outcome, usage=None, error_code=None, *, selection_part=None):
+        return self.queue.provider_finished(self.claim, call_id, outcome, usage, error_code, selection_part=selection_part)
 
     def reserve_model_repair(self):
         self.check()

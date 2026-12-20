@@ -357,13 +357,15 @@ def test_all_gemini_attempts_disable_sdk_retries_and_record_usage(repo, monkeypa
         assert kwargs["config"].http_options.retry_options.attempts == 1
         if len(calls) == 1:
             raise HTTPFailure(503)
-        return SimpleNamespace(text="valid", usage_metadata=SimpleNamespace(prompt_token_count=9, candidates_token_count=2))
+        return SimpleNamespace(text="valid", usage_metadata=SimpleNamespace(
+            prompt_token_count=9, candidates_token_count=2, thoughts_token_count=3))
     with operation(repo, "model", settings=settings) as execution:
         result = tracked_generate_content(lambda: SimpleNamespace(models=SimpleNamespace(generate_content=generate)), model="offline", contents="input")
     assert result.text == "valid" and len(calls) == 2
     usage = ResourceService(repo).usage(execution.id)
     assert [c.outcome for c in usage.calls] == ["failed", "completed"]
     assert usage.calls[-1].usage.input_units == 9 and usage.calls[-1].usage.unit == "tokens"
+    assert usage.calls[-1].usage.output_units == 5
 
 
 def test_worker_chunk_retry_reuses_successful_immutable_windows(repo, monkeypatch):
@@ -566,14 +568,26 @@ def test_failed_analysis_does_not_treat_preserved_input_as_a_partial_result_afte
     assert AssetService(repo).resolve(source.id)[0] == source
 
 
-def test_model_configuration_and_response_version_are_captured_for_retry(repo):
+@pytest.mark.parametrize("change", ["image", "agentrouter", "agentrouter_transport"])
+def test_model_configuration_and_response_version_are_captured_for_retry(repo, change):
     from app.providers.model_output import OUTPUT_VERSION
     from app.storage.job_service import JobService
     from app.worker.workflows import execute
-    job = JobService(repo).submit_creation("script_video", {"script": "Go, go!", "voice": "guy"})
+    settings = get_settings()
+    if change in {"agentrouter", "agentrouter_transport"}:
+        settings = replace(settings, text_provider="agentrouter", agentrouter_model="first-account-model")
+        changed = (replace(settings, agentrouter_model="second-account-model") if change == "agentrouter"
+                   else replace(settings, agentrouter_transport="codex"))
+    else:
+        changed = replace(settings, image_model="changed")
+    job = JobService(repo, settings=settings).submit_creation("script_video", {"script": "Go, go!", "voice": "guy"})
     plan = JobQueue(repo).plan_for(job.id)
-    assert plan.parameters["image_model"] == get_settings().image_model
+    assert plan.parameters["image_model"] == settings.image_model
+    assert (plan.parameters["text_provider"], plan.parameters["text_model"]) == (settings.text_provider, settings.text_model)
+    if change == "agentrouter_transport":
+        assert plan.parameters["agentrouter_transport"] == "chat"
     assert plan.parameters["model_output_version"] == OUTPUT_VERSION
-    worker = Worker(repo, settings=replace(get_settings(), image_model="changed"), handler=execute)
+    worker = Worker(repo, settings=changed, handler=execute)
     assert worker.run_once()
     assert repo.get_job(job.id).errors[0].code == "worker_configuration_changed"
+    assert not worker.queue.usage(job.id).calls

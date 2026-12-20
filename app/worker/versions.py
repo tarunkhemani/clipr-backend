@@ -1,11 +1,14 @@
 """Capture output-affecting implementations when a real workflow is submitted."""
 from app.core.settings import get_settings
+from app.domain.clip_evidence import ADAPTER_VERSIONS, CLIP_EVIDENCE_VERSION, SUPPLIED_EVIDENCE_VERSION
+from app.domain.clip_scan import CLIP_SCAN_VERSION
 from app.domain.dialogue import (
     BOUNDARY_VERSION, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPT_VERSION, PROMPT_VERSION, SELECTOR_VERSION,
     TRANSCRIPT_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION,
 )
 from app.domain.dialogue_discovery import (
     RANK_PROMPT_VERSION, RANK_VERSION, REVIEW_PROMPT_VERSION, REVIEW_VERSION, SCAN_PROMPT_VERSION, SCAN_VERSION,
+    STYLE_CUT_VERSION,
 )
 from app.domain.shots import SHOT_DETECTOR_VERSION
 from app.media.shot_framing import (
@@ -19,20 +22,39 @@ from app.storage.scene_asset_service import SCENE_ASSET_VERSION, IMAGE_REQUEST_V
 from app.providers.narration_alignment import ALIGNMENT_VERSION
 from app.providers.edge_narration import EdgeNarrationProvider
 
+STYLE_SELECTOR_VERSION = "dialogue-style-v1"
+STYLE_PROMPT_VERSION = "dialogue-style-prompts-v1"
+STYLE_PASSAGE_PROMPT_VERSION = "dialogue-style-prompts-v2"
+STYLE_RESPONSE_VERSION = "dialogue-style-responses-v1"
+STYLE_REVIEW_VERSION = "dialogue-style-review-v1"
+COVERED_PHRASES_VERSION = "covered-phrases-v1"
+STYLE_DISCOVERY_VERSION_FIELDS = (
+    "dialogue_boundaries", "clip_selector", "clip_scan", "clip_prompt", "clip_response", "clip_phrase_review",
+)
+
+
+def style_discovery_versions(versions):
+    fields = STYLE_DISCOVERY_VERSION_FIELDS + (("clip_passages",) if "clip_passages" in versions else ())
+    return {key: versions[key] for key in fields}
+
 
 def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_evidence=True, source_scan=None,
-                      whole_transcript=None,
-                      independent_review=True, audience_ranking=True, shot_analysis=True, shot_composition=None,
+                      whole_transcript=None, style_clips=None, style_scan=True, style_cuts=True, style_review=True,
+                      clip_evidence_adapters=None,
+                      independent_review=True, audience_ranking=True, shot_analysis=None, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
+    if style_clips is None:
+        style_clips = settings.style_clips_enabled
     if passage_shortlist is None:
         passage_shortlist = settings.single_pass_clips
     if whole_transcript is None:
         whole_transcript = settings.whole_transcript_clips
     if source_scan is None:
         source_scan = not (settings.single_pass_clips or whole_transcript)
+    style_passages = style_clips and style_scan and passage_shortlist and not whole_transcript
     shot_composition = settings.shot_framing_enabled if shot_composition is None else shot_composition
     result = {"schema": "1", "renderer": EXPORT_VERSION}
     if workflow in {"template_video", "script_video", "clip_extraction", "preview", "export"}:
@@ -48,7 +70,24 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             result["clip_framing"] = "portrait-fill-v1"
         if fit_caption_band:
             result["fit_caption_band"] = "fit-caption-band-v1"
-        if source_scan:
+        if style_clips:
+            prompt = STYLE_PASSAGE_PROMPT_VERSION if style_passages else STYLE_PROMPT_VERSION
+            result.update(clip_selector=STYLE_SELECTOR_VERSION, clip_prompt=prompt,
+                          clip_response=STYLE_RESPONSE_VERSION, clip_phrase_review=COVERED_PHRASES_VERSION)
+            if style_passages:
+                result["clip_passages"] = PASSAGE_PROMPT_VERSION
+            if style_scan:
+                result["clip_scan"] = CLIP_SCAN_VERSION
+                if style_cuts:
+                    result["clip_cuts"] = STYLE_CUT_VERSION
+                    if style_review:
+                        result["clip_style_review"] = STYLE_REVIEW_VERSION
+                        adapters = (tuple(adapter for adapter in ADAPTER_VERSIONS if getattr(settings, f"clip_evidence_{adapter}"))
+                                    if clip_evidence_adapters is None else clip_evidence_adapters)
+                        if adapters:
+                            result["clip_evidence"] = SUPPLIED_EVIDENCE_VERSION if style_passages else CLIP_EVIDENCE_VERSION
+                            result.update({f"clip_evidence_{adapter}": ADAPTER_VERSIONS[adapter] for adapter in adapters})
+        elif source_scan:
             if independent_review and audience_ranking:
                 result.update(clip_selector=RANK_VERSION, clip_prompt=RANK_PROMPT_VERSION)
             elif independent_review:
@@ -62,9 +101,14 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             result.update(clip_selector=SELECTOR_VERSION,
                           clip_prompt=passage_prompt if passage_shortlist else PROMPT_VERSION)
             if passage_shortlist and phrase_review:
-                result["clip_phrase_review"] = "covered-phrases-v1"
-        if shot_analysis and (result["clip_selector"] == RANK_VERSION or
-                              (not source_scan and shot_composition and transcript_framing)):
+                result["clip_phrase_review"] = COVERED_PHRASES_VERSION
+        default_shot_analysis = ((source_scan and independent_review and audience_ranking)
+                                 or (not source_scan and shot_composition and transcript_framing))
+        capture_shots = default_shot_analysis
+        # A captured style plan restores its shot decision independently of selector flags.
+        if shot_analysis is not None:
+            capture_shots = shot_analysis and (style_clips or default_shot_analysis)
+        if capture_shots:
             result.update(shot_detection=SHOT_DETECTOR_VERSION, subject_tracking=TRACKER_VERSION)
             if shot_regions:
                 result["shot_regions"] = SHOT_REGIONS_VERSION if screen_regions else FACE_REGIONS_VERSION
@@ -77,7 +121,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                     result["shot_caption_clearance"] = SHOT_CAPTION_CLEARANCE_VERSION
                     if shot_panels:
                         result["shot_panels"] = SHOT_PANEL_VERSION
-        if audio_evidence and result.get("clip_selector") != TRANSCRIPT_SELECTOR_VERSION:
+        if audio_evidence and (style_passages or result["clip_selector"] not in {TRANSCRIPT_SELECTOR_VERSION, STYLE_SELECTOR_VERSION}):
             from audio_analyzer import AUDIO_EVIDENCE_VERSION
             result["clip_audio"] = AUDIO_EVIDENCE_VERSION
     if workflow == "script_video":

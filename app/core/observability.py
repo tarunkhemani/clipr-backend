@@ -37,7 +37,7 @@ def _label(value):
         from app.core.settings import get_settings
         settings = get_settings()
         if any(secret and secret in value for secret in
-               (settings.gemini_api_key, settings.openrouter_api_key, settings.groq_api_key,
+               (settings.gemini_api_key, settings.openrouter_api_key, settings.agentrouter_api_key, settings.groq_api_key,
                 settings.pexels_api_key, settings.pixabay_api_key)):
             return "[redacted]"
     except (OSError, ValueError):

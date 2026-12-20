@@ -6,9 +6,10 @@ import sys
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.domain.replay import ReplaySeries
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits, fits_full_hd
-from app.media.youtube import validate_youtube_metadata
+from app.media.youtube import MAX_DOWNLOAD_RESULT_BYTES, SOURCE_METADATA_FIELDS, validate_youtube_metadata
 from app.providers.retry import ProviderError, error_chain, provider_error
 from app.storage.repository import StoreError
 
@@ -39,6 +40,10 @@ def youtube_failure(error, *, transferring=False):
         message = "Clipr could not assemble the downloaded YouTube audio and video. Try importing again or upload the video file."
     elif any(isinstance(item, CertificateVerifyError) for item in chain):
         return ProviderError("provider_request_failed", "Clipr could not verify the secure connection to YouTube.", stage="import")
+    elif (any(isinstance(item, TransportError) for item in chain)
+          and any(isinstance(item, PermissionError) for item in chain)):
+        return ProviderError("provider_network_blocked",
+            "This Clipr process cannot connect to YouTube because its outbound network access is blocked.", stage="import")
     elif code == "provider_timeout":
         message = "YouTube stopped responding during import. Clipr can retry the download."
     elif (code == "provider_connection" or any(isinstance(item, (TransportError, ContentTooShortError, ConnectionError)) for item in chain)
@@ -141,7 +146,7 @@ def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
     return None
 
 
-def perform(payload, factory=None):
+def perform(payload, factory=None, *, synthetic_replay=False):
     import yt_dlp
     from yt_dlp.networking.exceptions import HTTPError
     from yt_dlp.postprocessor.common import PostProcessor
@@ -212,18 +217,25 @@ def perform(payload, factory=None):
                "file_access_retries": 0, "concurrent_fragment_downloads": 1,
                "max_filesize": limits.max_bytes or None, "progress_hooks": [progress], "overwrites": False,
                "postprocessor_args": {"ffmpeg": ["-threads", "2"]}}
-    if payload.get("cookie_file"):
-        # yt-dlp saves its cookie jar on close; preserve the configured original.
-        import shutil
-        cookie_copy = directory / "session.cookies"
-        shutil.copyfile(payload["cookie_file"], cookie_copy)
-        options["cookiefile"] = str(cookie_copy)
+    def downloader(params):
+        if payload.get("cookie_file"):
+            # yt-dlp writes its jar on close. Keep it out of shared media and
+            # give each attempt (including the playlist retry) a fresh stream.
+            from io import StringIO
+            jar = StringIO(Path(payload["cookie_file"]).read_text(encoding="utf-8-sig"))
+            params = {**params, "cookiefile": jar}
+        return SourceDownloader(params)
+
     def download(ydl, info, tracks):
         nonlocal transferring, last_http_failure, track_count
         track_count = len(tracks or info.get("requested_formats") or [info])
         fractions.clear()
         preflight = {**info, "requested_formats": tracks} if tracks else info
         validate_youtube_metadata(preflight, payload["url"], limits)
+        # Only an explicitly injected fixture can supply replay data. The
+        # downloader entry point always uses the default extractor settings.
+        heatmap = info.get("heatmap") if synthetic_replay and factory is not None else None
+        video_id, duration = info["id"], info["duration"]
         if limits.full_hd_only and not tracks:
             raise StoreError("youtube_format_unavailable",
                 "YouTube did not offer a video with audio at 1080p or lower within the import limits.", 422, stage="import")
@@ -246,10 +258,17 @@ def perform(payload, factory=None):
             raise youtube_failure(error, transferring=True) from error
         if len(finished) != 1:
             raise StoreError("invalid_download_result", "YouTube did not finish exactly one media file.", 502)
-        metadata = {key: processed.get(key) for key in ("id", "duration", "title", "live_status", "is_live")}
-        return {"filepath": finished[0], "metadata": metadata}
+        metadata = {key: processed.get(key) for key in SOURCE_METADATA_FIELDS}
+        result = {"filepath": finished[0], "metadata": metadata}
+        if heatmap is not None and (metadata["id"], metadata["duration"]) == (video_id, duration):
+            replay = ReplaySeries.from_heatmap(heatmap, video_id=video_id, duration_us=round(duration * 1_000_000))
+            if replay is not None:
+                metadata["synthetic_replay"] = replay.model_dump(mode="json")
+                if len(json.dumps(result)) > MAX_DOWNLOAD_RESULT_BYTES:
+                    del metadata["synthetic_replay"]
+        return result
 
-    with SourceDownloader(options) as ydl:
+    with downloader(options) as ydl:
         info = ydl.extract_info(payload["url"], download=False)
         tracks = source_formats(info, limits.max_bytes, full_hd_only=limits.full_hd_only)
         try:
@@ -262,7 +281,7 @@ def perform(payload, factory=None):
             playlists = source_formats(info, limits.max_bytes, hls_only=True, full_hd_only=limits.full_hd_only)
             if not playlists:
                 raise
-    with SourceDownloader({**options, "outtmpl": str(directory / "playlist-%(ext)s")}) as ydl:
+    with downloader({**options, "outtmpl": str(directory / "playlist-%(ext)s")}) as ydl:
         return download(ydl, info, playlists)
 
 

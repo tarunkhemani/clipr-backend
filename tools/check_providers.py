@@ -73,6 +73,38 @@ def probe(name):
             temperature=0, max_tokens=512, json_output=True, timeout=30)
         valid = json.loads(response.text or "null") == {"ok": True}
         return {"status": "passed" if valid else "failed", "model": settings.openrouter_model, "structured_json": valid}
+    if name == "agentrouter":
+        from requests import RequestException
+
+        from app.core.observability import sanitize
+        from app.domain.strict_json import strict_json
+        from app.providers.retry import ProviderError, provider_error
+        from app.providers.text_generation import agentrouter_completion
+        from app.providers.usage import Receipt
+
+        missing = [field for field, value in (("AGENTROUTER_API_KEY", settings.agentrouter_api_key),
+                   ("CLIPR_AGENTROUTER_MODEL", settings.agentrouter_model)) if not value]
+        if missing:
+            return {"status": "unconfigured", "missing": missing}
+        receipt = Receipt("agentrouter", settings.agentrouter_model)
+        result = sanitize({"model": settings.agentrouter_model})
+        result["transport"] = settings.agentrouter_transport
+        try:
+            response = agentrouter_completion(settings, 'Return JSON with one boolean field ok set to true.',
+                temperature=0, max_tokens=512, json_output=True, timeout=30, receipt=receipt)
+        except (ProviderError, RequestException) as error:
+            failure = provider_error(error, stage="model")
+            return {**result, "status": "failed", "error": failure.code, "http_status": failure.status_code,
+                    "network_error": failure.code == "provider_connection"}
+        try:
+            answer = strict_json(response.text)
+            valid = isinstance(answer, dict) and answer.keys() == {"ok"} and answer["ok"] is True
+        except (ValueError, TypeError):
+            valid = False
+        usage = receipt.usage
+        limit_field = "requested_output_tokens" if settings.agentrouter_transport == "codex" else "output_token_cap"
+        return {**result, "status": "passed" if valid else "failed", "structured_json": valid, limit_field: 512,
+                "usage": {"input_tokens": usage.input_units, "output_tokens": usage.output_units} if usage else None}
     if name == "gemini":
         if not settings.gemini_api_key:
             return {"status": "unconfigured"}
@@ -142,7 +174,7 @@ def probe(name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="Permit short live provider checks")
-    parser.add_argument("--probe", choices=(*COMMON_CHECKS, "gemini", "openrouter", "codex"), help="Run just this provider check")
+    parser.add_argument("--probe", choices=(*COMMON_CHECKS, "gemini", "openrouter", "codex", "agentrouter"), help="Run just this provider check")
     parser.add_argument("--audio", help="Optional owned speech fixture, at most 30 seconds, for independent ASR checking")
     args = parser.parse_args()
     if not args.live:

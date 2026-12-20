@@ -27,7 +27,7 @@ from app.media.framing_regions import project_sequence_regions
 from app.media.probe import probe_media
 from app.media.shot_framing import compose_faces, face_regions, full_height_width, panel_crop, union_boxes
 from app.storage.asset_service import AssetService
-from app.storage.playback_service import PlaybackService
+from app.storage.playback_service import PlaybackService, clip_edit_sequence
 from app.storage.repository import StoreError
 from app.storage import tables as t
 from app.worker.queue import JobQueue
@@ -37,6 +37,13 @@ def matches(sequence, capture):
     saved = sequence.captured_clip
     identity = {"receipts", "original_sequence_hash"}
     return saved is not None and saved.model_dump(exclude=identity) == capture.model_dump(exclude=identity)
+
+
+def _saved_sequence(revision, automatic):
+    sequence = next((entry for entry in revision.snapshot.sequences if entry.id == automatic.id), None)
+    if sequence is not None and not matches(sequence, automatic.captured_clip):
+        raise StoreError("framing_sequence_mismatch", "The saved sequence belongs to a different clip.", 409)
+    return sequence
 
 
 def geometry_for_asset(asset):
@@ -92,7 +99,7 @@ class FramingService:
         self.assets = AssetService(repository)
         self.playback = PlaybackService(repository)
 
-    def _capture(self, job_id, output_id, revision, cut_id):
+    def _capture(self, job_id, output_id, revision, cut_id, *, edit_revision=None):
         job = self.playback._output(job_id, output_id, revision)
         results = JobQueue(self.repository).results(job.id)
         render = results.get("render")
@@ -119,11 +126,13 @@ class FramingService:
         asset, _ = self.assets.resolve(source_id)
         capture = CapturedClip(job_id=job.id, job_revision=revision, output_asset_id=output_id,
             recipe_asset_id=recipe_id, recipe_hash=digest(recipe), cut_id=cut_id, source_asset_id=source_id, source=source)
+        edit = self.repository.get_revision(job.project_id, edit_revision)
+        base, _ = clip_edit_sequence(recipe, edit.snapshot.sequences)
         evidence = next((entry for entry in render.data.get("shot_analysis", {}).get("clips", [])
                          if entry.get("clip_number") == clip["clip_number"] and entry.get("cut_id", cut_id) == cut_id), {})
         samples = [sample for shot in evidence.get("shots", []) for sample in shot.get("samples", [])]
         items = []
-        for original in recipe.sequence.items:
+        for original in base.items:
             regions = []
             for layout in evidence.get("layouts", []):
                 if layout["source"]["start_us"] >= original.source.end_us or layout["source"]["end_us"] <= original.source.start_us:
@@ -138,8 +147,8 @@ class FramingService:
                         role=required.get("role", "region"), subject_id=required.get("subject_id")))
             items.append(original.model_copy(deep=True, update={"framing": original.framing or layout_mode(recipe.fit),
                                                                 "protected_regions": regions}))
-        cues = caption_cues(recipe.captions, recipe.sequence.id)
-        sequence = Sequence.model_validate(recipe.sequence.model_copy(deep=True, update={"items": items, "captured_clip": capture,
+        cues = caption_cues(recipe.captions, base.id)
+        sequence = Sequence.model_validate(base.model_copy(deep=True, update={"items": items, "captured_clip": capture,
             "captions": cues, "captions_required": bool(cues),
             **({"caption_style": recipe.captions.style, "protected_areas": recipe.captions.protected_areas} if recipe.captions else {})}).model_dump())
         sequence.captured_clip.original_sequence_hash = clip_picture_and_sound_hash(sequence)
@@ -163,13 +172,13 @@ class FramingService:
             if [(group.text, group.timeline, group.word_ids, group.words) for group in restored.groups] != [
                     (group.text, group.timeline, group.word_ids, group.words) for group in recipe.captions.groups]:
                 raise StoreError("framing_caption_mismatch", "The captured caption words or timing disagree with the saved transcript.", 409)
-        return job, recipe, sequence, asset, transcript, samples
+        return job, recipe, sequence, asset, transcript, samples, edit.revision
 
     def _workspace(self, capture_data, edit_revision=None):
-        job, recipe, automatic, asset, _, samples = capture_data
+        job, recipe, automatic, asset, _, samples, captured_revision = capture_data
         project = self.repository.get_project(job.project_id)
-        revision = self.repository.get_revision(job.project_id, edit_revision or project.current_revision)
-        sequence = next((sequence for sequence in revision.snapshot.sequences if matches(sequence, automatic.captured_clip)), automatic)
+        revision = self.repository.get_revision(job.project_id, edit_revision or captured_revision)
+        sequence = _saved_sequence(revision, automatic) or automatic
         saved = sequence is not automatic
         automatic = _reset_sequence(automatic, sequence)
         preview = export_job = None
@@ -196,7 +205,7 @@ class FramingService:
             preview=preview, export_job=export_job)
 
     def read(self, job_id, output_id, revision, cut_id, *, edit_revision=None):
-        return self._workspace(self._capture(job_id, output_id, revision, cut_id), edit_revision)
+        return self._workspace(self._capture(job_id, output_id, revision, cut_id, edit_revision=edit_revision))
 
     def _resolve(self, original, override, asset, subjects, samples, spec):
         if override is None:
@@ -243,14 +252,14 @@ class FramingService:
     def save(self, job_id, output_id, request, *, client_id="local"):
         request = FramingSave.model_validate(request.model_dump())
         data = self._capture(job_id, output_id, request.revision, request.cut_id)
-        job, recipe, automatic, asset, transcript, samples = data
+        job, recipe, automatic, asset, transcript, samples, _ = data
         if request.recipe_hash != digest(recipe):
             raise StoreError("framing_recipe_mismatch", "This correction belongs to another captured render. Reopen this clip's framing.", 409)
         request_hash = digest({"request": request.model_dump(mode="json"), "client_id": client_id})
         with self.repository.engine.begin() as connection:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             current = self.repository._revision(connection, job.project_id)
-            existing = next((sequence for sequence in current.snapshot.sequences if matches(sequence, automatic.captured_clip)), None)
+            existing = _saved_sequence(current, automatic)
             receipt = next((receipt for receipt in existing.captured_clip.receipts if receipt.save_id == request.save_id and receipt.client_id == client_id), None) if existing else None
             if receipt:
                 if receipt.request_hash != request_hash:

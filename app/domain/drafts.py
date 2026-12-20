@@ -8,6 +8,7 @@ from app.domain.base import ClientId, Contract, Id, PositiveInt, Text, Versioned
 from app.domain.records import Project
 
 Voice = Literal["christopher", "guy", "ryan", "jenny", "aria", "sonia"]
+ClipStyle = Literal["best", "funny", "motivational", "interesting", "debate", "story", "custom"]
 
 MAX_CLIP_SECONDS = 88
 MAX_CLIPS = 5
@@ -21,6 +22,7 @@ def unset(value):
 class ClipPreferences(Contract):
     include_gameplay: bool | None = Field(default=None, strict=True, exclude_if=unset)
     include_captions: bool | None = Field(default=None, strict=True, exclude_if=unset)
+    clip_style: ClipStyle | None = Field(default=None, exclude_if=unset)
     audience: str | None = Field(default=None, max_length=500, exclude_if=unset)
     min_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)
     max_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)
@@ -83,6 +85,8 @@ class ProjectCreationRequest(Versioned):
     client_id: ClientId = "local"
     idempotency_key: str = Field(min_length=1, max_length=128)
     source_job_id: Id | None = Field(default=None, exclude_if=unset)
+    selection_mode: Literal["new_style"] | None = Field(default=None, exclude_if=unset,
+        description="Run fresh clip selection with the retained source and analysis from source_job_id.")
     replacement_asset_id: Id | None = Field(default=None, exclude_if=unset)
     file_mode: Literal["automatic"] | None = Field(default=None, exclude_if=unset,
         description="Find clips automatically in the uploaded video attached to this clip draft.")

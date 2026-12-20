@@ -76,6 +76,7 @@ Offset = Annotated[int, Query(ge=0)]
 class VersionedCapabilities(Versioned):
     projects: bool
     project_drafts: bool = False
+    style_clips: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     asset_upload: bool
     durable_jobs: bool = False
     idempotent_submissions: bool = False
@@ -134,6 +135,7 @@ def capabilities(request: Request):
     settings = get_settings()
     worker = JobQueue(request.app.state.repository).status() if ready else {"running": False}
     return VersionedCapabilities(projects=ready, project_drafts=ready, asset_upload=ready, url_import=ready, analysis_proxies=ready, normalized_transcription=ready, chunked_transcription=ready, script_alignment=ready, preview_render=ready,
+        style_clips=ready and settings.style_clips_enabled,
         durable_jobs=ready, idempotent_submissions=ready, usage_reporting=ready, execution_limits=ready, export_render=ready, worker_running=worker["running"], job_cancellation=ready, job_retry=ready,
         worker_retention=ready and settings.retention_enabled, file_expiry=ready, download_protection=ready,
         max_import_bytes=settings.import_max_bytes, max_youtube_bytes=settings.youtube_max_bytes,

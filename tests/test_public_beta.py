@@ -50,6 +50,9 @@ def test_visitor_scope_atomic_replay_limits_and_restart(repo):
         assert first.post("/api/clips", json={}).status_code == 403
         assert first.post("/api/clips", headers=HEADERS, json={"x": "a" * 8200}).status_code == 413
         assert first.post("/api/clips", headers=HEADERS, json={"youtube_url": "https://example.com/movie", "submission_id": key}).status_code == 400
+        style = first.post("/api/clips", headers=HEADERS,
+                           json={"youtube_url": URL, "submission_id": key, "clip_style": "debate"})
+        assert style.status_code == 422 and style.json()["error"]["code"] == "clip_style_unavailable"
         accepted = submit(first, key)
         assert accepted.status_code == 202, accepted.text
         job_id = accepted.json()["id"]

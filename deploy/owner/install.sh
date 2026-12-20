@@ -49,6 +49,11 @@ fi
 echo 'Configuring owner access and persistent media'
 install -d -m 0750 -o 10001 -g 10001 /var/lib/freeclip/media
 install -d -m 0700 -o 10001 -g 10001 /var/lib/freeclip/worker-codex
+install -d -m 0750 -o root -g 10001 /var/lib/freeclip/youtube
+export FREECLIP_YOUTUBE_COOKIE_FILE=
+if [[ -s /var/lib/freeclip/youtube/session.txt ]]; then
+    export FREECLIP_YOUTUBE_COOKIE_FILE=/run/freeclip-youtube/session.txt
+fi
 install -d /var/lib/freeclip/caddy-data /var/lib/freeclip/caddy-config
 python3 "$release_dir/configure.py"
 export BACKEND_REV=$backend_rev SITE_DIR=$site

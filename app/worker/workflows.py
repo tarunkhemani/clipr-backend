@@ -1,5 +1,6 @@
 """Stage adapters reuse the proven P03/P04 services and legacy editorial choices."""
 from itertools import chain
+import json
 from uuid import UUID, uuid5
 
 from app.domain.dialogue import (
@@ -21,10 +22,11 @@ from app.storage.narration_service import NarrationService
 from app.storage.preview_service import PreviewService
 from app.storage.repository import StoreError
 from app.storage.speech_service import SpeechService
+from app.worker.clip_evidence import captured_adapters, evidence_selection_hash
 from app.worker.contracts import StageOutput
 from app.worker.queue import retry_error
 from app.storage.cache_service import CacheService
-from app.worker.versions import workflow_versions
+from app.worker.versions import STYLE_SELECTOR_VERSION, style_discovery_versions, workflow_versions
 
 
 def narration(context):
@@ -66,7 +68,8 @@ def speech(context, asset_id, *, clips=False):
         if record.raw_response_asset_id:
             artifacts.append(record.raw_response_asset_id)
     errors = [result.error] if result.error else []
-    if (clips and (context.claim.plan.versions.get("clip_selector") in SOURCE_SCAN_VERSIONS or parameters.get("single_pass_clips"))
+    selector = context.claim.plan.versions.get("clip_selector")
+    if (clips and (selector == STYLE_SELECTOR_VERSION or selector in SOURCE_SCAN_VERSIONS or parameters.get("single_pass_clips"))
             and result.has_only_boundary_conflicts):
         # The selector partitions dialogue at these gaps and excludes intersecting cuts.
         errors = []
@@ -93,8 +96,86 @@ def clip_speech(context):
 
 
 def clip_ranking_settings(plan):
-    return {"profile": plan.parameters["clip_profile"], "audience": plan.parameters["clip_audience"]} if (
-        plan.versions.get("clip_selector") == RANK_VERSION or plan.parameters.get("single_pass_clips")) else None
+    selector = plan.versions.get("clip_selector")
+    if selector == STYLE_SELECTOR_VERSION:
+        return {"profile": plan.parameters["clip_profile"], "audience": plan.parameters["clip_audience"],
+                "style": plan.parameters["effective_clip_style"]}
+    if selector == RANK_VERSION or plan.parameters.get("single_pass_clips"):
+        return {"profile": plan.parameters["clip_profile"], "audience": plan.parameters["clip_audience"]}
+    return None
+
+
+def selection_identity(plan, source, analysis, dialogue, options, ranking_settings, *, passage_input_hash=None):
+    coverage = dialogue.coverage.model_dump(mode="json")
+    audio_inputs = {"audio": plan.versions["clip_audio"], "ffmpeg": plan.versions["ffmpeg"]} if "clip_audio" in plan.versions else {}
+    source_hash = digest({"asset": source.id, "sha256": source.sha256, "analysis": analysis.id,
+                          "speech_input": analysis.input_hash, "transcript": analysis.transcript.model_dump(mode="json"),
+                          "coverage": coverage, "boundaries": plan.versions["dialogue_boundaries"], **audio_inputs})
+    selection_versions = {key: value for key, value in plan.versions.items()
+                          if key not in {"shot_detection", "subject_tracking", "shot_composition", "shot_regions",
+                                         "shot_caption_clearance", "shot_panels", "transcript_framing", "fit_caption_band", "clip_framing",
+                                         "caption_fallback"}}
+    if "clip_scan" in plan.versions:
+        selection_versions = style_discovery_versions(plan.versions)
+    elif selection_versions.get("renderer") == EXPORT_VERSION:
+        # Keep saved selection hashes stable across the crop-only renderer update.
+        selection_versions["renderer"] = LEGACY_EXPORT_VERSION
+    # Existing AgentRouter selections used the direct Chat Completions endpoint.
+    if plan.parameters.get("agentrouter_transport", "chat") != "chat":
+        selection_versions["agentrouter_transport"] = plan.parameters["agentrouter_transport"]
+    selection_hash = digest({"source": source_hash, "options": options.model_dump(mode="json"),
+                             "versions": selection_versions, "model": plan.parameters.get("text_model", plan.parameters.get("gemini_model")),
+                             **({"provider": plan.parameters["text_provider"]} if "text_provider" in plan.parameters else {}),
+                             "model_output": plan.parameters["model_output_version"],
+                             **({"passage_inputs": passage_input_hash} if passage_input_hash is not None else {}),
+                             **({"scan_context_tokens": plan.parameters["clip_scan_context_tokens"]} if "clip_scan" in plan.versions else {}),
+                             **({"token_profile": plan.parameters["clip_token_profile"]} if "clip_token_profile" in plan.parameters else {}),
+                             **({"ranking": ranking_settings} if ranking_settings else {})})
+    scan_hash = selection_hash
+    if "clip_cuts" in plan.versions:
+        # A different cut builder changes the selection identity while keeping the discovery request keys.
+        selection_hash = digest({"discovery": scan_hash, "cuts": plan.versions["clip_cuts"]})
+    if "clip_style_review" in plan.versions:
+        selection_hash = digest({"construction": selection_hash, "review": plan.versions["clip_style_review"]})
+    binding = {"source_asset_id": source.id, "analysis_id": analysis.id, "transcript_id": analysis.transcript.id,
+               "input_hash": source_hash, "timing": dialogue.timing, "coverage": coverage,
+               "untimed_text_present": dialogue.untimed_text is not None}
+    return binding, scan_hash, selection_hash
+
+
+def measure_clip_audio(context, path, transcript, dialogue):
+    from audio_analyzer import DialogueAudioEvidence, measure_source_energy
+
+    energy = measure_source_energy(path, context.repository.store)
+    return DialogueAudioEvidence(energy, transcript, dialogue.coverage)
+
+
+def style_passage_inputs(context, transcript, dialogue, options, duration_us, path):
+    from analyzer import prepare_candidate_review
+    from app.worker.style_selection import MANIFEST_KEY, PASSAGE_INPUTS_KEY, saved_part
+
+    plan = context.claim.plan
+    parts = context.queue.selection_parts(context.claim)
+    if PASSAGE_INPUTS_KEY in parts:
+        return saved_part(parts, PASSAGE_INPUTS_KEY)
+    if MANIFEST_KEY in parts:
+        raise StoreError("checkpoint_mismatch", "The saved style passage inputs are missing.", 409)
+
+    audio = None
+    audio_summary = None
+    if "clip_audio" in plan.versions:
+        audio = measure_clip_audio(context, path, transcript, dialogue)
+        audio_summary = {"version": plan.versions["clip_audio"], **audio.source.summary()}
+    review = {}
+    _, payload, _ = prepare_candidate_review(caption_segments(transcript), str(path), duration_us,
+        dialogue=dialogue, options=options, audio_evidence=audio, audience=plan.parameters["clip_audience"],
+        passage_shortlist=True, review_coverage=review, numbered_passages=True)
+    cues = [{"id": index, "rows": [passage["lines"][0][0], passage["lines"][-1][0]],
+             **({"audio": passage["audio"]} if "audio" in passage else {})}
+            for index, passage in enumerate(json.loads(payload) if payload else [], 1)]
+    inputs = {"review": review, "audio": audio_summary, "cues": cues}
+    context.queue.save_selection_part(context.claim, PASSAGE_INPUTS_KEY, inputs)
+    return inputs
 
 
 def select_clips(context, source, path):
@@ -111,24 +192,7 @@ def select_clips(context, source, path):
     options = DialogueOptions.model_validate(plan.parameters["dialogue_options"])
     phrase_review = "clip_phrase_review" in plan.versions
     dialogue = dialogue_boundaries(analysis, phrase_edges=phrase_review)
-    coverage = dialogue.coverage.model_dump(mode="json")
-    audio_inputs = {"audio": plan.versions["clip_audio"], "ffmpeg": plan.versions["ffmpeg"]} if "clip_audio" in plan.versions else {}
-    source_hash = digest({"asset": source.id, "sha256": source.sha256, "analysis": analysis.id,
-                          "speech_input": analysis.input_hash, "transcript": analysis.transcript.model_dump(mode="json"),
-                          "coverage": coverage, "boundaries": plan.versions["dialogue_boundaries"], **audio_inputs})
     ranking_settings = clip_ranking_settings(plan)
-    selection_versions = {key: value for key, value in plan.versions.items()
-                          if key not in {"shot_detection", "subject_tracking", "shot_composition", "shot_regions",
-                                         "shot_caption_clearance", "shot_panels", "transcript_framing", "fit_caption_band", "clip_framing",
-                                         "caption_fallback"}}
-    if selection_versions.get("renderer") == EXPORT_VERSION:
-        # Keep saved selection hashes stable across the crop-only renderer update.
-        selection_versions["renderer"] = LEGACY_EXPORT_VERSION
-    selection_hash = digest({"source": source_hash, "options": options.model_dump(mode="json"),
-                             "versions": selection_versions, "model": plan.parameters.get("text_model", plan.parameters.get("gemini_model")),
-                             **({"provider": plan.parameters["text_provider"]} if "text_provider" in plan.parameters else {}),
-                             "model_output": plan.parameters["model_output_version"],
-                             **({"ranking": ranking_settings} if ranking_settings else {})})
     if prior_id := plan.parameters.get("retained_selection_job_id"):
         prior = context.repository.get_job(prior_id)
         previous = context.queue.results(prior_id)
@@ -136,26 +200,59 @@ def select_clips(context, source, path):
                 stage.name == "selection" and stage.state == "completed" and stage.checkpoint_hash for stage in prior.stages):
             raise StoreError("clip_source_job_mismatch", "The saved selection does not belong to this project.", 409)
         context.queue._validate_checkpoints(prior, previous)
-        if previous["selection"].data.get("selection_input_hash") == selection_hash:
+        retained = previous["selection"].data
+        _, _, selection_hash = selection_identity(plan, source, analysis, dialogue, options, ranking_settings,
+            passage_input_hash=retained.get("passage_review", {}).get("input_hash") if "clip_passages" in plan.versions else None)
+        expected = evidence_selection_hash(selection_hash, plan.versions, retained.get("clip_evidence"))
+        if retained.get("selection_input_hash") == expected:
             return previous["selection"]
+        if plan.versions.get("clip_selector") == STYLE_SELECTOR_VERSION:
+            raise MediaError("invalid_clip_selection", "The accepted style selection no longer matches this render retry.", stage="selection")
     errors = []
     if dialogue.untimed_text is not None:
         error = MediaError("clip_transcript_timing_unavailable", "Parts of the saved transcript have no usable source timing.", stage="selection")
         errors.append(ErrorDetail(**error.public()))
     audio_evidence = None
     source_evidence = {}
-    if audio_inputs and not errors:
-        from audio_analyzer import DialogueAudioEvidence, measure_source_energy
-        energy = measure_source_energy(path, context.repository.store)
-        audio_evidence = DialogueAudioEvidence(energy, analysis.transcript, dialogue.coverage)
-        source_evidence["audio"] = {"version": audio_inputs["audio"], **energy.summary()}
+    passage_inputs = None
+    if not errors:
+        if "clip_passages" in plan.versions:
+            passage_inputs = style_passage_inputs(context, analysis.transcript, dialogue, options, source.metadata.duration_us, path)
+        elif "clip_audio" in plan.versions:
+            audio_evidence = measure_clip_audio(context, path, analysis.transcript, dialogue)
+            source_evidence["audio"] = {"version": plan.versions["clip_audio"], **audio_evidence.source.summary()}
+    passage_input_hash = digest(passage_inputs) if passage_inputs is not None else None
+    binding, scan_hash, selection_hash = selection_identity(plan, source, analysis, dialogue, options, ranking_settings,
+                                                            passage_input_hash=passage_input_hash)
     data = {"candidates": [], "selection_input_hash": selection_hash,
         **({"ranking_settings": ranking_settings, "dialogue_options": options.model_dump(mode="json")} if ranking_settings else {}),
-        "selection_source": {"source_asset_id": source.id, "analysis_id": analysis.id, "transcript_id": analysis.transcript.id,
-                             "input_hash": source_hash, "timing": dialogue.timing, "coverage": coverage,
-                             "untimed_text_present": dialogue.untimed_text is not None, **source_evidence}}
+        "selection_source": {**binding, **source_evidence}}
     if errors:
         return StageOutput(data=data, errors=errors)
+    if plan.versions["clip_selector"] == STYLE_SELECTOR_VERSION:
+        if "clip_scan" in plan.versions:
+            from app.worker.style_selection import discover_style
+            if passage_inputs is not None:
+                data["passage_review"] = {**passage_inputs["review"], "audio": passage_inputs["audio"], "input_hash": passage_input_hash}
+            result = discover_style(context, dialogue, source.metadata.duration_us, data, scan_hash=scan_hash, source=source,
+                                    passages=passage_inputs["cues"] if passage_inputs is not None else None)
+            if result.data.get("style_review", {}).get("ranked"):
+                from app.worker.style_delivery import resolve_style_candidates
+                result.data["candidates"] = resolve_style_candidates(result.data, dialogue, options,
+                    source.metadata.duration_us, plan.versions)
+            stage = next(s for s in context.claim.job.stages if s.name == "selection")
+            if ("clip_style_review" in plan.versions and result.errors and result.errors[0].code == "provider_rate_limited"
+                    and (not result.errors[0].retryable or len(stage.attempts) >= context.claim.job.retry_policy.max_attempts)):
+                from app.worker.transcript_drafts import transcript_drafts
+                drafts = transcript_drafts(dialogue, options, source.metadata.duration_us, [])
+                if drafts:
+                    warning = result.errors[0].model_copy(update={"retryable": False, "message":
+                        "The model reached its usage limit. These transcript drafts are unranked and await style review."})
+                    result.data.update(candidates=drafts, selection_method="transcript_draft", selection_warning=warning.model_dump(mode="json"))
+                    result.errors = []
+            return result
+        error = MediaError("clip_style_unavailable", "The style selector is not available for processing.", stage="selection")
+        return StageOutput(data=data, errors=[ErrorDetail(**error.public())])
     if plan.versions["clip_selector"] in SOURCE_SCAN_VERSIONS:
         from app.worker.dialogue_selection import select_dialogue
         return select_dialogue(context, dialogue, options, source.metadata.duration_us, audio_evidence, data)
@@ -243,12 +340,13 @@ def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=
         raise StoreError("asset_missing", "The rendered file is missing.", 404) from error
     if checked:
         checked.verify_hash(asset.sha256)
-    from app.storage.playback_service import captured_recipe, write_playback_data
+    from app.storage.playback_service import captured_recipe, clip_sequence_for_output, write_playback_data
     if saved_recipe is None:
         recipe = captured_recipe(context.repository, job, asset.id, getattr(context, "render_recipes", {}), path)
     else:
         recipe = saved_recipe.model_copy(update={"job_id": job.id, "project_id": job.project_id,
-                                                 "revision": job.revision, "output_asset_id": asset.id})
+            "revision": job.revision, "output_asset_id": asset.id,
+            "sequence": clip_sequence_for_output(saved_recipe.sequence, asset.id)})
     if recipe:
         from app.storage.playback_service import source_ids
         asset = asset.model_copy(update={"provenance": asset.provenance.model_copy(update={
@@ -369,13 +467,40 @@ def execute(context):
 def visual_citations(clip, selection):
     """Use only occurrence-backed citations that belong to this selected cut."""
     refs = set(clip["review"]["fidelity"]["decision"]["evidence_refs"])
-    for moment in selection["moments"]:
+    refs.update(clip[key] for key in ("anchor_ref", "payoff_ref") if key in clip)
+    for moment in selection.get("moments", []):
         if moment["moment_id"] == clip["moment_id"]:
             for telling in moment["tellings"]:
                 refs.update((telling["anchor"], telling["payoff"]))
             break
     return [{"ref": unit["occurrence_ids"][0], "source": unit["source"]}
             for unit in clip["units"] if unit["occurrence_ids"][0] in refs]
+
+
+def style_render_candidates(context, selection, source, analysis):
+    from app.worker.style_delivery import resolve_style_candidates
+    from app.worker.transcript_drafts import transcript_drafts
+
+    plan = context.claim.plan
+    if analysis.source_asset_id != source.id or analysis.transcript is None or analysis.transcript.asset_id != source.id:
+        raise MediaError("invalid_clip_selection", "The saved transcript does not belong to the captured source.", stage="render")
+    options = DialogueOptions.model_validate(plan.parameters["dialogue_options"])
+    settings = clip_ranking_settings(plan)
+    dialogue = dialogue_boundaries(analysis, phrase_edges="clip_phrase_review" in plan.versions)
+    binding, _, selection_hash = selection_identity(plan, source, analysis, dialogue, options, settings,
+        passage_input_hash=selection.get("passage_review", {}).get("input_hash") if "clip_passages" in plan.versions else None)
+    selection_hash = evidence_selection_hash(selection_hash, plan.versions, selection.get("clip_evidence"))
+    if (selection.get("selection_source") != binding or selection.get("selection_input_hash") != selection_hash
+            or selection.get("ranking_settings") != settings or selection.get("dialogue_options") != options.model_dump(mode="json")):
+        raise MediaError("invalid_clip_selection", "The saved selection does not match the captured source and preferences.", stage="render")
+    duration_us = source.metadata.duration_us
+    if selection.get("selection_method") == "transcript_draft":
+        candidates = transcript_drafts(dialogue, options, duration_us, [])
+    else:
+        candidates = resolve_style_candidates(selection, dialogue, options, duration_us, plan.versions)
+    if not candidates or candidates != selection.get("candidates"):
+        raise MediaError("invalid_clip_selection", "The saved clip numbers or intervals changed after selection.", stage="render")
+    return candidates
 
 
 def shot_evidence(context, source, pending, selection):
@@ -420,10 +545,15 @@ def _execute(context):
     legacy_selection = "clip_selector" not in plan.versions and "dialogue_options" not in parameters
     if plan.versions and plan.versions != workflow_versions(plan.workflow, context.queue.settings,
             legacy_selection=legacy_selection, audio_evidence="clip_audio" in plan.versions,
+            style_clips=plan.versions.get("clip_selector") == STYLE_SELECTOR_VERSION,
+            style_scan="clip_scan" in plan.versions,
+            style_cuts="clip_cuts" in plan.versions,
+            style_review="clip_style_review" in plan.versions,
+            clip_evidence_adapters=captured_adapters(plan.versions),
             source_scan=plan.versions.get("clip_selector") in SOURCE_SCAN_VERSIONS,
             whole_transcript=plan.versions.get("clip_selector") == TRANSCRIPT_SELECTOR_VERSION,
             transcript_payoffs=plan.versions.get("clip_prompt") != LEGACY_TRANSCRIPT_PROMPT_VERSION,
-            passage_shortlist=plan.versions.get("clip_prompt") in PASSAGE_PROMPTS,
+            passage_shortlist="clip_passages" in plan.versions or plan.versions.get("clip_prompt") in PASSAGE_PROMPTS,
             passage_prompt=plan.versions.get("clip_prompt"),
             phrase_review="clip_phrase_review" in plan.versions,
             independent_review=plan.versions.get("clip_selector") in REVIEW_VERSIONS,
@@ -437,6 +567,10 @@ def _execute(context):
         raise MediaError("worker_configuration_changed", "The processing implementation, renderer binary or caption font changed after submission. Submit again with the intended settings.", stage=stage)
     if "gemini_model" in parameters and context.queue.settings.text_provider != "gemini":
         raise MediaError("worker_configuration_changed", "This job uses Gemini. Submit a new job to use the configured provider.", stage=stage)
+    if (parameters.get("text_provider") == "agentrouter"
+            and parameters.get("agentrouter_transport", "chat") != context.queue.settings.agentrouter_transport):
+        raise MediaError("worker_configuration_changed",
+            "The AgentRouter connection changed after submission. Submit again with the intended settings.", stage=stage)
     for field in ("transcription_model", "gemini_model", "text_provider", "text_model", "image_model"):
         if field in parameters and parameters[field] != getattr(context.queue.settings, field):
             raise MediaError("worker_configuration_changed", "The worker model settings changed after this job was submitted. Submit again with the intended settings.", stage=stage)
@@ -510,6 +644,8 @@ def _execute(context):
             analysis = clip_speech(context)
             candidates = transcript_render_candidates(selection, dialogue_boundaries(analysis),
                 DialogueOptions.model_validate(parameters["dialogue_options"]), source_record, analysis, clip_ranking_settings(plan))
+        elif plan.versions.get("clip_selector") == STYLE_SELECTOR_VERSION:
+            candidates = style_render_candidates(context, selection, source_record, clip_speech(context))
         elif draft_selection:
             from app.worker.transcript_drafts import transcript_drafts
             analysis = clip_speech(context)
@@ -581,6 +717,71 @@ def _execute(context):
     return StageOutput(artifact_ids=[asset.id], data={"download_url": f"/download/short/{job.id}", "asset_id": asset.id})
 
 
+STYLE_EMPTY_MESSAGES = {
+    "no_eligible_interval": "No continuous passage with verified timing fits the requested clip length.",
+    "no_style_proposals": "The transcript scan found no moments matching this style.",
+    "no_feasible_style_cut": "No proposed moment fit the requested length with complete, verified timing.",
+    "no_matching_style_cuts": "The reviewed clips did not match this style closely enough.",
+    "no_faithful_style_cuts": "No cut preserved enough context to pass source review.",
+}
+
+
+def youtube_evidence_notes(evidence):
+    notes = []
+    for adapter, label, kind in (("youtube_comments", "Comment timestamps", "comment_cluster"),
+                                 ("youtube_replay", "Replay peaks", "replay_peak")):
+        availability = evidence.get("adapters", {}).get(adapter)
+        if availability is None or availability == "unsupported_source":
+            continue
+        if availability == "available":
+            if evidence.get("reviewed_neighborhoods") and any(kind in item["kinds"] for item in evidence["neighborhoods"]):
+                notes.append(f"Checked dialogue near {label.lower()}.")
+            elif evidence["status"].endswith("_budget"):
+                notes.append(f"Skipped review of {label.lower()} due to job limits.")
+            elif evidence["status"] in {"request_failed", "interrupted"}:
+                notes.append(f"Review of {label.lower()} could not finish.")
+            else:
+                notes.append(f"No eligible dialogue near {label.lower()}.")
+            continue
+        notes.append({
+            "no_usable_timestamp": "The supplied comments had no usable timestamps.",
+            "comments_disabled": "Comments are disabled on this video.",
+            "no_graph": "No replay graph was supplied.",
+            "no_replay_peak": "The supplied graph had no usable replay peaks.",
+        }.get(availability, f"{label} were unavailable for this source."))
+    return notes
+
+
+def style_summary(plan, selection, terminal, detail):
+    data = selection.data if selection else {}
+    scan, review = data.get("discovery", {}), data.get("style_review", {})
+    gaps = data.get("selection_source", {}).get("coverage", {}).get("gaps", [])
+    reason = STYLE_EMPTY_MESSAGES.get(data.get("no_candidates_reason"))
+    status = "pending"
+    if selection and (selection.errors or data.get("selection_warning")):
+        status = "incomplete"
+        reason = (data.get("selection_warning") or selection.errors[0].model_dump())["message"]
+    elif review.get("complete"):
+        status = "complete"
+    elif reason:
+        status = "not_required"
+    elif terminal:
+        status = "unfinished"
+        reason = detail["message"] if detail else None
+    if scan.get("excluded_timing_us"):
+        timing = f"Excluded {scan['excluded_timing_us'] / 1_000_000:.1f} seconds with uncertain transcript timing."
+        reason = f"{reason} {timing}" if reason else timing
+    evidence = data.get("clip_evidence", {})
+    notes = youtube_evidence_notes(evidence) if "reviewed_neighborhoods" in evidence else []
+    return {"style": plan.parameters["effective_clip_style"], "eligible_lines": scan.get("eligible_lines"),
+        "examined_lines": len(scan["examined_focus"]) if "examined_focus" in scan else None,
+        "timing_excluded_lines": len(scan["excluded_timing"]) if "excluded_timing" in scan else None,
+        "timing_excluded_us": scan.get("excluded_timing_us"), "timing_gap_count": len(gaps) if data else None,
+        "reviewed_cuts": sum("fidelity" in record for record in review.get("reviews", {}).values()),
+        "ranked_cuts": len(review.get("ranked", [])), "review_status": status, "reason": reason,
+        **({"youtube_evidence_notes": notes} if notes else {})}
+
+
 def creation_status(queue, job):
     results = queue.results(job.id)
     plan = queue.plan_for(job.id)
@@ -593,6 +794,16 @@ def creation_status(queue, job):
     terminal = job.state in {"completed", "partial", "failed", "cancelled"}
     state = {"queued": "pending", "running": "processing", "completed": "done", "partial": "partial", "failed": "error", "cancelled": "cancelled"}[job.state]
     detail = job.errors[0].model_dump(mode="json") if job.errors else None
+    summary = (style_summary(plan, results.get("selection"), terminal, detail)
+               if plan and plan.versions.get("clip_selector") == STYLE_SELECTOR_VERSION else None)
+    speech = results.get("transcription")
+    selection_source = None
+    if (job.state in {"completed", "partial"} and plan and plan.workflow == "clip_extraction"
+            and "selection" in plan.stages and speech and speech.data.get("analysis_id") in job.transcription_ids):
+        if plan.parameters.get("file_mode") == "automatic":
+            selection_source = {"source_asset_id": plan.parameters["source_asset_id"]}
+        elif plan.parameters.get("url"):
+            selection_source = {"url": plan.parameters["url"]}
     if job.state == "cancelled":
         message = "Processing cancelled. Your source and completed earlier work are preserved."
     elif job.cancel_requested_at:
@@ -604,7 +815,9 @@ def creation_status(queue, job):
             message += " No timed speech was found for captions."
     elif job.outcome == "no_candidates":
         review = data.get("passage_review") or {}
-        if review.get("unverified_choices"):
+        if summary and summary["reason"]:
+            message = summary["reason"] + " Run selection again or choose a manual interval."
+        elif review.get("unverified_choices"):
             message = "None of the proposed clips had verifiable selections. Run selection again or choose a manual interval."
         elif review.get("mode") == "no_eligible_interval":
             message = "No continuous passage with verified timing fits the requested clip length."
@@ -620,7 +833,9 @@ def creation_status(queue, job):
         message = f"{len(data.get('clips', []))} clips ready." if job.kind == "clip_extraction" else "Your video is ready!"
         if job.state == "partial" and data.get("failures"):
             message += f" {len(data.get('failures', []))} clips failed."
-        if data.get("selection_warning"):
+        if summary and summary["reason"]:
+            message += " " + summary["reason"]
+        elif data.get("selection_warning"):
             message += " " + data["selection_warning"]["message"]
         if data.get("coverage_warning"):
             message += " " + data["coverage_warning"]["message"]
@@ -660,4 +875,6 @@ def creation_status(queue, job):
         "error": detail["message"] if detail else "", "error_detail": detail, "failures": data.get("failures", []),
         **({"source_asset_id": data["source_asset_id"]} if "source_asset_id" in data else {}),
         **({"caption_timing": data["caption_timing"]} if "caption_timing" in data else {}),
+        **({"selection_summary": summary} if summary else {}),
+        **({"selection_source": selection_source} if selection_source else {}),
         **({"outcome": job.outcome} if job.outcome else {})}

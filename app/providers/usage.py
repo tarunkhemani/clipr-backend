@@ -7,10 +7,16 @@ from app.domain.records import Usage
 from app.storage.resource_service import capacity, current_execution, check_execution
 
 _recorder = ContextVar("clipr_provider_usage", default=None)
+_selection_response = ContextVar("clipr_selection_response", default=(None, None))
 
 
 def current_recorder():
     return _recorder.get()
+
+
+def token_count(usage, name):
+    value = usage.get(name)
+    return value if type(value) is int and 0 <= value <= 9_007_199_254_740_991 else None
 
 
 @contextmanager
@@ -22,10 +28,20 @@ def usage_scope(recorder):
         _recorder.reset(token)
 
 
+@contextmanager
+def selection_response_scope(checkpoint, *, estimated_input_tokens=None):
+    token = _selection_response.set((checkpoint, estimated_input_tokens))
+    try:
+        yield
+    finally:
+        _selection_response.reset(token)
+
+
 class Receipt:
     def __init__(self, provider, model):
         self.provider, self.model = provider, model
         self.outcome, self.usage, self.error_code = "completed", None, None
+        self.selection_part = None
 
     def report(self, *, input_units=None, output_units=None, unit=None, request_id=None, cost_microunits=None, currency=None):
         self.usage = Usage(provider=self.provider, model=self.model, input_units=input_units,
@@ -40,13 +56,10 @@ class Receipt:
         values = data.get("usage") if isinstance(data, dict) else None
         if not isinstance(values, dict):
             return
-        def count(key):
-            value = values.get(key)
-            return value if type(value) is int and 0 <= value <= 9_007_199_254_740_991 else None
         currency = values.get("currency")
         currency = currency if isinstance(currency, str) and len(currency) == 3 and currency.isascii() and currency.isalpha() and currency.isupper() else None
-        self.report(input_units=count("input_units"), output_units=count("output_units"),
-            cost_microunits=count("cost_microunits"), currency=currency,
+        self.report(input_units=token_count(values, "input_units"), output_units=token_count(values, "output_units"),
+            cost_microunits=token_count(values, "cost_microunits"), currency=currency,
             unit=values.get("unit") if isinstance(values.get("unit"), str) and len(values["unit"]) <= 32 else None)
 
     def status(self, status):
@@ -79,7 +92,8 @@ def provider_call(provider, model, *, requested_input_units=0, input_unit="reque
         finally:
             try:
                 if recorder and record:
-                    recorder.provider_finished(record.id, receipt.outcome, receipt.usage, receipt.error_code)
+                    options = {"selection_part": receipt.selection_part} if receipt.selection_part is not None else {}
+                    recorder.provider_finished(record.id, receipt.outcome, receipt.usage, receipt.error_code, **options)
             finally:
                 if execution_call:
                     context.service.provider_finished(execution_call.id, receipt.outcome, receipt.usage, receipt.error_code)
@@ -88,13 +102,20 @@ def provider_call(provider, model, *, requested_input_units=0, input_unit="reque
 def request_with_retry(operation, provider, model, *, stage="provider", requested_input_units=0, input_unit="requests",
                        timeout_seconds=None):
     from app.providers.retry import run
+    checkpoint, estimated_input_tokens = _selection_response.get()
+    if estimated_input_tokens is not None:
+        requested_input_units, input_unit = estimated_input_tokens, "tokens"
+
     def observed():
         with provider_call(provider, model, requested_input_units=requested_input_units, input_unit=input_unit) as receipt:
-            return operation(receipt)
+            response = operation(receipt)
+            if checkpoint is not None:
+                receipt.selection_part = checkpoint(response)
+            return response
     return run(observed, stage=stage, recorder=current_recorder(), timeout_seconds=timeout_seconds)
 
 
-def tracked_generate_content(factory, **kwargs):
+def tracked_generate_content(factory, *, timeout_seconds=None, **kwargs):
     # SDK retries are always disabled, including direct compatibility calls.
     # Every transport attempt passes through usage and shared provider capacity.
     from google.genai import types
@@ -113,7 +134,13 @@ def tracked_generate_content(factory, **kwargs):
             def count(name):
                 value = getattr(usage, name, None)
                 return value if type(value) is int and 0 <= value <= 9_007_199_254_740_991 else None
-            receipt.report(input_units=count("prompt_token_count"), output_units=count("candidates_token_count"), unit="tokens")
+            output = count("candidates_token_count")
+            # Gemini reports thought tokens separately from candidate tokens.
+            if output is not None:
+                output += count("thoughts_token_count") or 0
+                if output > 9_007_199_254_740_991:
+                    output = None
+            receipt.report(input_units=count("prompt_token_count"), output_units=output, unit="tokens")
         return response
     return request_with_retry(generate, "gemini", kwargs["model"], stage="model",
-        requested_input_units=len(str(kwargs.get("contents", ""))), input_unit="characters")
+        requested_input_units=len(str(kwargs.get("contents", ""))), input_unit="characters", timeout_seconds=timeout_seconds)

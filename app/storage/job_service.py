@@ -1,7 +1,11 @@
 """Validate immutable inputs and enqueue work without running a provider or renderer."""
+from dataclasses import asdict
+
 from app.core.settings import get_settings
 from app.domain.base import new_id
 from app.domain.base import ClientId
+from app.domain.dialogue import DialogueOptions, PASSAGE_PROMPTS, SELECTOR_VERSION, TRANSCRIPT_SELECTOR_VERSION
+from app.domain.dialogue_discovery import RANK_VERSION, SOURCE_SCAN_VERSIONS
 from app.domain.drafts import ClipPreferences, DEFAULT_CLIP_AUDIENCE, ProjectCreationRequest, TemplateDraft
 from app.domain.hashing import digest
 from app.domain.narration import VOICES
@@ -14,7 +18,7 @@ from app.storage.preview_service import PreviewService
 from app.storage.repository import StoreError
 from app.worker.contracts import WorkPlan
 from app.worker.queue import JobQueue
-from app.worker.versions import workflow_versions
+from app.worker.versions import STYLE_SELECTOR_VERSION, workflow_versions
 from pydantic import TypeAdapter, ValidationError
 
 
@@ -111,6 +115,12 @@ class JobService:
                 raise StoreError("invalid_script", "Write at least 20 words before creating a video.")
             workflow, parameters = "script_video", {"script": draft.script, "voice": draft.voice}
         retained_source, retained_analysis, retained_selection_job_id = None, None, None
+        new_style = request.selection_mode == "new_style"
+        if new_style:
+            if not request.source_job_id or request.replacement_asset_id:
+                raise StoreError("clip_source_job_mismatch", "Choose a finished clip job to try another style.", 409)
+            if not self.settings.style_clips_enabled:
+                raise StoreError("clip_style_unavailable", "This server has not enabled clip styles.")
         if request.replacement_asset_id and not request.source_job_id:
             raise StoreError("clip_source_job_mismatch", "Choose the clip job whose YouTube import failed.", 409)
         if request.source_job_id is not None:
@@ -121,13 +131,16 @@ class JobService:
                 raise StoreError("clip_source_job_mismatch", "Use a finished clip job for the same saved video.", 409)
             if prior_plan.parameters.get("file_mode") == "automatic":
                 if (not draft.source_asset_id or prior_plan.parameters.get("source_asset_id") != draft.source_asset_id
-                        or request.replacement_asset_id):
+                        or request.replacement_asset_id or (new_style and draft.file_mode != "automatic")):
                     raise StoreError("clip_source_job_mismatch", "Select the same uploaded video to retry this job.", 409)
                 automatic_file = True
             elif draft.source_asset_id or prior_plan.parameters.get("url") != canonical_youtube_url(parameters["url"]):
                 raise StoreError("clip_source_job_mismatch", "Use a finished clip job for the same saved video.", 409)
             results = self.queue.results(prior_job.id)
             states = {stage.name: stage.state for stage in prior_job.stages}
+            if new_style and (prior_job.state not in {"completed", "partial"}
+                              or "selection" not in states or states.get("transcription") != "completed"):
+                raise StoreError("clip_source_job_mismatch", "Choose an automatic clip job with saved speech analysis.", 409)
             retry_render = states.get("render") == "failed" and states.get("selection") == "completed"
             if prior_job.state == "failed" or retry_render:
                 self.queue._validate_checkpoints(prior_job, results)
@@ -153,7 +166,7 @@ class JobService:
                 # selection can start over with language detection from the saved audio.
                 if retry_selection and "language" not in prior_plan.parameters and retained_analysis.request.language == "en":
                     retained_analysis = None
-                if retry_render and results["selection"].data.get("selection_input_hash"):
+                if retry_render and not new_style and results["selection"].data.get("selection_input_hash"):
                     retained_selection_job_id = prior_job.id
         return self.submit_creation(workflow, parameters, client_id=client_id, idempotency_key=key,
             project_id=project_id, expected_revision=request.expected_revision, saved_request_hash=request_hash,
@@ -171,6 +184,8 @@ class JobService:
             raise StoreError("revision_required", "A saved-project submission requires its expected revision.")
         scope = project_id or "creation"
         assets = AssetService(self.repository)
+        retry_plan = self.queue.plan_for(retained_selection_job_id) if retained_selection_job_id else None
+        style_render_retry = retry_plan and retry_plan.versions.get("clip_selector") == STYLE_SELECTOR_VERSION
         source, prepared = None, None
         file_id = parameters.pop("source_asset_id", None) if workflow == "clip_extraction" else None
         manual_source_id = file_id if not automatic_file else None
@@ -196,7 +211,10 @@ class JobService:
             else:
                 source_input = {"url": canonical_youtube_url(url)}
             try:
-                preferences = ClipPreferences.model_validate(parameters)
+                clip_inputs = parameters
+                if style_render_retry:
+                    clip_inputs = {key: value for key, value in retry_plan.parameters.items() if key in ClipPreferences.model_fields}
+                preferences = ClipPreferences.model_validate(clip_inputs)
                 options = preferences.effective_options()
             except ValidationError as error:
                 raise StoreError("invalid_clip_preferences", "Choose a minimum clip length at or below the maximum and use the supported limits.") from error
@@ -240,6 +258,11 @@ class JobService:
         prior = self.queue.find_submission(client_id, scope, key, request_hash=request_hash)
         if prior:
             return prior
+        if workflow == "clip_extraction" and not manual_source_id and not style_render_retry:
+            if preferences.clip_style not in (None, "best") and not self.settings.style_clips_enabled:
+                raise StoreError("clip_style_unavailable", "This server has not enabled the selected clip style.")
+            if preferences.clip_style == "custom" and not audience:
+                raise StoreError("clip_style_audience_required", "Describe what to look for in custom clips.")
         if upload is not None:
             prepared = assets.prepare_import(upload.attempt, upload.path, upload.filename,
                 limits=upload.limits, started=upload.started, require_video=True)
@@ -255,9 +278,10 @@ class JobService:
                                                  source_duration_us=source.metadata.duration_us if source else None,
                                                  local_only=bool(manual_source_id and "transcription" not in stages))
         versions = {} if manual_source_id else workflow_versions(workflow, self.settings)
-        if retained_selection_job_id:
-            from app.domain.dialogue import SELECTOR_VERSION
-            previous_versions = self.queue.plan_for(retained_selection_job_id).versions
+        if retry_plan:
+            previous_versions = retry_plan.versions
+            if style_render_retry:
+                versions = previous_versions
             if versions.get("clip_selector") == previous_versions.get("clip_selector") == SELECTOR_VERSION:
                 versions["clip_prompt"] = previous_versions["clip_prompt"]
                 if "clip_phrase_review" not in previous_versions:
@@ -281,7 +305,7 @@ class JobService:
                     previous = self.repository._revision(connection, project_id).snapshot
                 self.queue.admission.check(connection, estimate, self.queue.clock(), additional_input_bytes=source.size_bytes if prepared else 0)
                 plan_parameters = dict(parameters)
-                if workflow == "clip_extraction":
+                if workflow == "clip_extraction" and not style_render_retry:
                     include_gameplay = preferences.include_gameplay is not False
                     plan_parameters.update(include_gameplay=include_gameplay, arcade_loop=loop_identity() if include_gameplay else None)
                     plan_parameters["include_captions"] = (preferences.include_captions is True if manual_source_id
@@ -295,25 +319,37 @@ class JobService:
                     plan_parameters.pop("source_sha256", None)
                     plan_parameters.pop("source_size_bytes", None)
                     plan_parameters["source_asset_id"] = source.id
-                if not manual_source_id:
+                if not manual_source_id and not style_render_retry:
                     from app.providers.model_output import OUTPUT_VERSION
                     plan_parameters.update(text_provider=self.settings.text_provider, text_model=self.settings.text_model,
                                            model_output_version=OUTPUT_VERSION, image_model=self.settings.image_model)
-                if workflow == "clip_extraction" and not manual_source_id:
-                    from app.domain.dialogue import DialogueOptions, TRANSCRIPT_SELECTOR_VERSION
-                    from app.domain.dialogue_discovery import RANK_VERSION, SOURCE_SCAN_VERSIONS
+                    if self.settings.text_provider == "agentrouter":
+                        plan_parameters["agentrouter_transport"] = self.settings.agentrouter_transport
+                if style_render_retry:
+                    plan_parameters = {**retry_plan.parameters, "source_asset_id": source.id,
+                        "retained_analysis_id": retained_analysis.id, "retained_selection_job_id": retained_selection_job_id}
+                    plan_parameters.pop("transcription_model", None)
+                elif workflow == "clip_extraction" and not manual_source_id:
                     plan_parameters["language"] = retained_analysis.request.language if retained_analysis else None
                     if retained_analysis is None:
                         plan_parameters["transcription_model"] = self.settings.transcription_model
                     selector = versions.get("clip_selector")
-                    single_pass = self.settings.single_pass_clips or selector == TRANSCRIPT_SELECTOR_VERSION
+                    single_pass = selector == TRANSCRIPT_SELECTOR_VERSION or (
+                        selector == SELECTOR_VERSION and versions.get("clip_prompt") in PASSAGE_PROMPTS)
+                    style_selection = selector == STYLE_SELECTOR_VERSION
                     if single_pass:
                         plan_parameters["single_pass_clips"] = True
-                    if selector == RANK_VERSION or single_pass:
+                    if selector == RANK_VERSION or single_pass or style_selection:
                         plan_parameters["clip_profile"] = "dialogue"
                         plan_parameters["clip_audience"] = audience or DEFAULT_CLIP_AUDIENCE
+                    if style_selection:
+                        plan_parameters["effective_clip_style"] = preferences.clip_style or "best"
+                        plan_parameters["clip_scan_context_tokens"] = self.settings.style_clip_context_tokens
+                        if self.settings.style_token_profile is not None:
+                            plan_parameters["clip_token_profile"] = asdict(self.settings.style_token_profile)
                     plan_parameters["dialogue_options"] = (
-                        options if single_pass or selector in SOURCE_SCAN_VERSIONS else DialogueOptions()).model_dump(mode="json")
+                        options if style_selection or single_pass or selector in SOURCE_SCAN_VERSIONS
+                        else DialogueOptions()).model_dump(mode="json")
                 if not project_id:
                     project = self.repository.create_project(ProjectCreate(name=name, kind=kind), connection=connection)
                 script_text = parameters.get("script", "").split()

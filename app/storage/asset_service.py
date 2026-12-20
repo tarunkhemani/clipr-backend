@@ -6,8 +6,11 @@ import sqlalchemy as sa
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.domain.base import new_id, utc_now
+from app.domain.clip_evidence import ADAPTER_VERSIONS, EvidenceFixture, EvidenceSource
 from app.domain.records import Asset, MediaMetadata, Provenance
+from app.domain.replay import ReplaySeries, replay_peaks
 from app.media.assets import sha256_file
+from app.media.errors import MediaError
 from app.media.probe import probe_media, validate_image, validate_media
 from app.media.import_limits import ImportLimits
 from app.storage.repository import StoreError
@@ -252,9 +255,11 @@ class AssetService:
         url = canonical_youtube_url(youtube_url)
         started = time.monotonic()
         try:
-            with self.store.attempt() as attempt, downloaded_video(attempt, url) as (path, _, canonical, limits, validation_started):
-                return self.import_owned(attempt, path, limits=limits, started=validation_started, require_video=True,
+            with self.store.attempt() as attempt, downloaded_video(attempt, url) as (path, info, canonical, limits, validation_started):
+                asset = self.import_owned(attempt, path, limits=limits, started=validation_started, require_video=True,
                     provenance=Provenance(origin="provider", provider="youtube", source_identity=canonical))
+                self._save_replay_fixture(attempt, asset, info.get("synthetic_replay"))
+                return asset
         except ProviderError as error:
             if error.code != "provider_verification_required":
                 raise
@@ -281,6 +286,27 @@ class AssetService:
                                 raise StoreError("commons_duration_mismatch", "The video duration differs from its Wikimedia Commons record.", 422, stage="import")
                             return self.publish_import(attempt, prepared)
             raise
+
+    def _save_replay_fixture(self, attempt, asset, replay):
+        if (not isinstance(replay, ReplaySeries) or asset.metadata.duration_us != replay.duration_us
+                or asset.provenance.source_identity != f"https://www.youtube.com/watch?v={replay.video_id}"):
+            return
+        observations = replay_peaks(replay)
+        if not observations:
+            return
+        adapter = "youtube_replay"
+        fixture = EvidenceFixture(source=EvidenceSource.for_asset(asset, video_id=replay.video_id),
+            adapter_version=ADAPTER_VERSIONS[adapter], access="synthetic", retention="job",
+            availability="available", observations=observations)
+        try:
+            destination = self.store.check(self.store.root / "clip-evidence" / adapter / f"{asset.id}.json")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = Path(attempt.path(".json"))
+            temporary.write_text(fixture.model_dump_json(), encoding="utf-8")
+            temporary.replace(self.store.check(destination))
+        except (OSError, MediaError):
+            from app.core.observability import log_event
+            log_event("synthetic_replay_fixture_unavailable", stage="import", asset_id=asset.id, outcome="skipped")
 
     def _saved_youtube_source(self, url, limits):
         from app.core.observability import log_event

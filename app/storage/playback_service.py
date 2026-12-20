@@ -36,6 +36,32 @@ def source_ids(sequence):
     return {i.asset_id for i in sequence.items if i.asset_id} | {a.asset_id for a in sequence.audio}
 
 
+def clip_sequence_for_output(sequence, output_asset_id):
+    sequence_id = digest({"clip_output": output_asset_id})[:32]
+    if sequence.id == sequence_id:
+        return sequence
+
+    def rekey(entry):
+        return entry.model_copy(update={"id": digest({"sequence": sequence_id, "entry": entry.id})[:32]})
+
+    return sequence.model_copy(update={"id": sequence_id, "items": [rekey(item) for item in sequence.items],
+        "audio": [rekey(item) for item in sequence.audio], "captions": [rekey(cue) for cue in sequence.captions]})
+
+
+def clip_edit_sequence(recipe, sequences):
+    """Resolve the edit base without changing an already published recipe."""
+    base = clip_sequence_for_output(recipe.sequence, recipe.output_asset_id)
+    saved = next((entry for entry in sequences if entry.id == base.id), None)
+    if saved is not None or base.id == recipe.sequence.id:
+        return base, saved
+    legacy = next((entry for entry in sequences if entry.id == recipe.sequence.id), None)
+    capture = legacy.captured_clip if legacy is not None else None
+    if capture and capture.job_id != recipe.job_id and capture.output_asset_id != recipe.output_asset_id:
+        # Older saved-video retries could copy all the IDs of another output.
+        return base, None
+    return recipe.sequence, legacy
+
+
 def playback_alias(recipe):
     # Older readers can keep their own prepared, source-clock previews.
     return "playback_clip_rate_v1" if recipe.clip_rate != NORMAL_RATE else "playback"

@@ -5,13 +5,13 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import re
 import sys
 import time
-from urllib.parse import parse_qs, urlsplit
 
 from app.core.settings import BACKEND_ROOT, get_settings
 from app.domain.base import new_id
+from app.domain.replay import ReplaySeries
+from app.domain.youtube import youtube_video_id
 from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
@@ -19,33 +19,13 @@ from app.media.process import run_process
 from app.media.probe import binary
 from app.storage.repository import StoreError
 
-VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+MAX_DOWNLOAD_RESULT_BYTES = 64 * 1024
+SOURCE_METADATA_FIELDS = ("id", "duration", "title", "live_status", "is_live")
 
 
 def canonical_youtube_url(value):
     try:
-        value = value.strip()
-        if len(value) > 2048 or any(ord(char) < 32 for char in value) or "\\" in value:
-            raise ValueError()
-        parsed = urlsplit(value)
-        if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password or parsed.port is not None:
-            raise ValueError()
-        host = parsed.hostname
-        query = parse_qs(parsed.query, keep_blank_values=True)
-        if host == "youtu.be":
-            identifier = parsed.path.removeprefix("/")
-        elif host in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}:
-            parts = parsed.path.split("/")
-            if parsed.path == "/watch" and len(query.get("v", [])) == 1:
-                identifier = query["v"][0]
-            elif len(parts) == 3 and parts[1] in {"shorts", "embed", "live"}:
-                identifier = parts[2]
-            else:
-                raise ValueError()
-        else:
-            raise ValueError()
-        if not VIDEO_ID.fullmatch(identifier):
-            raise ValueError()
+        identifier = youtube_video_id(value)
     except (AttributeError, TypeError, ValueError) as error:
         raise StoreError("invalid_youtube_url", "Use a YouTube link to one video. Playlist-only and channel links are unsupported.", 400) from error
     return f"https://www.youtube.com/watch?v={identifier}"
@@ -244,7 +224,7 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
         if error.code != "process_failed":
             raise
         process_error = error
-    if not result_path.is_file() or result_path.stat().st_size > 64 * 1024:
+    if not result_path.is_file() or result_path.stat().st_size > MAX_DOWNLOAD_RESULT_BYTES:
         raise StoreError("youtube_download_failed", "YouTube import failed before producing a validated result. Retry or upload a local file.", 502) from process_error
     try:
         result = json.loads(result_path.read_text(encoding="utf-8"))
@@ -265,9 +245,18 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
         if path.suffix.lower() in {".part", ".ytdl", ".tmp", ".json"} or not path.is_file():
             raise ValueError()
         limits.check_bytes(path.stat().st_size)
-        validate_youtube_metadata(result["metadata"], url, limits)
+        info = result["metadata"]
+        validate_youtube_metadata(info, url, limits)
+        metadata = {key: info.get(key) for key in SOURCE_METADATA_FIELDS}
+        if settings.clip_evidence_youtube_replay and "synthetic_replay" in info:
+            try:
+                replay = ReplaySeries.model_validate(info["synthetic_replay"])
+            except ValueError:
+                replay = None
+            if replay and replay.video_id == info["id"] and replay.duration_us == round(info["duration"] * 1_000_000):
+                metadata["synthetic_replay"] = replay
         limits.remaining(started)
-        return path, result["metadata"], url
+        return path, metadata, url
     except (ValueError, KeyError, TypeError) as error:
         raise StoreError("invalid_download_result", "YouTube did not produce a complete media file.", 502) from error
 

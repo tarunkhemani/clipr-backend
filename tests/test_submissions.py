@@ -137,6 +137,34 @@ def test_response_loss_and_api_restart_recover_without_providers_or_uploads(repo
         assert restarted.get("/api/v1/submissions", params={"key": key}, headers=headers(key)).json()["id"] == job["job_id"]
 
 
+def test_process_style_flag_opts_in_and_keeps_legacy_requests(api, repo, monkeypatch):
+    main, client = api
+    assert not get_settings().style_clips
+    assert "style_clips" not in client.get("/api/v1/capabilities").json()
+    before = counts(repo)
+    response = client.post("/process", json={"youtube_url": URL, "clip_style": "funny"})
+    assert response.status_code == 422 and response.json()["error"]["code"] == "clip_style_unavailable"
+    assert counts(repo) == before
+    body = {"youtube_url": URL, "audience": "  Game developers  "}
+    for style in ({}, {"clip_style": "best"}):
+        response = client.post("/process", json={**body, **style})
+        assert response.status_code == 200
+        plan = JobQueue(repo).plan_for(response.json()["job_id"])
+        assert plan.parameters.get("clip_style") == style.get("clip_style")
+        assert ("clip_style" in plan.parameters) == bool(style)
+        assert plan.parameters["audience"] == "Game developers"
+        assert "effective_clip_style" not in plan.parameters
+    monkeypatch.setenv("CLIPR_STYLE_CLIPS", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr(main, "settings", get_settings())
+    assert client.get("/api/v1/capabilities").json()["style_clips"] is True
+    response = client.post("/process", json={**body, "clip_style": "funny"})
+    assert response.status_code == 200, response.text
+    plan = JobQueue(repo).plan_for(response.json()["job_id"])
+    assert plan.parameters["effective_clip_style"] == "funny"
+    assert response.json()["selection_summary"]["style"] == "funny"
+
+
 def test_recovery_and_replay_do_not_revalidate_changed_completed_dependencies(repo, media):
     source = AssetService(repo).import_source_path(media / "landscape_audio.mp4")
     project = repo.create_project(ProjectCreate(name="Lost analysis response"))

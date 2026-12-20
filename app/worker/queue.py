@@ -287,7 +287,7 @@ class JobQueue:
                 estimated_input_unit=call.input_unit, outcome="pending", price_state="unknown")
             return call
 
-    def provider_finished(self, claim, call_id, outcome, usage=None, error_code=None):
+    def provider_finished(self, claim, call_id, outcome, usage=None, error_code=None, *, selection_part=None):
         # Late usage is an observation about a remote request, not publication
         # permission. Retain it even when its execution lease has expired.
         with self.transaction() as connection:
@@ -306,6 +306,19 @@ class JobQueue:
                 raise ValueError("A provider observation needs a terminal or unknown outcome")
             if usage is not None and (usage.provider, usage.model) != (call.provider, call.model):
                 raise ValueError("Reported usage must identify the started provider request")
+            if selection_part is not None and outcome == "completed":
+                # Commit the private response with its receipt. A replacement
+                # worker can validate it even if the first worker never did.
+                try:
+                    _, _, active = self._active(connection, claim)
+                    self.resources.check_job(connection, claim.job.id, storage=False)
+                except (LeaseLost, JobCancelled):
+                    pass
+                except StoreError as error:
+                    if error.code != "job_time_limit":
+                        raise
+                else:
+                    self._save_selection_part(connection, claim, active, *selection_part)
             call.outcome, call.usage, call.error_code, call.finished_at = outcome, usage, error_code, self.clock()
             call = ProviderCall.model_validate(call.model_dump(mode="json"))
             connection.execute(t.provider_calls.update().where(t.provider_calls.c.id == call.id).values(record=call.model_dump(mode="json")))
@@ -613,10 +626,13 @@ class JobQueue:
                 "retryable": False, "retry_after_us": None})]
         return details
 
-    def reserve_model_repair(self, claim):
+    def reserve_model_repair(self, claim, *, selection_key=None):
         with self.transaction() as connection:
-            job, stage, _ = self._active(connection, claim)
+            job, stage, row = self._active(connection, claim)
             self._check_execution(connection, claim)
+            if selection_key is not None and selection_key in row["results"].get(SELECTION_PARTS, {}):
+                self._save_selection_part(connection, claim, row, selection_key, True)
+                return True
             policy = job.retry_policy or RetryPolicy.configured(self.settings)
             if stage.model_repair_count >= policy.max_model_repairs:
                 return False
@@ -624,6 +640,8 @@ class JobQueue:
             # repair allowance and cannot reset it on the next stage attempt.
             stage.model_repair_count += 1
             self._save(connection, job)
+            if selection_key is not None:
+                self._save_selection_part(connection, claim, row, selection_key, True)
             self._event(connection, job.id, "model_repair", "Invalid model output; one strictly validated repair request reserved.",
                 stage=stage.name, attempt_id=claim.attempt_id)
             return True
@@ -689,20 +707,24 @@ class JobQueue:
 
     def save_selection_part(self, claim, key, data):
         with self.transaction() as connection:
-            job, stage, row = self._active(connection, claim)
+            _, _, row = self._active(connection, claim)
             self._check_execution(connection, claim)
-            if stage.name != "selection":
-                raise ValueError("Only selection can save discovery or review results")
-            parts = row["results"].get(SELECTION_PARTS, {})
-            entry = {"data": data, "hash": digest({"input": key, "data": data})}
-            if key in parts:
-                if parts[key] != entry:
-                    raise StoreError("checkpoint_mismatch", "A saved selection result already exists for these inputs.", 409)
-                return
-            results = {**row["results"], SELECTION_PARTS: {**parts, key: entry}}
-            connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == job.id).values(results=results))
+            self._save_selection_part(connection, claim, row, key, data)
             self._active(connection, claim)
             self._check_execution(connection, claim)
+
+    @staticmethod
+    def _save_selection_part(connection, claim, row, key, data):
+        if claim.stage != "selection":
+            raise ValueError("Only selection can save discovery or review results")
+        parts = row["results"].get(SELECTION_PARTS, {})
+        entry = {"data": data, "hash": digest({"input": key, "data": data})}
+        if key in parts:
+            if parts[key] != entry:
+                raise StoreError("checkpoint_mismatch", "A saved selection result already exists for these inputs.", 409)
+            return
+        results = {**row["results"], SELECTION_PARTS: {**parts, key: entry}}
+        connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == claim.job.id).values(results=results))
 
     def complete(self, claim, output):
         output = StageOutput.model_validate(output.model_dump(mode="json"))

@@ -17,6 +17,7 @@ from app.storage.asset_service import AssetService, sha256_file
 from app.storage.draft_service import DraftService
 from app.storage.job_service import JobService
 from app.storage.repository import Repository, StoreError
+from app.worker.versions import STYLE_SELECTOR_VERSION
 
 SCRIPT = " ".join(f"word{i}" for i in range(24))
 URL = "https://www.youtube.com/watch?v=AbCdEfGhI_1"
@@ -70,6 +71,41 @@ def test_draft_restart_preserves_incomplete_text_and_existing_snapshots(repo):
             assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     finally:
         database.close()
+
+
+def test_custom_device_draft_defers_validation_and_manual_mode_bypasses_style(repo, media):
+    source = AssetService(repo).import_source_path(media / "landscape_audio.mp4")
+    draft = ClipDraft(source_asset_id=source.id, clip_style="custom", audience="  ")
+    saved = create_saved(repo, kind="clips", draft=draft)
+    project_id = saved.project.id
+    settings = replace(get_settings(), style_clips=True)
+    jobs = JobService(repo, settings=settings)
+    manual = jobs.submit_saved_creation(project_id, ProjectCreationRequest(expected_revision=saved.draft_revision,
+                                        idempotency_key="prepare", file_mode=None))
+    plan = jobs.queue.plan_for(manual.id)
+    assert plan.stages == ["prepare_source"] and not plan.versions
+    assert "clip_style" not in plan.parameters and "audience" not in plan.parameters
+    assert DraftService(repo).get(project_id).draft == draft
+
+    request = ProjectCreationRequest(expected_revision=manual.revision, idempotency_key="find", file_mode="automatic")
+    with pytest.raises(StoreError) as disabled:
+        JobService(repo, settings=replace(settings, style_clips=False)).submit_saved_creation(project_id, request)
+    assert disabled.value.code == "clip_style_unavailable"
+    with pytest.raises(StoreError) as blank:
+        jobs.submit_saved_creation(project_id, request)
+    assert blank.value.code == "clip_style_audience_required"
+    assert len(repo.list_jobs(project_id)) == 1
+
+    draft = draft.model_copy(update={"audience": "  Dry jokes about old cars  ", "file_mode": "automatic"})
+    edited = DraftService(repo).save(project_id, save_request(manual.revision, draft=draft))
+    request = request.model_copy(update={"expected_revision": edited.draft_revision})
+    auto = jobs.submit_saved_creation(project_id, request)
+    plan = jobs.queue.plan_for(auto.id)
+    assert plan.versions["clip_selector"] == STYLE_SELECTOR_VERSION
+    assert plan.parameters["source_asset_id"] == source.id
+    assert plan.parameters["audience"] == plan.parameters["clip_audience"] == "Dry jokes about old cars"
+    assert plan.parameters["clip_style"] == plan.parameters["effective_clip_style"] == "custom"
+    assert DraftService(repo).get(project_id).draft == draft
 
 
 def test_same_save_receipt_replays_after_newer_edits_and_rejects_changed_input(repo):

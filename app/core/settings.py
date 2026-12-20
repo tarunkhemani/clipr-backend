@@ -8,6 +8,8 @@ from typing import Mapping
 
 from dotenv import dotenv_values
 
+from app.domain.style_budget import LOCAL_PROFILE, S10_PROFILE, StyleTokenProfile
+
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
@@ -80,15 +82,31 @@ class Settings:
     text_provider: str = "gemini"
     openrouter_model: str = DEFAULT_OPENROUTER_MODEL
     openrouter_api_key: str = field(default="", repr=False)
+    agentrouter_model: str = ""
+    agentrouter_api_key: str = field(default="", repr=False)
+    agentrouter_transport: str = "chat"
     codex_binary: str = "codex.exe" if os.name == "nt" else "codex"
     codex_model: str = "gpt-6-luna"
     single_pass_clips: bool = False
     whole_transcript_clips: bool = False
+    style_clips: bool = False
+    style_clip_context_tokens: int = 96 * 1024
+    style_token_profile: StyleTokenProfile | None = None
+    clip_evidence_annotations: bool = False
+    clip_evidence_youtube_replay: bool = False
+    clip_evidence_youtube_comments: bool = False
+    clip_evidence_youtube_chat: bool = False
+
+    @property
+    def style_clips_enabled(self) -> bool:
+        return self.style_clips
 
     @property
     def text_model(self) -> str:
         if self.text_provider == "codex":
             return self.codex_model
+        if self.text_provider == "agentrouter":
+            return self.agentrouter_model
         return self.openrouter_model if self.text_provider == "openrouter" else self.gemini_model
 
     def directory(self, name: str) -> Path:
@@ -141,8 +159,22 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     youtube_job_timeout = positive("CLIPR_YOUTUBE_JOB_TIMEOUT_SECONDS",
         job_timeout if value("CLIPR_JOB_TIMEOUT_SECONDS") else download_timeout + validation_timeout + job_timeout)
     text_provider = value("CLIPR_TEXT_PROVIDER", "gemini").lower()
-    if text_provider not in {"openrouter", "gemini", "codex"}:
-        raise ValueError("CLIPR_TEXT_PROVIDER must be openrouter, gemini or codex")
+    if text_provider not in {"agentrouter", "openrouter", "gemini", "codex"}:
+        raise ValueError("CLIPR_TEXT_PROVIDER must be agentrouter, openrouter, gemini or codex")
+    agentrouter_transport = value("CLIPR_AGENTROUTER_TRANSPORT", "chat").lower()
+    if agentrouter_transport not in {"chat", "codex"}:
+        raise ValueError("CLIPR_AGENTROUTER_TRANSPORT must be chat or codex")
+    budget_profile = value("CLIPR_STYLE_CLIP_TOKEN_PROFILE", "legacy").lower()
+    if budget_profile == "local":
+        style_token_profile = StyleTokenProfile("local",
+            positive("CLIPR_STYLE_CLIP_SHORT_INPUT_TOKENS", LOCAL_PROFILE.short_input_tokens),
+            positive("CLIPR_STYLE_CLIP_SHORT_OUTPUT_TOKENS", LOCAL_PROFILE.short_output_tokens),
+            positive("CLIPR_STYLE_CLIP_LONG_INPUT_TOKENS", LOCAL_PROFILE.long_input_tokens),
+            positive("CLIPR_STYLE_CLIP_LONG_OUTPUT_TOKENS", LOCAL_PROFILE.long_output_tokens))
+    elif budget_profile in {"s10", "legacy"}:
+        style_token_profile = S10_PROFILE if budget_profile == "s10" else None
+    else:
+        raise ValueError("CLIPR_STYLE_CLIP_TOKEN_PROFILE must be legacy, s10 or local")
     origins = tuple(origin.strip().rstrip("/") for origin in value("CLIPR_CORS_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173").split(",") if origin.strip())
     if "*" in origins:
         raise ValueError("CLIPR_CORS_ORIGINS must list explicit origins")
@@ -170,8 +202,18 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         codex_model=value("CLIPR_CODEX_MODEL", Settings.codex_model),
         single_pass_clips=boolean("CLIPR_SINGLE_PASS_CLIPS", False),
         whole_transcript_clips=boolean("CLIPR_WHOLE_TRANSCRIPT_CLIPS", False),
+        style_clips=boolean("CLIPR_STYLE_CLIPS", False),
+        style_clip_context_tokens=bounded("CLIPR_STYLE_CLIP_CONTEXT_TOKENS", Settings.style_clip_context_tokens, 16 * 1024, 2_000_000),
+        style_token_profile=style_token_profile,
+        clip_evidence_annotations=boolean("CLIPR_CLIP_EVIDENCE_ANNOTATIONS", False),
+        clip_evidence_youtube_replay=boolean("CLIPR_CLIP_EVIDENCE_YOUTUBE_REPLAY", False),
+        clip_evidence_youtube_comments=boolean("CLIPR_CLIP_EVIDENCE_YOUTUBE_COMMENTS", False),
+        clip_evidence_youtube_chat=boolean("CLIPR_CLIP_EVIDENCE_YOUTUBE_CHAT", False),
         openrouter_model=value("CLIPR_OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL),
         openrouter_api_key=value("OPENROUTER_API_KEY"),
+        agentrouter_model=value("CLIPR_AGENTROUTER_MODEL"),
+        agentrouter_api_key=value("AGENTROUTER_API_KEY"),
+        agentrouter_transport=agentrouter_transport,
         gemini_model=value("CLIPR_GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
         transcription_model=value("CLIPR_TRANSCRIPTION_MODEL", "whisper-large-v3-turbo"),
         image_model=value("CLIPR_IMAGE_MODEL", "flux"),

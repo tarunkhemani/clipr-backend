@@ -10,6 +10,12 @@ The site serves the React workspace, including the Clips tool and project histor
 
 ## When YouTube declines an import
 
+The private deployment uses style selection with timestamped comments and replay peaks when available. Chat is off. The owner worker uses the existing Codex sign-in for selection.
+
+For signed-in Clips jobs, provision a YouTube-only Netscape export on the encrypted host at `/var/lib/freeclip/youtube/session.txt` before running the installer. The directory should belong to root with group 10001 and mode 0750. Use the same ownership and mode 0440 for the file. Only the worker mounts this directory, read-only. The API's standalone import endpoint remains anonymous to YouTube. Never include a session in Git, a build context, a shell command or a log.
+
+To renew a session, atomically replace the file with the same ownership and permissions. The next download reads the new file. To disable it, remove the file and rerun the installer when the queue is idle. Revoke the session with Google if it may have been exposed.
+
 YouTube sometimes asks the Mumbai server for verification before it will supply a video. Open the failed project and choose or drop the matching video under **Continue with your video**. Keep the tab open while the file uploads and Freeclip checks it. Clipping starts automatically with the project's saved settings. If the file was accepted but the job could not start, choose **Find clips from this file** to retry with the uploaded video.
 
 If you already have the video, open a new Clips project, set any preferences you want, then choose or drop the file under **Source video**. Freeclip transcribes it, selects moments and renders the clips on AWS. You can leave the page once the job starts and return to the project for your downloads. To pick the interval yourself, select **Choose a cut manually** before choosing the file. For your own YouTube upload, you can get a copy from YouTube Studio. [YouTube's download instructions](https://support.google.com/youtube/answer/56100)

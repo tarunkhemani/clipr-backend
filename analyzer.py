@@ -658,16 +658,10 @@ def snap_to_boundaries(start: float, end: float, segments: list,
 # MAIN FUNCTION
 # ─────────────────────────────────────────────
 
-def find_viral_clips(segments: list, video_duration: int,
-                     video_path: str = None, *, dialogue=None, options=None,
-                     audio_evidence: DialogueAudioEvidence | None = None, audience=None, passage_shortlist=False,
-                     review_coverage=None, numbered_passages=False) -> list:
-    """Build, shortlist, and validate cuts using the captured evidence mode."""
-
+def prepare_candidate_review(segments, video_path, duration_us, *, dialogue, options, audio_evidence, audience,
+                             passage_shortlist, review_coverage, numbered_passages):
+    """Build the original review payload before any model request."""
     from app.core.observability import log_event
-    duration_us = round(video_duration * 1e6)
-    if numbered_passages and review_coverage is None:
-        review_coverage = {}
 
     def format_passages(candidates):
         return passage_text(candidates, dialogue, numbered_options=options if numbered_passages else None,
@@ -680,7 +674,7 @@ def find_viral_clips(segments: list, video_duration: int,
         if not has_eligible_cut(dialogue, full, options):
             review_coverage.update(mode="no_eligible_interval", source_lines=len(dialogue.units),
                                    offered_lines=0, offered_intervals_us=[], input_data_bytes=0)
-            return []
+            return [], None, None
         candidates_text = format_passages(full)
         if len(candidates_text.encode("utf-8")) > PASSAGE_DATA_BYTES:
             full = []
@@ -691,7 +685,7 @@ def find_viral_clips(segments: list, video_duration: int,
             windows = create_dialogue_windows(dialogue, options, min_words=1)
         if not windows:
             log_event("candidate_windows_found", item_count=0)
-            return []
+            return [], None, None
 
     # Older submissions use the captured audio scoring.
     audio_data = None
@@ -743,8 +737,26 @@ def find_viral_clips(segments: list, video_duration: int,
             offered_lines=sum(c["end_seg_idx"] - c["start_seg_idx"] + 1 for c in top_candidates),
             offered_intervals_us=[[c["start_us"], c["end_us"]] for c in top_candidates],
             input_data_bytes=len(candidates_text.encode("utf-8")))
-        if not top_candidates:
-            return []
+    return top_candidates, candidates_text, audio_data
+
+
+def find_viral_clips(segments: list, video_duration: int,
+                     video_path: str = None, *, dialogue=None, options=None,
+                     audio_evidence: DialogueAudioEvidence | None = None, audience=None, passage_shortlist=False,
+                     review_coverage=None, numbered_passages=False) -> list:
+    """Build, shortlist, and validate cuts using the captured evidence mode."""
+    from app.core.observability import log_event
+
+    duration_us = round(video_duration * 1e6)
+    if numbered_passages and review_coverage is None:
+        review_coverage = {}
+    top_candidates, candidates_text, audio_data = prepare_candidate_review(
+        segments, video_path, duration_us, dialogue=dialogue, options=options, audio_evidence=audio_evidence,
+        audience=audience, passage_shortlist=passage_shortlist, review_coverage=review_coverage,
+        numbered_passages=numbered_passages,
+    )
+    if not top_candidates:
+        return []
     if dialogue is None:
         prompt = SELECTION_PROMPT.format(count=len(top_candidates), candidates=candidates_text)
         choice_options = {}
@@ -764,6 +776,7 @@ def find_viral_clips(segments: list, video_duration: int,
 
     def generate(contents):
         return generate_text(contents, temperature=0.15, max_tokens=2000, json_output=True)
+    full = review_coverage is not None and review_coverage["mode"] == "covered_transcript"
     by_bounds = {} if full else {(c["start"], c["end"]): c for c in top_candidates}
 
     def score_passage(cut):
