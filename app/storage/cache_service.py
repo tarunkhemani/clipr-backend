@@ -10,6 +10,7 @@ from pydantic import ValidationError
 import sqlalchemy as sa
 from sqlalchemy.dialects.sqlite import insert
 
+from app.core.settings import get_settings
 from app.domain.base import utc_now
 from app.domain.cache import CacheEntry, CachedAsset, CachedRecord, SceneAsset
 from app.domain.hashing import digest
@@ -20,6 +21,8 @@ from app.domain.speech import SpeechAnalysis
 from app.storage import tables as t
 from app.storage.asset_service import ASSET_VALIDATORS, SHOT_MAP_VALIDATOR_VERSION, AssetService
 from app.storage.repository import StoreError
+from app.storage.resource_service import current_execution
+from app.storage.retention_service import output_expired
 
 MODELS = {"proxy": AnalysisProxy, "speech": SpeechAnalysis, "narration": Narration,
           "export": Export, "asset": Asset, "scene": SceneAsset}
@@ -164,9 +167,36 @@ class CacheService:
         from app.core.observability import log_event
         log_event("cache_rejected", namespace="cache", code=reason, cache_id=cache_id)
 
+    @staticmethod
+    def _render_filter(connection, job_id):
+        # Enforced jobs own their export IDs and direct asset URLs. Only the
+        # same job can recover a publication after an interrupted stage. Keep
+        # legacy and synchronous renders in their existing project cache.
+        windows, links = t.clip_output_windows, t.clip_output_links
+        owned = job_id is not None and connection.scalar(sa.select(windows.c.mode).where(
+            windows.c.job_id == job_id)) == "enforce"
+        query = sa.select(links.c.export_id).select_from(links.join(windows)).where(
+            windows.c.mode == "enforce", links.c.export_id != "")
+        if owned:
+            query = query.where(links.c.job_id == job_id)
+            return lambda column: column.in_(query)
+        return lambda column: column.not_in(query)
+
     def find(self, namespace, input_hash, *, scope="local"):
         with self.engine.connect() as connection:
+            render_filter = None
+            if namespace in {"creation", "preview", "export"}:
+                execution = current_execution()
+                job_id = execution.job_id if execution else None
+                owner = scope if namespace == "creation" else job_id
+                settings = execution.service.settings if execution else get_settings()
+                now = execution.service.clock() if execution else utc_now()
+                if owner and output_expired(connection, owner, settings, now):
+                    return None
+                if namespace != "creation":
+                    render_filter = self._render_filter(connection, job_id)
             rows = connection.execute(sa.select(t.artifact_cache).where(t.artifact_cache.c.namespace == namespace,
+                render_filter(t.artifact_cache.c.record_id) if render_filter else sa.true(),
                 t.artifact_cache.c.scope == scope, t.artifact_cache.c.input_hash == input_hash,
                 ~sa.exists(sa.select(t.artifact_cache_rejections.c.cache_id).where(
                     t.artifact_cache_rejections.c.cache_id == t.artifact_cache.c.id)))
@@ -199,7 +229,8 @@ class CacheService:
         column = table.c.record["synthesis_hash"].as_string() if namespace == "narration_audio" else table.c.input_hash if kind != "export" else table.c.record["input_hash"].as_string()
         query = sa.select(table.c.record).where(column == input_hash)
         if kind == "export":
-            query = query.where(table.c.project_id == scope, table.c.record["kind"].as_string() == namespace)
+            query = query.where(table.c.project_id == scope, table.c.record["kind"].as_string() == namespace,
+                                render_filter(table.c.id))
         query = query.order_by(table.c.record["created_at"].as_string().desc(), table.c.id.desc())
         with self.engine.connect() as connection:
             candidates = connection.execute(query).scalars().all()

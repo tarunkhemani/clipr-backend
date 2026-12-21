@@ -328,14 +328,14 @@ def get_narration(narration_id: Id, repo: Repo):
     return NarrationService(repo).resolve(narration_id)
 
 
-def artifact_response(repo, asset_id, filename=None, *, inline=False):
+def artifact_response(repo, asset_id, filename=None, *, inline=False, job_id=None, export_id=None):
     retention = RetentionService(repo)
-    lease_id = retention.acquire_download(asset_id)
+    lease_id = retention.acquire_download(asset_id, job_id=job_id, export_id=export_id)
     try:
         asset, path = AssetService(repo).resolve(asset_id)
         return LeasedFileResponse(path, media_type=asset.media_type, filename=filename or f"clipr-{asset.id}{path.suffix}",
             content_disposition_type="inline" if inline else "attachment",
-            headers={"X-Content-Type-Options": "nosniff", "ETag": f'"{asset.sha256}"'},
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "ETag": f'"{asset.sha256}"'},
             retention=retention, lease_id=lease_id)
     except BaseException:
         retention.release_download(lease_id)
@@ -344,8 +344,8 @@ def artifact_response(repo, asset_id, filename=None, *, inline=False):
 
 @router.get("/assets/{asset_id}/content", tags=["assets"], response_class=FileResponse,
             description="Read validated content. Set inline=true for a player; downloads default to attachment. Both retain byte ranges and renewable download protection.")
-def asset_content(asset_id: Id, repo: Repo, inline: bool = False):
-    return artifact_response(repo, asset_id, inline=inline)
+def asset_content(asset_id: Id, repo: Repo, inline: bool = False, job_id: Id | None = None):
+    return artifact_response(repo, asset_id, inline=inline, job_id=job_id)
 
 
 @router.get("/projects/{project_id}/jobs", response_model=list[Job], tags=["jobs"])
@@ -516,7 +516,7 @@ def get_export(export_id: Id, repo: Repo):
 @router.get("/exports/{export_id}/content", response_class=FileResponse, tags=["exports"])
 def export_content(export_id: Id, repo: Repo, inline: bool = False):
     export = repo.get_export(export_id)
-    return artifact_response(repo, export.asset_id, f"clipr-r{export.revision}-{export.id}.mp4", inline=inline)
+    return artifact_response(repo, export.asset_id, f"clipr-r{export.revision}-{export.id}.mp4", inline=inline, export_id=export.id)
 
 
 @router.get("/exports/{export_id}/captions/{format}", response_class=FileResponse, tags=["exports"])
@@ -525,7 +525,7 @@ def export_captions(export_id: Id, format: CaptionSidecarFormat, repo: Repo):
     if export.caption_sidecars is None:
         raise StoreError("export_captions_missing", "There is no caption file for this export.", 404)
     asset_id = getattr(export.caption_sidecars, format)
-    return artifact_response(repo, asset_id, f"clipr-r{export.revision}-{export.id}.{format}")
+    return artifact_response(repo, asset_id, f"clipr-r{export.revision}-{export.id}.{format}", export_id=export.id)
 
 
 def install_errors(application):

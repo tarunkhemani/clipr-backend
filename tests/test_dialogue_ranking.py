@@ -196,9 +196,18 @@ def test_ranked_form_options_and_sparse_retry_keep_published_clip(repo, wired, t
             max_duration_us=8_000_000, max_choices=2), ranking_settings={"audience": BRIEF, "profile": "dialogue"})
 
 
-@pytest.mark.parametrize(("change_captions", "upgrade_renderer"), [(False, False), (True, False), (False, True)])
-def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, monkeypatch, change_captions, upgrade_renderer):
+@pytest.mark.parametrize(("change_captions", "upgrade_renderer", "expired"),
+                         [(False, False, False), (True, False, False), (False, True, False), (False, False, True)])
+def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, monkeypatch, change_captions, upgrade_renderer, expired):
     from app.media.export import LEGACY_EXPORT_VERSION
+    from app.storage.retention_service import RetentionService
+
+    if expired:
+        monkeypatch.setenv("CLIPR_CLIP_OUTPUT_RETENTION_MODE", "enforce")
+        get_settings.cache_clear()
+        clock = Clock()
+        access = RetentionService(repo, clock=clock)
+        monkeypatch.setattr("app.api.v1.RetentionService", lambda repo: access)
 
     if upgrade_renderer:
         monkeypatch.setattr("app.worker.workflows.shot_evidence", lambda *args: {})
@@ -216,6 +225,8 @@ def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, mo
 
     monkeypatch.setattr(clipper, "extract_clip", interrupted)
     worker = Worker(repo)
+    if expired:
+        worker.queue.clock = clock
     with monkeypatch.context() as previous:
         if upgrade_renderer:
             previous.setattr("app.worker.versions.EXPORT_VERSION", LEGACY_EXPORT_VERSION)
@@ -226,6 +237,9 @@ def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, mo
     status = client.get("/status/" + first.id).json()
     old, = status["clips"]
     original = client.get(old["download_url"]).content
+    if expired:
+        clock.advance(1200)
+        assert client.get(old["download_url"]).status_code == 410
     count = len(calls)
     project = "/api/v1/projects/" + first.project_id
     revision = first.revision
@@ -242,10 +256,46 @@ def test_saved_render_retry_reuses_only_matching_published_clips(repo, wired, mo
     assert second.state == "completed" and second.transcription_ids == first.transcription_ids
     assert len(speech.calls) == 1 and len(calls) == count
     first_cut, second_cut = renders[:2]
-    assert renders[2:] == ([first_cut, second_cut] if change_captions or upgrade_renderer else [second_cut])
+    assert renders[2:] == ([first_cut, second_cut] if change_captions or upgrade_renderer or expired else [second_cut])
     cards = client.get("/status/" + second.id).json()["clips"]
     assert [card["clip_number"] for card in cards] == [1, 2]
     assert cards[0]["asset_id"] != old["asset_id"]
+    if expired:
+        assert client.get(old["download_url"]).status_code == 410
+        assert client.get(cards[0]["download_url"]).content == original
+        access.sweep()
+        assert repo.get_asset(old["asset_id"]).availability == "expired"
+        from app.domain.clip_review import ClipOutputOptions
+        from app.storage.clip_output_service import ClipOutputService
+        from app.storage.job_service import JobService
+        jobs = JobService(repo)
+        jobs.queue.clock = clock
+        service = ClipOutputService(jobs)
+        late = service.read(first, old["asset_id"])
+        assert late.state == "unscheduled" and late.server_time_us >= late.expires_us
+
+        def recreate():
+            current = repo.get_revision(first.project_id).revision
+            queued = service.change(first, old["asset_id"], ClipOutputOptions(expected_revision=current, clip_rate="1/1"))
+            assert queued.state == "queued"
+            render = repo.list_jobs(first.project_id, kind="export")[0]
+            assert finish(worker, render.id).state == "completed"
+            return service.read(first, old["asset_id"])
+
+        edited = recreate()
+        assert edited.state == "ready" and edited.export_id
+        assert edited.expires_us - edited.server_time_us == 1200 * 1_000_000
+        clock.advance(1200)
+        access.sweep()
+        assert repo.get_asset(edited.media_asset_id).availability == "expired"
+        recreated = recreate()
+        assert recreated.export_id and recreated.export_id != edited.export_id
+        assert recreated.expires_us > edited.expires_us
+        assert client.get(old["download_url"]).status_code == 410
+        assert client.get(f"/api/v1/exports/{edited.export_id}/content").status_code == 410
+        assert client.get(f"/api/v1/exports/{recreated.export_id}/content").status_code == 200
+        assert len(speech.calls) == 1 and len(calls) == count
+        return
     assert client.get(old["download_url"]).content == original
     current = client.get(cards[0]["download_url"]).content
     assert (current == original) is (not change_captions)

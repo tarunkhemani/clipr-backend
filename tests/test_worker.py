@@ -610,7 +610,48 @@ def test_worker_settings_reject_nonpositive_values_and_short_leases():
 
 
 @pytest.mark.parametrize("kind", ["preview", "export"])
-def test_crash_after_export_registration_recovers_from_cache_without_another_encode(repo, media, monkeypatch, kind):
+def test_output_window_render_rebuilds_without_reopening_history(repo, media, kind):
+    from app.storage.retention_service import RetentionService
+
+    project, revision, source = saved(repo, media)
+    clock = Clock()
+    settings = replace(get_settings(), clip_output_retention_mode="enforce")
+    access = RetentionService(repo, settings, clock)
+    worker = Worker(repo, settings=settings)
+    worker.queue.clock = clock
+
+    def render(key, config=settings):
+        service = JobService(repo, settings=config)
+        service.queue.clock = clock
+        job = service.submit(JobRequest(project_id=project, revision=2, kind=kind,
+            sequence_id=revision.snapshot.sequences[0].id, idempotency_key=key))
+        done = finish(worker, job.id)
+        assert done.state == "completed", done.errors
+        return repo.get_export(done.export_ids[0])
+
+    legacy = render("legacy", get_settings())
+    first = render("first")
+    clock.advance(1200)
+    fresh = render("fresh")
+    assert len({legacy.id, first.id, fresh.id}) == len({legacy.asset_id, first.asset_id, fresh.asset_id}) == 3
+    assert legacy.input_hash == first.input_hash == fresh.input_hash
+    with pytest.raises(StoreError, match="expired"):
+        access.acquire_download(first.asset_id, export_id=first.id)
+    for aid in (source.id, legacy.asset_id, fresh.asset_id):
+        access.release_download(access.acquire_download(aid))
+    assert repo.find_cached_export(project, first.input_hash, kind=kind) == legacy
+    access.sweep()
+    assert repo.get_asset(first.asset_id).availability == "expired"
+    assert repo.get_export(first.id) == first
+    for aid in (source.id, legacy.asset_id, fresh.asset_id):
+        assert repo.asset_path(aid)[1].exists()
+
+
+@pytest.mark.parametrize("kind", ["preview", "export"])
+@pytest.mark.parametrize("mode", ["off", "enforce"])
+def test_crash_after_export_registration_recovers_from_cache_without_another_encode(repo, media, monkeypatch, kind, mode):
+    monkeypatch.setenv("CLIPR_CLIP_OUTPUT_RETENTION_MODE", mode)
+    get_settings.cache_clear()
     import app.media.render as renderer
     project_id, revision, _ = saved(repo, media)
     job = JobService(repo).submit(JobRequest(project_id=project_id, revision=2, kind=kind,

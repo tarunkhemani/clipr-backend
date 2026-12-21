@@ -9,7 +9,7 @@ from app.core.settings import get_settings
 from app.core.observability import committed_logs, current_trace_id, log_event
 from app.domain.base import new_id, utc_now
 from app.domain.hashing import digest
-from app.domain.records import Attempt, ErrorDetail, Job, JobEvent, JobRequest, Stage
+from app.domain.records import Attempt, Export, ErrorDetail, Job, JobEvent, JobRequest, Stage
 from app.domain.retry import JobRetryRequest, RetryPolicy
 from app.domain.submissions import ProviderCall
 from app.domain.execution import ExecutionCall
@@ -19,12 +19,14 @@ from app.storage import tables as t
 from app.storage.asset_service import AssetService
 from app.storage.admission_service import AdmissionService
 from app.storage.repository import StoreError
+from app.storage.retention_service import assert_output_current
 from app.storage.resource_service import ResourceService, current_execution, storage_transaction
 from app.worker.contracts import Claim, StageOutput, WorkPlan, WORKFLOW_VERSION
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 SLOT = "local-processing"
 CHECKPOINT_VERSION = "validated-stage-v1"
+OUTPUT_WORKFLOWS = {"clip_extraction", "preview", "export"}
 SELECTION_PARTS = "_selection_parts"
 
 
@@ -84,7 +86,33 @@ class JobQueue:
             job.waiting_for = None
         job = Job.model_validate(job.model_dump(mode="json"))
         connection.execute(t.jobs.update().where(t.jobs.c.id == job.id).values(record=job.model_dump(mode="json")))
+        # Use the transition timestamp, even if a different worker finishes the
+        # job. A retry of a usable partial cannot renew its existing window.
+        if job.kind in OUTPUT_WORKFLOWS and job.state in {"completed", "partial"} and job.artifact_ids:
+            windows = t.clip_output_windows
+            completed = time_us(job.updated_at)
+            connection.execute(windows.update().where(
+                windows.c.job_id == job.id, windows.c.completed_us.is_(None)
+            ).values(completed_us=completed, expires_us=completed + windows.c.window_seconds * 1_000_000))
+            if connection.scalar(sa.select(windows.c.mode).where(windows.c.job_id == job.id)):
+                self._link_outputs(connection, job)
         return job
+
+    @staticmethod
+    def _link_outputs(connection, job, *, published=None):
+        # Keep previous partial results bound even if a retry replaces them.
+        links = set() if published else {(aid, "") for aid in job.artifact_ids}
+        export_ids = [published.id] if published else job.export_ids
+        if export_ids:
+            records = connection.scalars(sa.select(t.exports.c.record).where(t.exports.c.id.in_(export_ids)))
+            for record in records:
+                export = Export.model_validate(record)
+                links.add((export.asset_id, export.id))
+                if export.caption_sidecars:
+                    for aid in export.caption_sidecars.model_dump().values():
+                        links.add((aid, export.id))
+        connection.execute(t.clip_output_links.insert().prefix_with("OR IGNORE"), [
+            dict(job_id=job.id, asset_id=aid, export_id=eid) for aid, eid in sorted(links)])
 
     def _event(self, connection, job_id, kind, message, *, stage=None, attempt_id=None, error=None):
         record = {"schema_version": 1, "job_id": job_id, "stage": stage, "attempt_id": attempt_id,
@@ -150,6 +178,11 @@ class JobQueue:
                 return job
             now = self.clock()
             estimate = estimate or self.admission.estimate(plan.workflow)
+            mode = self.settings.clip_output_retention_mode
+            capture_window = (mode != "off" and request.kind in OUTPUT_WORKFLOWS
+                              and self.repository._project(connection, request.project_id).kind == "clips")
+            if capture_window:
+                estimate = self.admission.for_clip_output(estimate)
             if not admission_checked:
                 self.admission.check(connection, estimate, now)
             stages, previous = [], input_hash
@@ -160,6 +193,9 @@ class JobQueue:
                       created_at=now, updated_at=now, retry_policy=RetryPolicy.configured(self.settings))
             connection.execute(t.jobs.insert().values(id=job.id, project_id=job.project_id, revision=job.revision,
                 idempotency_key=storage_key, record=job.model_dump(mode="json")))
+            if capture_window:
+                connection.execute(t.clip_output_windows.insert().values(
+                    job_id=job.id, policy_version=1, mode=mode, window_seconds=1200))
             connection.execute(t.job_queue.insert().values(job_id=job.id, workflow=plan.workflow,
                 payload=plan.model_dump(mode="json"), results={}, state="queued", enqueued_us=time_us(now)))
             self._event(connection, job.id, "queued", "Processing queued.")
@@ -533,10 +569,14 @@ class JobQueue:
         return [JobEvent(id=row["id"], **row["record"]) for row in rows]
 
     def validate_results(self, claim):
-        assets = AssetService(self.repository, reuse_checkpoint_hashes=True)
         revision = self.repository.get_revision(claim.job.project_id, claim.job.revision)
+        with self.engine.connect() as connection:
+            assert_output_current(connection, claim.job.id, self.settings, self.clock())
+            historical = self.repository.expired_identities(connection, revision.snapshot)
+        assets = AssetService(self.repository, reuse_checkpoint_hashes=True)
         for asset_id in revision.snapshot.asset_ids:
-            assets.resolve(asset_id)
+            if asset_id not in historical:
+                assets.resolve(asset_id)
         self._validate_checkpoints(claim.job, claim.results, assets=assets)
 
     def _checkpoint_hash(self, stage, result, *, connection=None, assets=None):
@@ -667,6 +707,7 @@ class JobQueue:
             if detail is None:
                 raise StoreError("job_not_retryable", "This failure requires corrected input or configuration before a new submission.", 409)
             now = self.clock()
+            assert_output_current(connection, job.id, self.settings, now)
             self.resources.check_job(connection, job.id)
             execution, _ = self.resources._record(connection, job.id)
             guidance = detail.retry_after_us or 0
@@ -677,8 +718,10 @@ class JobQueue:
                 raise StoreError("retry_deadline", "The provider waiting period exceeds this job's original deadline.", 409)
             self._validate_checkpoints(job, self.results_from(connection, job_id), connection=connection)
             revision = self.repository._revision(connection, job.project_id, job.revision)
+            historical = self.repository.expired_identities(connection, revision.snapshot)
             for asset_id in revision.snapshot.asset_ids:
-                AssetService(self.repository).resolve(asset_id)
+                if asset_id not in historical:
+                    AssetService(self.repository).resolve(asset_id)
             self.admission.reactivate(connection, job, now)
             self.resources.reactivate_job(connection, job.id)
             attempt.retry_scheduled_at, attempt.retry_reason = now, "manual"
@@ -841,6 +884,11 @@ class JobQueue:
             self._active(connection, claim)
             self._check_execution(connection, claim)
             result = self.repository.record_export(export, artifact=artifact, sidecar_artifacts=sidecar_artifacts, connection=connection)
+            # Bind a just-published export before a crash can leave it in the
+            # project cache without an owner. Only _save starts the clock.
+            if connection.scalar(sa.select(t.clip_output_windows.c.mode).where(
+                    t.clip_output_windows.c.job_id == claim.job.id)):
+                self._link_outputs(connection, claim.job, published=result)
             self._check_execution(connection, claim)
             self._active(connection, claim)
             return result

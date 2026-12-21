@@ -215,12 +215,16 @@ class ResourceService:
                  "import": self.settings.import_concurrency, "cache": 1}[resource]
         with self.transaction() as connection:
             self._reconcile(connection)
-            self._owns(connection, context)
+            record = self._owns(connection, context)
             active = connection.execute(sa.select(t.resource_leases.c.capacity).where(
                 t.resource_leases.c.resource == resource, t.resource_leases.c.key == key)).scalars().all()
             effective = min([limit, *active])
             if len(active) >= effective:
                 return None
+            if (not context.job_id and resource in {"import", "render"}
+                    and self.settings.clip_output_retention_mode == "enforce"):
+                from app.storage.admission_service import AdmissionService
+                AdmissionService(self.repository, self.settings).check_direct_storage(connection, self.clock(), record)
             lease_id = new_id()
             connection.execute(t.resource_leases.insert().values(id=lease_id, execution_id=context.id,
                 owner_id=context.owner_id, resource=resource, key=key, capacity=limit,

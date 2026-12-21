@@ -53,6 +53,24 @@ jobs = sa.Table("jobs", metadata,
     sa.Column("record", sa.JSON, nullable=False),
     sa.UniqueConstraint("project_id", "idempotency_key"),
     sa.ForeignKeyConstraint(["project_id", "revision"], ["revisions.project_id", "revisions.revision"]))
+clip_output_windows = sa.Table("clip_output_windows", metadata,
+    sa.Column("job_id", sa.ForeignKey("jobs.id"), primary_key=True),
+    sa.Column("policy_version", sa.Integer, nullable=False),
+    sa.Column("mode", sa.String(8), nullable=False),
+    sa.Column("window_seconds", sa.Integer, nullable=False),
+    sa.Column("completed_us", sa.BigInteger),
+    sa.Column("expires_us", sa.BigInteger),
+    sa.CheckConstraint("mode IN ('dry-run', 'enforce') AND window_seconds > 0"),
+    sa.CheckConstraint("(completed_us IS NULL AND expires_us IS NULL) OR "
+                       "(completed_us IS NOT NULL AND expires_us IS NOT NULL AND "
+                       "expires_us = completed_us + window_seconds * 1000000)"))
+
+clip_output_links = sa.Table("clip_output_links", metadata,
+    sa.Column("asset_id", sa.ForeignKey("assets.id"), primary_key=True),
+    sa.Column("job_id", sa.ForeignKey("clip_output_windows.job_id"), primary_key=True),
+    # An empty export ID denotes a direct job artifact.
+    sa.Column("export_id", sa.String(32), primary_key=True))
+
 job_queue = sa.Table("job_queue", metadata,
     sa.Column("job_id", sa.ForeignKey("jobs.id"), primary_key=True),
     sa.Column("workflow", sa.String(32), nullable=False),

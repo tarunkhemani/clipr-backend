@@ -323,6 +323,38 @@ def test_prepared_http_metadata_video_images_and_ranges_keep_inline_attachment_a
             assert connection.execute(sa.select(sa.func.count()).select_from(t.download_leases)).scalar_one() == 0
 
 
+def test_output_window_covers_prepared_playback_and_thumbnails(repo, media, monkeypatch):
+    from test_worker import Clock
+
+    monkeypatch.setenv("CLIPR_CLIP_OUTPUT_RETENTION_MODE", "enforce")
+    get_settings.cache_clear()
+    job, output, source, _ = saved_job(repo, media)
+    clock = Clock()
+    clock.now = job.updated_at
+    monkeypatch.setattr("app.storage.playback_service.utc_now", clock)
+    access = RetentionService(repo, clock=clock)
+    service = PlaybackService(repo)
+    clock.advance(1199)
+    manifest = service.prepare(job.id, output, job.revision)
+    assert manifest.clean_asset_id and manifest.thumbnails
+    ids = [manifest.clean_asset_id, *(item.asset_id for item in manifest.thumbnails)]
+    for aid in ids:
+        access.release_download(access.acquire_download(aid, job_id=job.id))
+    clock.advance(1)
+    for aid in ids:
+        with pytest.raises(StoreError, match="expired"):
+            access.acquire_download(aid)
+    for method in (service.read, service.prepare):
+        with pytest.raises(StoreError, match="expired"):
+            method(job.id, output, job.revision)
+    access.release_download(access.acquire_download(source.id))
+    access.sweep()
+    for aid in [output, *ids]:
+        assert repo.get_asset(aid).availability == "expired"
+    assert repo.asset_path(source.id)[1].exists()
+    assert service._recipe(service._output(job.id, output, job.revision), output).output_asset_id == output
+
+
 def test_invalid_thumbnail_and_caption_clocks_fail_the_public_contract(repo, media):
     job, output, _, _ = saved_job(repo, media)
     manifest = PlaybackService(repo).read(job.id, output, job.revision)

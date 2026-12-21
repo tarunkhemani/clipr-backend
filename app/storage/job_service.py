@@ -277,6 +277,10 @@ class JobService:
         estimate = self.queue.admission.estimate("analysis" if manual_source_id and "transcription" in stages else workflow,
                                                  source_duration_us=source.metadata.duration_us if source else None,
                                                  local_only=bool(manual_source_id and "transcription" not in stages))
+        if workflow == "clip_extraction":
+            # This path admits before publication and passes admission_checked
+            # to the queue, including for manual cuts with transcription.
+            estimate = self.queue.admission.for_clip_output(estimate)
         versions = {} if manual_source_id else workflow_versions(workflow, self.settings)
         if retry_plan:
             previous_versions = retry_plan.versions

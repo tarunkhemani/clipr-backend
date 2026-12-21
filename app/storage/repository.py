@@ -352,17 +352,48 @@ class Repository:
                 cache.register("narration_audio", record.synthesis_hash, record, connection=connection)
         return record
 
+    @staticmethod
+    def output_identities(snapshot):
+        """Old output IDs identify reviews even when their media is gone."""
+        refs = {r.output_asset_id: r.job_id for r in snapshot.clip_reviews if r.output_asset_id}
+        inputs = {r.source_asset_id for r in snapshot.clip_reviews}
+        for sequence in snapshot.sequences:
+            capture = sequence.captured_clip
+            if capture:
+                refs[capture.output_asset_id] = capture.job_id
+                inputs.update((capture.source_asset_id, capture.recipe_asset_id))
+            if sequence.reviewed_cut:
+                inputs.add(sequence.reviewed_cut.source_asset_id)
+            inputs.update(item.asset_id for item in sequence.items)
+            inputs.update(item.asset_id for item in sequence.audio)
+        inputs.update(aid for scene in snapshot.scenes for aid in scene.asset_choices)
+        inputs.update(aid for transcript in snapshot.transcripts for aid in (transcript.asset_id, transcript.raw_asr_asset_id))
+        return {aid: job_id for aid, job_id in refs.items() if aid not in inputs}
+
+    def expired_identities(self, connection, snapshot):
+        refs = self.output_identities(snapshot)
+        if not refs or not self.database.retention_ready:
+            return set()
+        links, journal = t.clip_output_links, t.retention_objects
+        rows = connection.execute(sa.select(links.c.asset_id, links.c.job_id).join(
+            journal, journal.c.asset_id == links.c.asset_id).where(
+                links.c.asset_id.in_(refs), links.c.export_id == "", journal.c.state.in_(["deleting", "expired"])))
+        return {row.asset_id for row in rows if refs[row.asset_id] == row.job_id}
+
     def _validate_snapshot(self, connection, snapshot):
         # Revalidate even when callers constructed a model via unchecked model_copy.
         snapshot = EditSnapshot.model_validate(snapshot.model_dump(mode="json"))
         assets = {}
+        historical = self.expired_identities(connection, snapshot)
         for asset_id in snapshot.asset_ids:
             asset, key = self._asset(connection, asset_id)
+            assets[asset_id] = asset
+            if asset_id in historical:
+                continue
             from app.storage.retention_service import assert_available
             assert_available(self, connection, asset_id)
             if not self._path(key).is_file():
                 raise StoreError("asset_missing", "A referenced asset is missing. Reimport it before saving.", 422)
-            assets[asset_id] = asset
         for transcript in snapshot.transcripts:
             metadata = assets[transcript.asset_id].metadata
             intervals = [w.source for w in transcript.words if w.source] + transcript.segments
@@ -415,8 +446,12 @@ class Repository:
     def _insert_revision(self, connection, project_id, number, snapshot):
         revision = ProjectRevision(project_id=project_id, revision=number, snapshot=snapshot, content_hash=digest(snapshot), created_at=utc_now())
         connection.execute(t.revisions.insert().values(project_id=project_id, revision=number, record=revision.model_dump(mode="json")))
-        if snapshot.asset_ids:
-            connection.execute(t.revision_assets.insert(), [{"project_id": project_id, "revision": number, "asset_id": a} for a in snapshot.asset_ids])
+        # Keep provenance in the immutable snapshot without adding a live
+        # media reference to a file already claimed by the cleaner.
+        historical = self.expired_identities(connection, snapshot)
+        live = [a for a in snapshot.asset_ids if a not in historical]
+        if live:
+            connection.execute(t.revision_assets.insert(), [{"project_id": project_id, "revision": number, "asset_id": a} for a in live])
         return revision
 
     def _output_rates(self, connection, project_id, revision, sequence_id=None):

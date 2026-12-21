@@ -58,6 +58,7 @@ class Settings:
     worker_lease_seconds: int = 30
     worker_recovery_limit: int = 3
     retention_enabled: bool = True
+    clip_output_retention_mode: str = "off"
     retention_grace_seconds: int = 24 * 60 * 60
     retention_interval_seconds: int = 60
     retention_batch_size: int = 50
@@ -189,7 +190,12 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     currency = value("CLIPR_LOCAL_CURRENCY", "USD")
     if len(currency) != 3 or not currency.isascii() or not currency.isalpha() or currency != currency.upper():
         raise ValueError("CLIPR_LOCAL_CURRENCY must be a three-letter uppercase currency code")
+    # Deployment environment only. A local .env must never opt jobs in.
+    output_mode = env.get("CLIPR_CLIP_OUTPUT_RETENTION_MODE", "off").strip().lower()
+    if output_mode not in {"off", "dry-run", "enforce"}:
+        raise ValueError("CLIPR_CLIP_OUTPUT_RETENTION_MODE must be off, dry-run or enforce")
     return Settings(
+        clip_output_retention_mode=output_mode,
         data_dir=data_dir,
         model_cache_dir=absolute_path(value("CLIPR_MODEL_CACHE_DIR", str(data_dir / "models"))),
         font_path=absolute_path(value("CLIPR_FONT_PATH", "fonts/BebasNeue.ttf")),

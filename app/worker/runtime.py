@@ -66,6 +66,7 @@ class Worker:
         self.worker_id = worker_id or new_id()
         self.retention = RetentionService(repository, self.queue.settings, lambda: self.queue.clock())
         self.last_retention = None
+        self._cleaner = None
         if handler is None:
             from app.worker.workflows import execute
             handler = execute
@@ -76,7 +77,8 @@ class Worker:
         claim = self.queue.claim(self.worker_id)
         if claim is None:
             now = time.monotonic()
-            if self.last_retention is None or now - self.last_retention >= self.queue.settings.retention_interval_seconds:
+            if self._cleaner is None and (self.last_retention is None or
+                    now - self.last_retention >= self.queue.settings.retention_interval_seconds):
                 self.last_retention = now
                 self.retention.sweep(self.worker_id)
             return False
@@ -144,11 +146,31 @@ class Worker:
                     log_event("worker_cancellation_discarded", outcome="stale", code="worker_lease_lost")
         return True
 
+    def _sweep_until_stopped(self, finished):
+        interval = min(60, self.queue.settings.retention_interval_seconds)
+        while not finished.is_set():
+            started = time.monotonic()
+            try:
+                self.retention.sweep(self.worker_id)
+            except Exception as error:
+                log_event("retention_sweep_failed", worker_id=self.worker_id, outcome="failed", cause=failure_cause(error))
+            finished.wait(max(1, interval - (time.monotonic() - started)))
+
     def run(self, stop=None):
         stop = stop or threading.Event()
+        finished = threading.Event()
+        settings = self.queue.settings
+        if settings.retention_enabled and settings.clip_output_retention_mode == "enforce":
+            self._cleaner = threading.Thread(target=self._sweep_until_stopped, args=(finished,),
+                                             name="clipr-retention", daemon=True)
+            self._cleaner.start()
         try:
             while not stop.is_set():
                 if not self.run_once():
                     stop.wait(self.queue.settings.worker_poll_ms / 1000)
         finally:
+            finished.set()
+            if self._cleaner is not None:
+                self._cleaner.join()
+                self._cleaner = None
             self.queue.forget_worker(self.worker_id)

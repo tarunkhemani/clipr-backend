@@ -220,11 +220,11 @@ class ClipReviewService:
     def edit(self, job_id, request):
         return self._edit(job_id, request, self._workspace(job_id, request.revision, request.output_asset_id))
 
-    def change_options(self, job, output_id, options):
+    def change_options(self, job, output_id, options, *, require_sequence=False):
         context = self._workspace(job.id, job.revision, output_id)
         review = context[0]
         changes = options.model_dump(exclude={"expected_revision"}, exclude_none=True)
-        if all(getattr(review, field) == value for field, value in changes.items()):
+        if (review.sequence or not require_sequence) and all(getattr(review, field) == value for field, value in changes.items()):
             return review
         if options.expected_revision != review.current_revision:
             previous = self.repository.get_revision(job.project_id, options.expected_revision)

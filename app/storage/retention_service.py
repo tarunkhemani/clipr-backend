@@ -2,7 +2,7 @@
 
 The irreversible decision and a checked file manifest commit before any unlink.
 Recovery rechecks ownership, references, leases and remaining file identities.
-Unjournaled files, originals and referenced history are never cleanup candidates.
+Unjournaled files, originals and unscoped history are never cleanup candidates.
 """
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -42,6 +42,20 @@ def lifecycle(repository, connection, asset_id):
         t.retention_objects.c.asset_id == asset_id)).mappings().one_or_none()
 
 
+def output_expired(connection, job_id, settings, now):
+    if settings.clip_output_retention_mode != "enforce":
+        return False
+    windows = t.clip_output_windows
+    deadline = connection.scalar(sa.select(windows.c.expires_us).where(
+        windows.c.job_id == job_id, windows.c.mode == "enforce"))
+    return deadline is not None and time_us(now) >= deadline
+
+
+def assert_output_current(connection, job_id, settings, now):
+    if output_expired(connection, job_id, settings, now):
+        raise StoreError("asset_expired", "These results have expired. Start a new job from the saved video.", 410)
+
+
 def assert_available(repository, connection, asset_id):
     entry = lifecycle(repository, connection, asset_id)
     if entry is not None and entry["state"] in {"deleting", "expired"}:
@@ -79,39 +93,108 @@ class RetentionService:
     def _path(self, key, directory=False):
         return self.store.check(self.store.root / self._relative_path(key, directory))
 
+    def _expired_outputs(self, connection, jobs, assets, now):
+        """Only the exact publications of terminal, opted-in jobs lose protection."""
+        from app.storage.asset_service import CAPTION_SIDECAR_VALIDATOR_VERSION, PLAYBACK_VALIDATOR_VERSION
+
+        by_job, by_export, due, held = {}, {}, {}, set()
+        links, windows = t.clip_output_links, t.clip_output_windows
+        rows = connection.execute(sa.select(links, windows.c.mode, windows.c.expires_us,
+            windows.c.policy_version).select_from(links.join(windows)))
+        for row in rows:
+            aid = row.asset_id
+            job = jobs.get(row.job_id)
+            if (self.settings.clip_output_retention_mode != "enforce" or row.mode != "enforce"
+                    or row.policy_version != 1 or row.expires_us is None or row.expires_us > now
+                    or not job or job["state"] not in {"completed", "partial"}
+                    or job["kind"] not in {"clip_extraction", "preview", "export"}
+                    or (row.export_id and row.export_id not in job["export_ids"]) or aid not in assets):
+                held.add(aid)
+                continue
+            asset, key = assets[aid]
+            # Extraction publishes under the render attempt. Timeline renders
+            # and playback derivatives publish directly under clips/.
+            direct = key.startswith("clips/") and key.count("/") == 1
+            attempt_file = job["kind"] == "clip_extraction" and any(
+                re.fullmatch(rf"clips/{re.escape(attempt['id'])}/{re.escape(row.job_id)}_clip[0-9]+\.mp4", key)
+                for stage in job["stages"] if stage["name"] == "render" for attempt in stage["attempts"])
+            if (asset.retain_original or asset.provenance.origin != "derived"
+                    or not (direct or attempt_file)
+                    or (asset.metadata.kind == "data" and asset.validator_version not in {
+                        CAPTION_SIDECAR_VALIDATOR_VERSION, PLAYBACK_VALIDATOR_VERSION})):
+                held.add(aid)
+                continue
+            by_job.setdefault(row.job_id, set()).add(aid)
+            if row.export_id:
+                by_export.setdefault(row.export_id, set()).add(aid)
+            due[aid] = max(due.get(aid, 0), row.expires_us)
+        return by_job, by_export, due, held
+
     def _graph(self, connection):
         now = time_us(self.clock())
         assets = {row["id"]: (Asset.model_validate(row["record"]), row["storage_key"])
             for row in connection.execute(sa.select(t.assets)).mappings()}
         keys = {key: aid for aid, (_, key) in assets.items()}
-        protected = {aid for aid, (asset, _) in assets.items()
-            if asset.retain_original or asset.provenance.origin != "derived" or asset.metadata.kind == "data"}
+        jobs = {row["id"]: row["record"] for row in connection.execute(sa.select(t.jobs)).mappings()}
+        expired, exports, due, protected = self._expired_outputs(connection, jobs, assets, now)
+        protected.update(aid for aid, (asset, _) in assets.items()
+            if asset.retain_original or asset.provenance.origin != "derived"
+            or (asset.metadata.kind == "data" and aid not in due))
 
-        def references(value):
+        def references(value, historical=()):
             if isinstance(value, str):
-                if value in assets:
+                if value in assets and value not in historical:
                     protected.add(value)
             elif isinstance(value, dict):
                 for child in value.values():
-                    references(child)
+                    references(child, historical)
             elif isinstance(value, list):
                 for child in value:
-                    references(child)
+                    references(child, historical)
 
-        protected.update(connection.execute(sa.select(t.revision_assets.c.asset_id)).scalars())
-        protected.update(connection.execute(sa.select(t.aliases.c.asset_id)).scalars())
-        jobs = {row["id"]: row["record"] for row in connection.execute(sa.select(t.jobs)).mappings()}
-        for value in jobs.values():
-            references(value)  # Terminal failures/checkpoints remain part of history.
-        for table in (t.analysis_proxies, t.speech_analyses, t.narrations, t.scene_assets, t.exports):
+        # A review keeps the output's identity. An actual timeline input or
+        # ordinary library attachment still needs its bytes in every revision.
+        identities = {}
+        for row in connection.execute(sa.select(t.revision_assets)):
+            if row.asset_id in due and row.asset_id not in protected:
+                key = (row.project_id, row.revision)
+                if key not in identities:
+                    revision = self.repository._revision(connection, *key)
+                    identities[key] = self.repository.output_identities(revision.snapshot)
+                owner = identities[key].get(row.asset_id)
+                if row.asset_id in expired.get(owner, ()):
+                    continue
+            protected.add(row.asset_id)
+        recipes = {}
+        for alias in connection.execute(sa.select(t.aliases)):
+            if alias.kind == "clip" and alias.asset_id in expired.get(alias.legacy_id, ()):
+                continue
+            if alias.kind in {"playback", "playback_clip_rate_v1"} and alias.asset_id in due and alias.legacy_id in due:
+                continue
+            if alias.kind == "playback_recipe" and alias.legacy_id in due:
+                recipes[alias.asset_id] = alias.legacy_id
+            protected.add(alias.asset_id)
+        for job_id, value in jobs.items():
+            references(value, expired.get(job_id, ()))
+        for row in connection.execute(sa.select(t.exports.c.id, t.exports.c.record)):
+            references(row.record, exports.get(row.id, ()))
+        for table in (t.analysis_proxies, t.speech_analyses, t.narrations, t.scene_assets):
             for value in connection.execute(sa.select(table.c.record)).scalars():
                 references(value)
-        for row in connection.execute(sa.select(t.job_queue.c.payload, t.job_queue.c.results)):
+        for row in connection.execute(sa.select(t.job_queue.c.job_id, t.job_queue.c.payload, t.job_queue.c.results)):
             references(row.payload)
-            references(row.results)
-        protected.update(connection.execute(sa.select(t.artifact_cache_assets.c.asset_id).where(
+            for stage, result in row.results.items():
+                references(result, expired.get(row.job_id, ()) if stage == "render" else ())
+        cache = t.artifact_cache
+        for row in connection.execute(sa.select(t.artifact_cache_assets.c.asset_id, cache.c.namespace,
+                cache.c.scope, cache.c.record_id).join(cache).where(
             ~sa.exists(sa.select(t.artifact_cache_rejections.c.cache_id).where(
-                t.artifact_cache_rejections.c.cache_id == t.artifact_cache_assets.c.cache_id)))).scalars())
+                t.artifact_cache_rejections.c.cache_id == t.artifact_cache_assets.c.cache_id)))):
+            if row.namespace == "creation" and row.asset_id == row.record_id and row.asset_id in expired.get(row.scope, ()):
+                continue
+            if row.namespace in {"preview", "export"} and row.asset_id in exports.get(row.record_id, ()):
+                continue
+            protected.add(row.asset_id)
         pending = list(protected)
         while pending:
             aid = pending.pop()
@@ -121,6 +204,9 @@ class RetentionService:
             parents = [*asset.provenance.parent_asset_ids,
                 asset.metadata.normalized_asset_id, asset.metadata.frame_timestamps_asset_id]
             for parent in parents:
+                # Recipes recreate from sources. Their output ID is provenance.
+                if parent and parent == recipes.get(aid):
+                    continue
                 if parent and parent not in protected:
                     protected.add(parent)
                     pending.append(parent)
@@ -131,7 +217,7 @@ class RetentionService:
             or connection.execute(sa.select(t.worker_slots.c.name).where(t.worker_slots.c.lease_expires_us > now).limit(1)).first())
         downloads = set(connection.execute(sa.select(t.download_leases.c.asset_id).where(
             t.download_leases.c.lease_expires_us > now)).scalars())
-        return dict(assets=assets, keys=keys, protected=protected, jobs=jobs,
+        return dict(assets=assets, keys=keys, protected=protected, jobs=jobs, due=due,
             executions=executions, paths=paths, busy=bool(busy), downloads=downloads)
 
     def _terminal_at(self, graph, execution_id):
@@ -160,7 +246,7 @@ class RetentionService:
         connection.execute(t.retention_events.insert().values(object_id=object_id,
             kind=kind, created_us=time_us(self.clock()), code=code))
 
-    def _schedule(self, connection, key, *, asset_id=None, execution_id=None, directory=False, eligible_us=None):
+    def _schedule(self, connection, key, *, asset_id=None, execution_id=None, directory=False, eligible_us=None, deadline=None):
         row = connection.execute(sa.select(t.retention_objects).where(
             t.retention_objects.c.storage_key == key)).mappings().one_or_none()
         if row is not None and row["state"] != "retained":
@@ -168,7 +254,7 @@ class RetentionService:
         eligible_us = eligible_us if eligible_us is not None else time_us(self.clock())
         values = dict(asset_id=asset_id, execution_id=execution_id, directory=directory,
             state="scheduled", eligible_us=eligible_us,
-            expires_us=eligible_us + self.settings.retention_grace_seconds * 1_000_000,
+            expires_us=deadline if deadline is not None else eligible_us + self.settings.retention_grace_seconds * 1_000_000,
             error_code=None, owner_id=None, lease_expires_us=None)
         if row is None:
             object_id = new_id()
@@ -244,7 +330,8 @@ class RetentionService:
             graph = self._graph(connection)
             for aid, (asset, key) in graph["assets"].items():
                 if aid not in graph["protected"]:
-                    self._schedule(connection, key, asset_id=aid)
+                    deadline = graph["due"].get(aid)
+                    self._schedule(connection, key, asset_id=aid, eligible_us=deadline, deadline=deadline)
             for row in graph["paths"]:
                 if (row["execution_id"], row["path"], row["directory"]) not in present or row["path"] in graph["keys"]:
                     continue
@@ -402,11 +489,36 @@ class RetentionService:
                 self.remove(object_id, owner_id)
         return self.status()
 
-    def acquire_download(self, asset_id):
+    def _check_output_access(self, connection, asset, job_id, export_id, now):
+        if self.settings.clip_output_retention_mode != "enforce" or asset.provenance.origin != "derived":
+            return
+        links, windows = t.clip_output_links, t.clip_output_windows
+        query = sa.select(windows.c.expires_us).select_from(links.join(windows)).where(
+            links.c.asset_id == asset.id, windows.c.mode == "enforce")
+        if export_id is not None:
+            query = query.where(links.c.export_id == export_id)
+        if job_id is not None:
+            query = query.where(links.c.job_id == job_id)
+            if export_id is None:
+                query = query.where(links.c.export_id == "")
+        # Unscoped URLs (including legacy aliases) cannot borrow a later deadline.
+        deadline = connection.scalar(query.order_by(windows.c.expires_us).limit(1))
+        if deadline is None and job_id is not None:
+            # Unmanaged jobs (including pre-deployment history) retain access
+            # only to their own published results.
+            record = connection.scalar(sa.select(t.jobs.c.record).where(t.jobs.c.id == job_id))
+            if record and asset.id in record["artifact_ids"] and export_id is None:
+                return
+            raise StoreError("output_missing", "This job has no such output.", 404)
+        if deadline is not None and now >= deadline:
+            raise StoreError("asset_expired", "This clip has expired. Recreate it from the project.", 410)
+
+    def acquire_download(self, asset_id, *, job_id=None, export_id=None):
         with self.transaction() as connection:
-            self.repository._asset(connection, asset_id)
+            asset, _ = self.repository._asset(connection, asset_id)
             assert_available(self.repository, connection, asset_id)
             lease_id, now = new_id(), time_us(self.clock())
+            self._check_output_access(connection, asset, job_id, export_id, now)
             connection.execute(t.download_leases.insert().values(id=lease_id, asset_id=asset_id,
                 created_us=now, lease_expires_us=now + self.settings.worker_lease_seconds * 1_000_000))
         return lease_id
@@ -444,8 +556,14 @@ class RetentionService:
             downloads = connection.execute(sa.select(sa.func.count()).select_from(t.download_leases).where(
                 t.download_leases.c.lease_expires_us > time_us(self.clock()))).scalar_one()
             last = connection.execute(sa.select(sa.func.max(t.retention_events.c.created_us))).scalar_one()
-        return RetentionStatus(enabled=self.settings.retention_enabled,
-            grace_seconds=self.settings.retention_grace_seconds, interval_seconds=self.settings.retention_interval_seconds,
+        interval = self.settings.retention_interval_seconds
+        policy = {}
+        if self.settings.clip_output_retention_mode == "enforce":
+            interval = min(interval, 60)
+            policy["policy"] = ("Preserve originals and project history. Time-limited Clips outputs expire 20 minutes "
+                                "after completion. Cleanup waits for other consumers and active work.")
+        return RetentionStatus(enabled=self.settings.retention_enabled, **policy,
+            grace_seconds=self.settings.retention_grace_seconds, interval_seconds=interval,
             batch_size=self.settings.retention_batch_size, scheduled_objects=counts.get("scheduled", 0),
             deleting_objects=counts.get("deleting", 0), expired_objects=counts.get("expired", 0),
             blocked_objects=blocked, active_downloads=downloads, last_activity_at=from_us(last))

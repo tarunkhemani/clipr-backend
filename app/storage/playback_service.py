@@ -9,7 +9,8 @@ from pathlib import Path
 from pydantic import ValidationError
 import sqlalchemy as sa
 
-from app.domain.base import new_id
+from app.core.settings import get_settings
+from app.domain.base import new_id, utc_now
 from app.domain.hashing import digest
 from app.domain.output_transform import NORMAL_RATE, OutputClock, retime_captions
 from app.domain.playback import (PLAYBACK_VERSION, PlaybackManifest, PlaybackSource, PlaybackThumbnail, RenderRecipe)
@@ -28,6 +29,7 @@ from app.storage import tables as t
 from app.storage.asset_service import AssetService, PLAYBACK_VALIDATOR_VERSION, inspect_asset, sha256_file
 from app.storage.repository import StoreError
 from app.storage.resource_service import bounded_operation, capacity, check_execution
+from app.storage.retention_service import assert_output_current
 
 MAX_RECORD_BYTES = 8 * 1024 * 1024
 
@@ -140,7 +142,14 @@ class PlaybackService:
                 or render.state not in ({"completed", "failed"} if job.state == "partial" else {"completed"})
                 or asset_id not in render.artifact_ids or asset_id not in job.artifact_ids):
             raise StoreError("playback_output_mismatch", "Select a validated video output of this saved job.", 409)
-        asset, _ = self.assets.resolve(asset_id)
+        try:
+            asset, _ = self.assets.resolve(asset_id)
+        except StoreError as error:
+            # An expired MP4 is still the identity of a saved cut. Editing
+            # validates the separate recipe and the original source bytes.
+            if error.code != "asset_expired" or job.kind != "clip_extraction":
+                raise
+            asset = self.repository.get_asset(asset_id)
         if asset.metadata.kind != "video":
             raise StoreError("playback_output_mismatch", "The selected output is not a video.", 409)
         return job
@@ -279,8 +288,15 @@ class PlaybackService:
                     raise
         return None
 
+    def _playable_output(self, job_id, asset_id, revision):
+        # Source-based editing also uses _output. Gate playback separately so
+        # that an expired download does not prevent recreating a saved edit.
+        with self.repository.engine.connect() as connection:
+            assert_output_current(connection, job_id, get_settings(), utc_now())
+        return self._output(job_id, asset_id, revision)
+
     def read(self, job_id, asset_id, revision):
-        job = self._output(job_id, asset_id, revision)
+        job = self._playable_output(job_id, asset_id, revision)
         recipe = self._recipe(job, asset_id)
         return self._prepared(recipe) or self._manifest(recipe)
 
@@ -297,7 +313,7 @@ class PlaybackService:
 
     @bounded_operation("preview")
     def prepare(self, job_id, asset_id, revision):
-        job = self._output(job_id, asset_id, revision)
+        job = self._playable_output(job_id, asset_id, revision)
         recipe = self._recipe(job, asset_id)
         versions = render_fingerprints()
         if "caption_fallback" not in recipe.dependency_versions:
@@ -364,6 +380,11 @@ class PlaybackService:
                     next_item = connection.execute(sa.select(sa.func.coalesce(sa.func.max(t.aliases.c.item), -1) + 1).where(
                         t.aliases.c.kind == playback_alias(recipe), t.aliases.c.legacy_id == asset_id)).scalar_one()
                     self.repository.register_asset(saved[0], saved[1], alias=(playback_alias(recipe), asset_id, next_item), connection=connection)
+                    if connection.scalar(sa.select(t.clip_output_windows.c.mode).where(
+                            t.clip_output_windows.c.job_id == job_id)):
+                        assert_output_current(connection, job_id, get_settings(), utc_now())
+                        connection.execute(t.clip_output_links.insert(), [
+                            dict(job_id=job_id, asset_id=asset.id, export_id="") for asset, _ in published])
                 return record
         except BaseException:
             for asset, path in reversed(published):

@@ -6,7 +6,7 @@ import sqlalchemy as sa
 import threading
 
 from app.media.assets import AssetStore
-from app.storage.tables import clip_rates, render_transforms
+from app.storage.tables import clip_output_links, clip_output_windows, clip_rates, render_transforms
 
 # Alembic's EnvironmentContext is process-global. Serialize local startup migrations.
 _migration_lock = threading.Lock()
@@ -44,6 +44,8 @@ class Database:
             # database at its existing Alembic revision during a rollback.
             render_transforms.create(connection, checkfirst=True)
             clip_rates.create(connection, checkfirst=True)
+            clip_output_windows.create(connection, checkfirst=True)
+            clip_output_links.create(connection, checkfirst=True)
             connection.commit()
             self.retention_ready = sa.inspect(connection).has_table("retention_objects")
 

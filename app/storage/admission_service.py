@@ -38,6 +38,14 @@ class AdmissionService:
             provider_cost_microunits=(s.local_job_cost_reserve_microunits or None) if remote else 0,
             currency=s.local_currency)
 
+    def for_clip_output(self, estimate):
+        # Merged media can coexist with both tracks. The execution ceiling
+        # covers that peak as well as later renders in the same job.
+        if self.settings.clip_output_retention_mode != "enforce":
+            return estimate
+        return estimate.model_copy(update={
+            "storage_bytes": max(estimate.storage_bytes, self.settings.job_max_bytes)})
+
     @staticmethod
     def _costs(admission, calls, currency):
         known = sum(c.usage.cost_microunits for c in calls if c.usage is not None
@@ -73,19 +81,10 @@ class AdmissionService:
             .where(t.job_queue.c.state.in_(["queued", "running"]))).scalar_one()
         if pending >= s.local_max_pending_jobs:
             raise StoreError("jobs_busy", "The local job queue is full. Wait for a job to finish and retry.", 429, retryable=True)
-        admissions = [JobAdmission.model_validate(row) for row in connection.execute(sa.select(t.job_admissions.c.record)).scalars()]
-        reserved = [a.estimate for a in admissions if a.state == "reserved"]
+        reserved = self._reservations(connection)
         if sum(r.runtime_seconds for r in reserved) + estimate.runtime_seconds > s.local_max_reserved_seconds:
             raise StoreError("job_time_capacity", "The queued processing time reaches the configured local limit. Wait and retry.", 429, retryable=True)
-        storage = sum(r.storage_bytes for r in reserved) + estimate.storage_bytes
-        if s.local_max_storage_bytes:
-            from app.storage.resource_service import ResourceService
-            registered = connection.execute(sa.select(sa.func.coalesce(sa.func.sum(t.assets.c.record["size_bytes"].as_integer()), 0))).scalar_one()
-            stored = max(registered + additional_input_bytes, ResourceService(self.repository, s).stored_media_bytes())
-            if stored + storage > s.local_max_storage_bytes:
-                raise StoreError("job_storage_limit", "Stored media and job reservations exceed the configured storage limit.", 429, retryable=True)
-        if shutil.disk_usage(self.repository.store.root).free < storage + s.import_disk_reserve_bytes:
-            raise StoreError("job_disk_capacity", "Not enough free disk space remains for this job's reservation.", 429, retryable=True)
+        self._check_storage(connection, reserved, now, estimate.storage_bytes, additional_input_bytes=additional_input_bytes)
         if s.local_daily_job_limit and retry_job_id is None:
             day = now.astimezone(timezone.utc).date().isoformat()
             accepted = connection.execute(sa.select(sa.func.count()).select_from(t.jobs)
@@ -97,6 +96,53 @@ class AdmissionService:
             previous = self.usage(connection, retry_job_id)
             expected = max(0, expected - previous.known_cost_microunits - previous.held_cost_microunits)
         self.check_spending(connection, expected)
+
+    @staticmethod
+    def _reservations(connection):
+        records = connection.execute(sa.select(t.job_admissions.c.record).where(
+            t.job_admissions.c.state == "reserved")).scalars()
+        return [JobAdmission.model_validate(row).estimate for row in records]
+
+    def check_direct_storage(self, connection, now, record):
+        # Under the lease writer lock. A nested render can already have media
+        # on disk against its import reservation. It needs no second budget.
+        from app.storage.resource_service import time_us
+        leases = t.resource_leases.c
+        if connection.execute(sa.select(leases.id).where(
+                leases.execution_id == record.id, leases.resource.in_(("import", "render")),
+                leases.lease_expires_us > time_us(now))).first():
+            return
+        self._check_storage(connection, self._reservations(connection), now, record.max_generated_bytes)
+
+    def _check_storage(self, connection, reserved, now, requested, *, additional_input_bytes=0):
+        from app.storage.resource_service import ResourceService, time_us
+        s = self.settings
+        storage = sum(r.storage_bytes for r in reserved) + requested
+        if s.clip_output_retention_mode == "enforce":
+            # Synchronous imports and renders have no job admission. Count
+            # each live execution once, even when it owns both kinds of slot.
+            leases = t.resource_leases.c
+            executions = t.executions.c
+            direct = sa.select(executions.record["max_generated_bytes"].as_integer()).where(
+                executions.job_id.is_(None), executions.state == "active",
+                sa.exists().where(leases.execution_id == executions.id,
+                                  leases.owner_id == executions.owner_id,
+                                  leases.resource.in_(("import", "render")),
+                                  leases.lease_expires_us > time_us(now)))
+            storage += sum(connection.execute(direct).scalars())
+        if s.local_max_storage_bytes:
+            registered_bytes = sa.select(sa.func.coalesce(sa.func.sum(t.assets.c.record["size_bytes"].as_integer()), 0))
+            if self.repository.database.retention_ready:
+                journal = t.retention_objects
+                registered_bytes = registered_bytes.where(~sa.exists().where(
+                    journal.c.asset_id == t.assets.c.id, journal.c.state == "expired",
+                    journal.c.expired_us.is_not(None)))
+            registered = connection.execute(registered_bytes).scalar_one()
+            stored = max(registered + additional_input_bytes, ResourceService(self.repository, s).stored_media_bytes())
+            if stored + storage > s.local_max_storage_bytes:
+                raise StoreError("job_storage_limit", "Stored media and job reservations exceed the configured storage limit.", 429, retryable=True)
+        if shutil.disk_usage(self.repository.store.root).free < storage + s.import_disk_reserve_bytes:
+            raise StoreError("job_disk_capacity", "Not enough free disk space remains for this job's reservation.", 429, retryable=True)
 
     def check_spending(self, connection, expected_cost, *, exclude_execution_id=None):
         s = self.settings

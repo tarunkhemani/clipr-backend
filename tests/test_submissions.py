@@ -95,6 +95,32 @@ def test_concurrent_creation_admits_one_project_job_and_reservation_even_when_qu
     assert len(JobQueue(repo).events(jobs[0].id)) == 1
 
 
+@pytest.mark.parametrize("source", ["remote", "manual", "captioned", "automatic"])
+def test_headroom_before_clip_creation(repo, media, monkeypatch, source):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", local_job_reserve_bytes=256,
+                       youtube_max_bytes=512, job_max_bytes=1024, import_disk_reserve_bytes=100)
+    service = JobService(repo, settings=settings)
+    parameters = {"url": URL}
+    if source != "remote":
+        asset = AssetService(repo).import_source_path(media / "landscape_audio.mp4")
+        parameters = {"source_asset_id": asset.id, "include_captions": source == "captioned"}
+    before = counts(repo)
+    disk = SimpleNamespace(free=1123)
+    monkeypatch.setattr("app.storage.admission_service.shutil.disk_usage", lambda _: disk)
+
+    def submit():
+        return service.submit_creation("clip_extraction", parameters, automatic_file=source == "automatic",
+                                       idempotency_key="space")
+
+    with pytest.raises(StoreError) as caught:
+        submit()
+    assert caught.value.code == "job_disk_capacity" and counts(repo) == before
+    disk.free += 1
+    accepted = submit()
+    assert service.queue.usage(accepted.id).admission.estimate.storage_bytes == 1024
+    assert submit().id == accepted.id
+
+
 def test_keys_are_scoped_to_client_project_and_exact_revision(repo, media):
     service = JobService(repo)
     first = service.submit_creation("script_video", {"script": SCRIPT, "voice": "guy"}, client_id="a", idempotency_key="key")

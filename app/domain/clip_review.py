@@ -40,6 +40,8 @@ class ClipOutputOptions(Contract):
 
 
 class ClipOutput(Versioned):
+    server_time_us: TimeUs | None = Field(default=None, exclude_if=lambda value: value is None)
+    expires_us: TimeUs | None = Field(default=None, exclude_if=lambda value: value is None)
     project_id: Id
     job_id: Id
     output_asset_id: Id

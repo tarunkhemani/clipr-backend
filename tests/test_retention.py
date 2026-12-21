@@ -7,6 +7,7 @@ import io
 import os
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -18,10 +19,12 @@ from app.api.artifacts import LeasedFileResponse
 from app.api.v1 import artifact_response, install_errors, router
 from app.core.settings import get_settings, initialize_storage, load_settings
 from app.domain.base import new_id, utc_now
+from app.domain.retry import JobRetryRequest
+from app.storage.admission_service import AdmissionService
 from app.domain.cache import SceneAsset
 from app.domain.hashing import digest
-from app.domain.records import Asset, JobRequest, MediaMetadata, ProjectCreate, Provenance, Usage
-from app.domain.timeline import EditSnapshot
+from app.domain.records import Asset, Export, JobRequest, MediaMetadata, ProjectCreate, Provenance, Usage
+from app.domain.timeline import ClipReviewDecision, EditSnapshot, Interval, Sequence, SequenceItem
 from app.media.errors import MediaError
 from app.storage import tables as t
 from app.storage.asset_service import AssetService, VALIDATOR_VERSION, sha256_file
@@ -67,6 +70,399 @@ def repo(tmp_path, monkeypatch):
 @pytest.fixture
 def clock():
     return Clock()
+
+
+def output_window(repo, job_id):
+    with repo.engine.connect() as connection:
+        return connection.execute(sa.select(t.clip_output_windows).where(
+            t.clip_output_windows.c.job_id == job_id)).mappings().one_or_none()
+
+
+def test_output_window_deployment_only(tmp_path):
+    key = "CLIPR_CLIP_OUTPUT_RETENTION_MODE"
+    config = tmp_path / "local.env"
+    config.write_text(f"{key}=enforce")
+    assert load_settings({"CLIPR_ENV_FILE": str(config)}).clip_output_retention_mode == "off"
+    assert load_settings({key: "dry-run"}).clip_output_retention_mode == "dry-run"
+    with pytest.raises(ValueError, match=key):
+        load_settings({key: "invalid"})
+
+
+def video_output(repo, clock, *, retain=False):
+    # Queue/storage fixture only, with no decoder or external provider.
+    path = repo.store.root / "clips" / f"{new_id()}.mp4"
+    path.write_bytes(b"clip-output")
+    asset = Asset(id=new_id(), sha256=sha256_file(path), size_bytes=path.stat().st_size,
+        media_type="video/mp4", metadata=MediaMetadata(kind="video", duration_us=1000000, width=32, height=24),
+        provenance=Provenance(origin="derived"), retain_original=retain, created_at=clock(), validated_at=clock(),
+        validator_version=VALIDATOR_VERSION)
+    repo.register_asset(asset, path)
+    return asset, path
+
+
+def test_expired_partial_checkpoint_requires_new_submission(repo, clock):
+    queue = JobQueue(repo, settings=replace(get_settings(), clip_output_retention_mode="enforce"), clock=clock)
+    project = repo.create_project(ProjectCreate(name="Partial"))
+    request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="partial")
+    job = queue.submit(request, WorkPlan(workflow=request.kind, stages=["render"]))
+    claim = queue.claim(new_id())
+    asset, path = video_output(repo, clock)
+    error = MediaError("clip_failed", "Retry render", stage="render", retryable=True)
+    queue.complete(claim, StageOutput(artifact_ids=[asset.id], errors=[error.public()]))
+    clock.advance(1200)
+    with pytest.raises(StoreError, match="expired") as caught:
+        queue.retry(job.id, JobRetryRequest(expected_attempt_id=claim.attempt_id))
+    assert caught.value.status == 410
+    assert repo.get_job(job.id).state == "partial" and path.exists()
+
+
+@pytest.mark.parametrize("protection", ["none", "history", "revision", "alias", "retain"])
+def test_output_window_sweep_respects_other_consumers(repo, clock, protection):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce")
+    service = RetentionService(repo, settings, clock)
+    project = repo.create_project(ProjectCreate(name="Shared"))
+    asset, path = video_output(repo, clock, retain=protection == "retain")
+
+    def publish(key, config):
+        queue = JobQueue(repo, settings=config, clock=clock)
+        request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key=key)
+        job = queue.submit(request, WorkPlan(workflow=request.kind, stages=["render"]))
+        queue.complete(queue.claim(new_id()), StageOutput(artifact_ids=[asset.id]))
+        return job.id
+
+    first = publish("first", settings)
+    clock.advance(60)
+    second = publish("second", settings)
+    if protection == "history":
+        publish("legacy", get_settings())
+    if protection == "revision":
+        repo.save(project.id, 1, EditSnapshot(asset_ids=[asset.id]))
+    with repo.engine.begin() as connection:
+        connection.execute(t.aliases.insert().values(kind="clip", item=1, asset_id=asset.id,
+            legacy_id=new_id() if protection == "alias" else first))
+    clock.advance(1140)
+    service.sweep()
+    assert path.exists()
+    clock.advance(59)
+    lease = service.acquire_download(asset.id, job_id=second)
+    clock.advance(1)
+    service.sweep()
+    assert path.exists()
+    service.release_download(lease)
+    RetentionService(repo, get_settings(), clock).sweep()
+    assert path.exists()
+    service.sweep()
+    assert path.exists() == (protection != "none")
+    assert repo.get_job(first).artifact_ids == [asset.id]
+    if protection != "alias":
+        assert repo.resolve_alias("clip", first, 1) == asset.id
+
+
+@pytest.mark.parametrize("input_media", [False, True])
+def test_output_window_review_identity_is_not_a_media_input(repo, clock, input_media):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", retention_interval_seconds=300)
+    service = RetentionService(repo, settings, clock)
+    assert service.status().interval_seconds == 60
+    queue = JobQueue(repo, settings=settings, clock=clock)
+    project = repo.create_project(ProjectCreate(name="Review"))
+    request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="review")
+    job = queue.submit(request, WorkPlan(workflow=request.kind, stages=["render"]))
+    asset, path = video_output(repo, clock)
+    source, _ = video_output(repo, clock, retain=True)
+    queue.complete(queue.claim(new_id()), StageOutput(artifact_ids=[asset.id]))
+    span = Interval(start_us=0, end_us=1000000)
+    review = ClipReviewDecision(job_id=job.id, output_asset_id=asset.id, source_asset_id=source.id,
+        analysis_id=new_id(), cut_id=new_id(), choice="kept", source=span)
+    sequence = Sequence(id=new_id(), duration_us=1000000, items=[
+        SequenceItem(id=new_id(), asset_id=asset.id, source=span, timeline=span, framing="fit")])
+    saved = EditSnapshot(asset_ids=[asset.id, source.id], clip_reviews=[review], sequences=[sequence] if input_media else [])
+    repo.save(project.id, 1, saved)
+    clock.advance(1200)
+    service.sweep()
+    assert path.exists() == input_media
+    assert repo.save(project.id, 2, saved).snapshot == saved
+    if not input_media:
+        with pytest.raises(StoreError, match="expired"):
+            repo.save(project.id, 3, saved.model_copy(update={"sequences": [sequence]}))
+
+
+def test_shared_output_window_access(api, repo, clock, monkeypatch):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce")
+    queue = JobQueue(repo, settings=settings, clock=clock)
+    service = RetentionService(repo, settings=settings, clock=clock)
+    monkeypatch.setattr("app.api.v1.RetentionService", lambda repo: service)
+    asset, path = video_output(repo, clock)
+    original, _ = image_asset(repo, origin="upload")
+    project = repo.create_project(ProjectCreate(name="Shared"))
+    def finish(key):
+        request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key=key)
+        job = queue.submit(request, WorkPlan(workflow=request.kind, stages=["render"]))
+        queue.complete(queue.claim(new_id()), StageOutput(artifact_ids=[asset.id]))
+        return job.id
+
+    first = finish("first")
+    clock.advance(60)
+    second = finish("second")
+    with repo.engine.begin() as connection:
+        connection.execute(t.aliases.insert().values(kind="clip", legacy_id="shared", item=1, asset_id=asset.id))
+    url = f"/api/v1/assets/{asset.id}/content"
+    clock.advance(1139)
+    with TestClient(api) as client:
+        def read(job):
+            return client.get(url, params={"inline": True, "job_id": job}, headers={"Range": "bytes=0-3"})
+        assert read(first).status_code == read(second).status_code == 206
+        assert read(new_id()).status_code == 404
+        lease = service.acquire_download(asset.id, job_id=first)
+        clock.advance(1)
+        service.renew_download(lease)
+        assert read(first).status_code == 410
+        assert client.get(url).status_code == 410
+        assert client.get("/download/clip/shared/1").status_code == 410
+        assert read(second).content == path.read_bytes()[:4]
+        assert service.status().active_downloads == 1
+        service.release_download(lease)
+        clock.advance(59)
+        assert read(second).status_code == 206
+        clock.advance(1)
+        assert read(second).status_code == 410
+        assert client.get(f"/api/v1/assets/{original.id}/content").status_code == 200
+        assert service.status().active_downloads == 0 and path.exists()
+
+
+@pytest.mark.parametrize("kind", ["preview", "export"])
+def test_output_window_export_access(api, repo, clock, monkeypatch, kind):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce")
+    queue = JobQueue(repo, settings=settings, clock=clock)
+    service = RetentionService(repo, settings=settings, clock=clock)
+    monkeypatch.setattr("app.api.v1.RetentionService", lambda repo: service)
+    asset, _ = video_output(repo, clock)
+    project = repo.create_project(ProjectCreate(name="Export"))
+    source, _ = video_output(repo, clock)
+    span = Interval(start_us=0, end_us=1000000)
+    sequence = Sequence(id=new_id(), duration_us=1000000, items=[
+        SequenceItem(id=new_id(), asset_id=source.id, source=span, timeline=span, framing="fit")])
+    repo.save(project.id, 1, EditSnapshot(asset_ids=[source.id], sequences=[sequence]))
+    request = JobRequest(project_id=project.id, revision=2, sequence_id=sequence.id, kind=kind, idempotency_key=kind)
+    queue.submit(request, WorkPlan(workflow=kind, stages=["render"]))
+    # Stand-in bytes exercise routing and ownership without encoding media.
+    captions = {fmt: image_asset(repo)[0].id for fmt in ("ass", "srt")} if kind == "export" else {}
+    export = Export(id=new_id(), project_id=project.id, revision=2, sequence_id=request.sequence_id,
+        asset_id=asset.id, kind=kind, renderer_version="test", preset_version="test", input_hash="a"*64,
+        created_at=clock(), caption_sidecars=captions or None)
+    with repo.engine.begin() as connection:
+        connection.execute(t.exports.insert().values(id=export.id, project_id=project.id, revision=2,
+            asset_id=asset.id, record=export.model_dump(mode="json")))
+    queue.complete(queue.claim(new_id()), StageOutput(artifact_ids=[asset.id], export_ids=[export.id]))
+    base = f"/api/v1/exports/{export.id}"
+    urls = [base + "/content?inline=true", *(base + "/captions/" + fmt for fmt in captions),
+            *(f"/api/v1/assets/{aid}/content" for aid in captions.values())]
+    with TestClient(api) as client:
+        clock.advance(1199)
+        for url in urls:
+            assert client.get(url).status_code == 200
+        clock.advance(1)
+        for url in urls:
+            assert client.get(url).status_code == 410
+
+
+@pytest.mark.parametrize("mode", ["off", "dry-run", "enforce"])
+@pytest.mark.parametrize("partial", [False, True])
+def test_output_window_submission_retry_and_restart(repo, clock, mode, partial, monkeypatch):
+    project = repo.create_project(ProjectCreate(name="Window"))
+    request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="window")
+    plan = WorkPlan(workflow=request.kind, stages=["render"])
+    settings = replace(get_settings(), clip_output_retention_mode=mode)
+    job = JobQueue(repo, settings=settings, clock=clock).submit(request, plan)
+    clock.advance(25)
+    repo.database.close()
+    repo.database.upgrade()
+    worker = JobQueue(repo, settings=replace(settings, clip_output_retention_mode=(
+        "enforce" if mode == "off" else "off")), clock=clock)
+    assert worker.submit(request, plan).id == job.id
+    window = output_window(repo, job.id)
+    if mode == "off":
+        assert window is None
+    else:
+        assert window["mode"] == mode and window["policy_version"] == 1
+        assert window["window_seconds"] == 1200
+        assert window["completed_us"] is window["expires_us"] is None
+    asset, path = video_output(repo, clock)
+    claim = worker.claim(new_id())
+    clock.advance(1)
+    error = MediaError("clip_failed", "Retry render", stage="render", retryable=True)
+    output = StageOutput(artifact_ids=[asset.id], errors=[error.public()] if partial else [])
+    if mode == "enforce":
+        def interrupt(connection, job_id, state):
+            assert connection.scalar(sa.select(t.clip_output_windows.c.completed_us)) == time_us(clock())
+            raise RuntimeError("interrupted terminal transaction")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_clear_lease", interrupt)
+            with pytest.raises(RuntimeError, match="interrupted terminal transaction"):
+                worker.complete(claim, output)
+        assert repo.get_job(job.id).state == "running"
+        assert output_window(repo, job.id) == window
+        clock.advance(1)
+    result = worker.complete(claim, output)
+    assert result.state == ("partial" if partial else "completed")
+    saved = output_window(repo, job.id)
+    if mode == "off":
+        assert saved is None
+    else:
+        assert saved["completed_us"] == time_us(clock())
+        assert saved["expires_us"] == time_us(clock()) + 1_200_000_000
+    if partial:
+        clock.advance(15)
+        worker.retry(job.id, JobRetryRequest(expected_attempt_id=claim.attempt_id))
+        result = worker.complete(worker.claim(new_id()), StageOutput(artifact_ids=[asset.id]))
+        assert result.state == "completed"
+    repo.database.close()
+    repo.database.upgrade()
+    assert output_window(repo, job.id) == saved
+    clock.advance(1200)
+    for current in ("off", "dry-run", "enforce"):
+        service = RetentionService(repo, settings=replace(settings, clip_output_retention_mode=current), clock=clock)
+        if mode == current == "enforce":
+            with pytest.raises(StoreError, match="expired"):
+                service.acquire_download(asset.id, job_id=job.id)
+        else:
+            service.release_download(service.acquire_download(asset.id, job_id=job.id))
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled", "no_candidates", "analysis", "story"])
+def test_output_window_exclusions(repo, clock, outcome):
+    project = repo.create_project(ProjectCreate(name="Scope", kind="story" if outcome == "story" else "clips"))
+    worker = JobQueue(repo, settings=replace(get_settings(), clip_output_retention_mode="enforce"), clock=clock)
+    kind = "analysis" if outcome == "analysis" else "clip_extraction"
+    job = worker.submit(JobRequest(project_id=project.id, revision=1, kind=kind, idempotency_key="scope"),
+                        WorkPlan(workflow=kind, stages=["render"]))
+    if outcome in {"analysis", "story"}:
+        assert output_window(repo, job.id) is None
+        return
+    if outcome == "cancelled":
+        worker.cancel(job.id)
+    elif outcome == "failed":
+        worker.fail(worker.claim(new_id()), MediaError("invalid_input", "Invalid input", retryable=False))
+    else:
+        worker.complete(worker.claim(new_id()), StageOutput(no_candidates=True))
+    assert repo.get_job(job.id).state == ("completed" if outcome == "no_candidates" else outcome)
+    window = output_window(repo, job.id)
+    assert window["completed_us"] is window["expires_us"] is None
+
+
+@pytest.mark.parametrize("mode", ["off", "dry-run", "enforce"])
+@pytest.mark.parametrize("workflow,kind,baseline", [
+    ("clip_extraction", "clips", 768), ("preview", "clips", 256), ("export", "clips", 256),
+    ("export", "story", 256), ("analysis", "clips", 256),
+])
+def test_headroom_scope(repo, clock, mode, workflow, kind, baseline):
+    settings = replace(get_settings(), clip_output_retention_mode=mode, local_job_reserve_bytes=256,
+                       youtube_max_bytes=512, job_max_bytes=1024)
+    queue = JobQueue(repo, settings=settings, clock=clock)
+    project = repo.create_project(ProjectCreate(name="Scope", kind=kind))
+    sequence_id = None
+    if workflow in {"preview", "export"}:
+        source, _ = video_output(repo, clock)
+        span = Interval(start_us=0, end_us=1000000)
+        sequence_id = new_id()
+        sequence = Sequence(id=sequence_id, duration_us=1000000, items=[
+            SequenceItem(id=new_id(), asset_id=source.id, source=span, timeline=span, framing="fit")])
+        repo.save(project.id, 1, EditSnapshot(asset_ids=[source.id], sequences=[sequence]))
+    request = JobRequest(project_id=project.id, revision=2 if sequence_id else 1,
+                         sequence_id=sequence_id, kind=workflow, idempotency_key="scope")
+    job = queue.submit(request, WorkPlan(workflow=workflow, stages=["render"]))
+    enforced = mode == "enforce" and kind == "clips" and workflow != "analysis"
+    assert queue.usage(job.id).admission.estimate.storage_bytes == (1024 if enforced else baseline)
+
+
+@pytest.mark.parametrize("limit,code", [("disk", "job_disk_capacity"), ("quota", "job_storage_limit")])
+def test_headroom_after_output_reclamation(repo, clock, monkeypatch, limit, code):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", local_job_reserve_bytes=256,
+                       youtube_max_bytes=512, job_max_bytes=1024, import_disk_reserve_bytes=100,
+                       local_max_storage_bytes=1024 if limit == "quota" else 0)
+    queue = JobQueue(repo, settings=settings, clock=clock)
+    service = RetentionService(repo, settings, clock)
+    measured = ResourceService(repo, settings)
+    if limit == "disk":
+        # Simulate a volume that can fit exactly one job above the free-space floor.
+        monkeypatch.setattr("app.storage.admission_service.shutil.disk_usage",
+                            lambda _: SimpleNamespace(free=1124 - measured.stored_media_bytes()))
+    project = repo.create_project(ProjectCreate(name="Space", kind="clips"))
+
+    def submit(key):
+        request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key=key)
+        return queue.submit(request, WorkPlan(workflow=request.kind, stages=["render"]))
+
+    submit("old")
+    claim = queue.claim(new_id())
+    asset, path = video_output(repo, clock)
+    queue.complete(claim, StageOutput(artifact_ids=[asset.id]))
+    clock.advance(1200)
+    assert measured.stored_media_bytes() == asset.size_bytes
+    with pytest.raises(StoreError) as caught:
+        submit("next")
+    assert caught.value.code == code and caught.value.status == 429 and caught.value.retryable
+    assert path.is_file() and queue.find_submission("local", project.id, "next") is None
+    assert service.sweep().expired_objects == 1 and not path.exists()
+    assert measured.stored_media_bytes() == 0
+    accepted = submit("next")
+    assert queue.usage(accepted.id).admission.estimate.storage_bytes == 1024
+    assert submit("next").id == accepted.id
+
+
+@pytest.mark.parametrize("first", ["job", "direct"])
+def test_headroom_shared_by_direct_and_queued_work(repo, clock, monkeypatch, first):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", local_job_reserve_bytes=256,
+                       youtube_max_bytes=512, job_max_bytes=1024, import_disk_reserve_bytes=100)
+    disk = SimpleNamespace(free=2147)
+    monkeypatch.setattr("app.storage.admission_service.shutil.disk_usage", lambda _: disk)
+    queue = JobQueue(repo, settings=settings, clock=clock)
+    project = repo.create_project(ProjectCreate(name="Concurrent", kind="clips"))
+    request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="pending")
+    plan = WorkPlan(workflow=request.kind, stages=["import"])
+    if first == "job":
+        pending = queue.submit(request, plan)
+    with operation(repo, "youtube_import", settings=settings, clock=clock) as context:
+        if first == "job":
+            with pytest.raises(StoreError) as caught, context.capacity("import"):
+                pytest.fail("Import started despite outstanding reservation")
+            assert caught.value.code == "job_disk_capacity"
+            queue.cancel(pending.id)
+        with context.capacity("import"), context.capacity("render"):
+            # One execution holding both slots consumes only one reservation.
+            with pytest.raises(StoreError) as caught:
+                queue.submit(request.model_copy(update={"idempotency_key": "next"}), plan)
+            assert caught.value.code == "job_disk_capacity"
+            disk.free += 1
+            accepted = queue.submit(request.model_copy(update={"idempotency_key": "next"}), plan)
+            assert accepted.state == "queued"
+    disk.free = 1124
+    claim = queue.claim(new_id())
+    # The queued job already owns its reservation when it takes its import slot.
+    with operation(repo, plan.workflow, settings=settings, clock=clock, job_id=claim.job.id) as context:
+        with context.capacity("import"):
+            assert context.service.status().active_imports == 1
+
+
+def test_quota_recovers_only_after_confirmed_expiry(repo, clock):
+    settings = replace(get_settings(), local_max_storage_bytes=1024, local_job_reserve_bytes=1024)
+    admission = AdmissionService(repo, settings)
+    estimate = admission.estimate("clip_extraction", local_only=True)
+    asset, path = image_asset(repo)
+    retention = RetentionService(repo, clock=clock)
+    entry = due(retention, clock, path)
+    assert retention.prepare(entry["id"], new_id())
+    # Simulate a crash after unlink but before the journal confirms expiry.
+    path.unlink()
+    assert ResourceService(repo, settings).stored_media_bytes() == 0
+    with repo.engine.connect() as connection, pytest.raises(StoreError) as caught:
+        admission.check(connection, estimate, clock())
+    assert caught.value.code == "job_storage_limit"
+    clock.advance(settings.worker_lease_seconds + 1)
+    assert retention.sweep().expired_objects == 1
+    assert retention.asset_lifecycle(asset.id).availability == "expired" and not path.exists()
+    with repo.engine.connect() as connection:
+        admission.check(connection, estimate, clock())
 
 
 def image_asset(repo, *, origin="derived", retain=False, parents=()):
@@ -584,6 +980,53 @@ def test_damaged_manifest_fails_closed(repo, clock):
             manifest={"files": [], "directories": {}}))
     assert not service.remove(entry["id"], owner) and path.exists()
     assert object_for(service, entry["storage_key"])["error_code"] == "unsafe_retention_manifest"
+
+
+def test_output_window_worker_sweeps_during_render_but_defers_unlink(repo, clock, monkeypatch):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", retention_interval_seconds=1)
+    queue = JobQueue(repo, settings=settings, clock=clock)
+    project = repo.create_project(ProjectCreate(name="Busy"))
+    request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="published")
+    queue.submit(request, WorkPlan(workflow=request.kind, stages=["render"]))
+    asset, path = video_output(repo, clock)
+    queue.complete(queue.claim(new_id()), StageOutput(artifact_ids=[asset.id]))
+    clock.advance(1199)
+    queue.submit(request.model_copy(update={"idempotency_key": "busy"}), WorkPlan(workflow=request.kind, stages=["render"]))
+    rendering, observed, stop = threading.Event(), threading.Event(), threading.Event()
+
+    def handler(context):
+        clock.advance(1)
+        rendering.set()
+        try:
+            assert observed.wait(10)
+            assert path.exists()
+            return StageOutput(artifact_ids=[video_output(repo, clock)[0].id])
+        finally:
+            stop.set()
+
+    worker = Worker(repo, settings=settings, handler=handler)
+    worker.queue.clock = clock
+    sweep = worker.retention.sweep
+    attempts = []
+
+    def observe(owner):
+        attempts.append(owner)
+        if len(attempts) == 1:
+            raise OSError("transient sweep failure")
+        if rendering.is_set():
+            result = sweep(owner)
+            if result.scheduled_objects and not result.expired_objects:
+                observed.set()
+
+    monkeypatch.setattr(worker.retention, "sweep", observe)
+    watchdog = threading.Timer(20, stop.set)
+    watchdog.start()
+    try:
+        worker.run(stop)
+    finally:
+        watchdog.cancel()
+    assert observed.is_set() and path.exists() and worker._cleaner is None
+    assert sweep().expired_objects == 1 and not path.exists()
 
 
 def test_retention_can_be_disabled_and_idle_worker_runs_bounded_cleanup(repo, clock):
