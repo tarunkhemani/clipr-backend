@@ -88,14 +88,15 @@ class JobQueue:
         connection.execute(t.jobs.update().where(t.jobs.c.id == job.id).values(record=job.model_dump(mode="json")))
         # Use the transition timestamp, even if a different worker finishes the
         # job. A retry of a usable partial cannot renew its existing window.
-        if job.kind in OUTPUT_WORKFLOWS and job.state in {"completed", "partial"}:
+        published = job.state in {"completed", "partial"} and bool(job.artifact_ids)
+        if job.kind in OUTPUT_WORKFLOWS and job.state in {"completed", "partial", "failed"}:
             windows = t.clip_output_windows
             completed = time_us(job.updated_at)
             connection.execute(windows.update().where(
                 windows.c.job_id == job.id, windows.c.completed_us.is_(None),
-                sa.or_(bool(job.artifact_ids), windows.c.policy_version == 2)
+                sa.or_(published, windows.c.policy_version == 2)
             ).values(completed_us=completed, expires_us=completed + windows.c.window_seconds * 1_000_000))
-            if job.artifact_ids and connection.scalar(sa.select(windows.c.mode).where(windows.c.job_id == job.id)):
+            if published and connection.scalar(sa.select(windows.c.mode).where(windows.c.job_id == job.id)):
                 self._link_outputs(connection, job)
         return job
 

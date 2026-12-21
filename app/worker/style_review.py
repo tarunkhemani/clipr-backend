@@ -65,6 +65,7 @@ def review_records(raw, validators, accepted):
     if not isinstance(records, list):
         raise ModelOutputRuleError("Return one JSON array of review objects with the supplied cut IDs.")
     current, seen, invalid = {}, set(), False
+    hint = ""
     for item in records:
         cut_id = item.get("cut_id") if isinstance(item, dict) else None
         if not isinstance(cut_id, str) or cut_id not in validators:
@@ -76,14 +77,18 @@ def review_records(raw, validators, accepted):
             seen.add(cut_id)
             try:
                 current[cut_id] = validators[cut_id](item)
+            except ModelOutputRuleError as error:
+                invalid = True
+                if not hint:
+                    hint = f" For cut {cut_id} fix this issue. {error}"
             except (ValueError, TypeError, UnicodeError):
                 invalid = True
     # A repair can recover the missing siblings. It cannot replace an account
     # or source decision that already passed validation on the same input.
     for cut_id, item in current.items():
         accepted.setdefault(cut_id, item)
-    if invalid or current.keys() != validators.keys():
-        raise ModelOutputRuleError("Return one valid review for every supplied cut, with exact quotes and references for that cut.")
+    if invalid or accepted.keys() != validators.keys():
+        raise ModelOutputRuleError("Return one valid review for every supplied cut, with exact quotes and references for that cut." + hint)
     return [accepted[cut_id] for cut_id in validators]
 
 
@@ -119,6 +124,14 @@ def validate_viewer(item, cut):
 
 def validate_fidelity(item, payload, aliases):
     needs_media = media_dependency(item)
+    refs = item.get("evidence_refs")
+    if isinstance(refs, list) and len(refs) > 8:
+        raise ModelOutputRuleError("Use at most eight evidence_refs, including any extension boundaries.")
+    for field, prefix in (("extend_start_to", "B"), ("extend_end_to", "A")):
+        ref = item.get(field)
+        if isinstance(ref, str) and ref in aliases and not ref.startswith(prefix):
+            raise ModelOutputRuleError(f"Use only a supplied {prefix} reference for {field}. "
+                                       "C lines are already inside the cut. Drop the cut if it cannot be repaired.")
     fields = {key: value for key, value in item.items() if key != "needs_media"}
     decision = fidelity_decision(wire(fields), payload, aliases)
     if decision["verdict"] == "faithful" and not {line["ref"] for line in payload["cut"]}.intersection(decision["evidence_refs"]):

@@ -145,7 +145,7 @@ class RetentionService:
             params = row.payload["parameters"]
             imported = row.results.get("import", {})
             source = imported.get("data", {}).get("source_asset_id")
-            if (job["kind"] != "clip_extraction" or job["state"] not in {"completed", "partial"}
+            if (job["kind"] != "clip_extraction" or job["state"] not in {"completed", "partial", "failed"}
                     or source not in assets or imported.get("artifact_ids") != [source]):
                 continue
             asset, key = assets[source]

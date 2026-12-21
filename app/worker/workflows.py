@@ -241,13 +241,16 @@ def select_clips(context, source, path):
                 result.data["candidates"] = resolve_style_candidates(result.data, dialogue, options,
                     source.metadata.duration_us, plan.versions)
             stage = next(s for s in context.claim.job.stages if s.name == "selection")
-            if ("clip_style_review" in plan.versions and result.errors and result.errors[0].code == "provider_rate_limited"
+            if ("clip_style_review" in plan.versions and result.errors and not result.data["candidates"]
+                    and result.errors[0].code in {"provider_rate_limited", "invalid_model_output"}
                     and (not result.errors[0].retryable or len(stage.attempts) >= context.claim.job.retry_policy.max_attempts)):
                 from app.worker.transcript_drafts import transcript_drafts
                 drafts = transcript_drafts(dialogue, options, source.metadata.duration_us, [])
                 if drafts:
+                    reason = ("The model reached its usage limit." if result.errors[0].code == "provider_rate_limited"
+                              else "The model could not return a valid style review.")
                     warning = result.errors[0].model_copy(update={"retryable": False, "message":
-                        "The model reached its usage limit. These transcript drafts are unranked and await style review."})
+                        reason + " These transcript drafts are unranked and await style review."})
                     result.data.update(candidates=drafts, selection_method="transcript_draft", selection_warning=warning.model_dump(mode="json"))
                     result.errors = []
             return result

@@ -96,7 +96,9 @@ BATCH_VIEWER = VIEWER.replace(
 ) + "Keep each account concise. Treat the cuts independently.\n"
 BATCH_FIDELITY = FIDELITY.replace(
     "Return one JSON object with cut_id", "Return a JSON array with one object per cut, each with cut_id"
-) + """Treat each cut and its source references independently. Add needs_media=true if judging the exchange
+) + """Treat each cut and its source references independently. Use 1-8 distinct evidence_refs per cut.
+Only B lines can extend the start and only A lines can extend the end. C lines are already in the cut.
+For faithful cite at least one C line. Drop an unrepairable cut. Add needs_media=true if judging the exchange
 requires seeing an action or hearing tone or a reaction that the words cannot establish. Otherwise omit needs_media.
 """
 REVIEWED_RANKING = RANKING + """Choose only one cut per moment_id. Cuts with intersecting source_us

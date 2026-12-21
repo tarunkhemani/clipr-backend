@@ -100,7 +100,7 @@ def video_output(repo, clock, *, retain=False):
     return asset, path
 
 
-@pytest.mark.parametrize("kind", ["download", "upload", "legacy", "shared", "no_candidates"])
+@pytest.mark.parametrize("kind", ["download", "upload", "legacy", "shared", "no_candidates", "failed"])
 def test_url_retention_owns_only_new_provider_downloads(repo, clock, kind):
     settings = replace(get_settings(), clip_output_retention_mode="enforce", expire_youtube_sources=True)
     queue = JobQueue(repo, settings=settings, clock=clock)
@@ -130,7 +130,9 @@ def test_url_retention_owns_only_new_provider_downloads(repo, clock, kind):
     repo.register_asset(source, path)
     imported = StageOutput(artifact_ids=[aid], data={"source_asset_id": aid})
     queue.complete(claim, imported)
-    if kind == "no_candidates":
+    if kind == "failed":
+        queue.fail(queue.claim(new_id()), MediaError("invalid_model_output", "Invalid review", retryable=False))
+    elif kind == "no_candidates":
         queue.complete(queue.claim(new_id()), StageOutput(no_candidates=True))
     else:
         output, _ = video_output(repo, clock)

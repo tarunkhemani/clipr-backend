@@ -276,3 +276,29 @@ def test_rank_quotes_distinct_moments_and_half_open_intervals():
         validate_ranking(wire([{**ranked[0], "evidence_quote": "an invented laugh"}]), batch, 2)
     [flagged] = validate_ranking(wire([{**ranked[0], "needs_media": True}]), batch, 2)
     assert flagged["needs_media"] is True
+
+
+def test_invalid_extensions_give_specific_repair_then_render_drafts(scan_job):
+    def respond(contents, manifest):
+        request = payload(contents)
+        kind = kind_of(request)
+        if kind == "repair":
+            assert "only a supplied A" in request["validation_issue"]
+            request = payload(request["original_request"])
+            return wire([{"cut_id": cut["cut_id"], "verdict": "revise", "reason": "Extend",
+                          "extend_end_to": "A1", "evidence_refs": [f"C{i}" for i in range(1, 10)]}
+                         for cut in request["cuts"]])
+        if kind == "fidelity":
+            return wire([{"cut_id": cut["cut_id"], "verdict": "revise", "reason": "Extend",
+                          "extend_end_to": "C1", "evidence_refs": ["C1"]} for cut in request["cuts"]])
+        return scripted_reviews(contents, manifest)
+
+    worker, job_id, calls = scan_job(respond, style_review=True, speech_lines=LINES)
+    job = finish(worker, job_id)
+    assert job.state == "partial" and job.artifact_ids, job.errors
+    results = worker.queue.results(job_id)
+    data = results["selection"].data
+    assert "at most eight" in data["style_review"]["batches"][-1]["error"]["message"]
+    assert not data["style_review"]["ranked"]
+    assert data["selection_warning"]["code"] == "invalid_model_output"
+    assert all(clip["selection_method"] == "transcript_draft" for clip in results["render"].data["clips"])

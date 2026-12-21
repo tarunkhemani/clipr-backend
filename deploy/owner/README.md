@@ -10,7 +10,7 @@ The site serves the React workspace, including the Clips tool and project histor
 
 ## Download deadlines
 
-The owner deployment sets `CLIPR_CLIP_OUTPUT_RETENTION_MODE=enforce` and `CLIPR_EXPIRE_YOUTUBE_SOURCES=true`. New YouTube Clips jobs get a 20-minute window from completion, including partial results and completed searches with no candidates. The worker removes downloaded originals, related analysis files and generated media once other uses and active transfers end. The saved link and project records allow a fresh submission. After cleanup, submitting the link requires another download. Direct uploads and pre-policy sources stay in the library.
+The owner deployment sets `CLIPR_CLIP_OUTPUT_RETENTION_MODE=enforce` and `CLIPR_EXPIRE_YOUTUBE_SOURCES=true`. New YouTube Clips jobs get a 20-minute window from completion, including partial results and completed searches with no candidates. A terminal failure also starts the window for a new download. The worker removes downloaded originals, related analysis files and generated media once other uses and active transfers end. The saved link and project records allow a fresh submission. After cleanup, submitting the link requires another download. Direct uploads and pre-policy sources stay in the library.
 
 ## When YouTube declines an import
 
