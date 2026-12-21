@@ -372,10 +372,22 @@ def test_compatibility_options_reopen_and_count_is_an_upper_bound(repo, wired, m
     assert [item["text"] for item in report["candidates"]] == [NEIGHBOR]
 
 
-@pytest.mark.parametrize("limited", [False, True])
-def test_single_pass_uses_captured_preferences_and_delivers_a_clip(repo, wired, monkeypatch, limited):
+@pytest.mark.parametrize("limited,expire_source", [(False, False), (True, False), (False, True)])
+def test_single_pass_uses_captured_preferences_and_delivers_a_clip(repo, wired, monkeypatch, limited, expire_source):
     import main
-    client, _, speech = wired
+    client, upload, speech = wired
+    if expire_source:
+        from app.domain.records import Provenance
+        import shutil
+        def download(service, url):
+            with repo.store.attempt() as attempt:
+                path = attempt.path(".mp4")
+                shutil.copyfile(repo.asset_path(upload.id)[1], path)
+                return service.import_owned(attempt, path, provenance=Provenance(
+                    origin="provider", provider="youtube", source_identity=url))
+        monkeypatch.setattr(AssetService, "import_youtube", download)
+        monkeypatch.setenv("CLIPR_CLIP_OUTPUT_RETENTION_MODE", "enforce")
+        monkeypatch.setenv("CLIPR_EXPIRE_YOUTUBE_SOURCES", "true")
     speech.body = wire(long_payload(SOURCE)).encode()
     monkeypatch.setenv("CLIPR_SINGLE_PASS_CLIPS", "true")
     get_settings.cache_clear()
@@ -410,6 +422,27 @@ def test_single_pass_uses_captured_preferences_and_delivers_a_clip(repo, wired, 
         params={"revision": saved["revision"], "output_asset_id": clips[0]["asset_id"]})
     assert review.status_code == 200, review.json()
     assert review.json()["selection_method"] == clips[0]["selection_method"] and len(review.json()["cut_id"]) == 32
+    if expire_source:
+        from datetime import timedelta
+        from app.storage.retention_service import RetentionService
+        job = repo.get_job(saved["id"])
+        source = worker.queue.results(job.id)["import"].data["source_asset_id"]
+        edit = client.post(f"/api/v1/jobs/{job.id}/clip-review/sequence", json={
+            "revision": job.revision, "expected_revision": job.revision, "output_asset_id": clips[0]["asset_id"],
+            "interval": review.json()["proposed"], "include_captions": False})
+        assert edit.status_code == 200, edit.json()
+        now = job.updated_at + timedelta(seconds=1199)
+        service = RetentionService(repo, clock=lambda: now)
+        service.sweep()
+        assert repo.asset_path(source)[1].exists()
+        now += timedelta(seconds=1)
+        service.sweep()
+        assert repo.get_asset(source).availability == "expired"
+        assert list((repo.store.root / "uploads").iterdir()) == [repo.asset_path(upload.id)[1]]
+        assert not any(p.is_file() for p in (repo.store.root / "clips").rglob("*"))
+        fresh = client.post(f"/api/v1/projects/{job.project_id}/creations", json={
+            "expected_revision": edit.json()["current_revision"], "idempotency_key": "new-download"})
+        assert fresh.status_code == 202, fresh.json()
 
 
 @pytest.mark.parametrize("first_result", ["abstain", "provider_failure", "implicit_english_failure"])

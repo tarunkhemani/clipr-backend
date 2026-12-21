@@ -43,8 +43,9 @@ class ClipOutputService:
         sequence = next((s for s in revision.snapshot.sequences if s.captured_clip and
                          (s.captured_clip.job_id, s.captured_clip.output_asset_id) == (job.id, output_id)), None)
         try:
-            self.repo.resolve_alias("playback_recipe", output_id)
-            editable = bool(job.transcription_ids) and job.state in {"completed", "partial"}
+            recipe = self.repo.resolve_alias("playback_recipe", output_id)
+            editable = (bool(job.transcription_ids) and job.state in {"completed", "partial"}
+                        and self.repo.get_asset(recipe).availability == "available")
         except StoreError as error:
             if error.code != "asset_missing":
                 raise

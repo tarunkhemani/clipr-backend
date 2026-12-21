@@ -59,6 +59,7 @@ class Settings:
     worker_recovery_limit: int = 3
     retention_enabled: bool = True
     clip_output_retention_mode: str = "off"
+    expire_youtube_sources: bool = False
     retention_grace_seconds: int = 24 * 60 * 60
     retention_interval_seconds: int = 60
     retention_batch_size: int = 50
@@ -196,6 +197,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         raise ValueError("CLIPR_CLIP_OUTPUT_RETENTION_MODE must be off, dry-run or enforce")
     return Settings(
         clip_output_retention_mode=output_mode,
+        expire_youtube_sources=env.get("CLIPR_EXPIRE_YOUTUBE_SOURCES", "").strip().lower() == "true",
         data_dir=data_dir,
         model_cache_dir=absolute_path(value("CLIPR_MODEL_CACHE_DIR", str(data_dir / "models"))),
         font_path=absolute_path(value("CLIPR_FONT_PATH", "fonts/BebasNeue.ttf")),

@@ -88,13 +88,14 @@ class JobQueue:
         connection.execute(t.jobs.update().where(t.jobs.c.id == job.id).values(record=job.model_dump(mode="json")))
         # Use the transition timestamp, even if a different worker finishes the
         # job. A retry of a usable partial cannot renew its existing window.
-        if job.kind in OUTPUT_WORKFLOWS and job.state in {"completed", "partial"} and job.artifact_ids:
+        if job.kind in OUTPUT_WORKFLOWS and job.state in {"completed", "partial"}:
             windows = t.clip_output_windows
             completed = time_us(job.updated_at)
             connection.execute(windows.update().where(
-                windows.c.job_id == job.id, windows.c.completed_us.is_(None)
+                windows.c.job_id == job.id, windows.c.completed_us.is_(None),
+                sa.or_(bool(job.artifact_ids), windows.c.policy_version == 2)
             ).values(completed_us=completed, expires_us=completed + windows.c.window_seconds * 1_000_000))
-            if connection.scalar(sa.select(windows.c.mode).where(windows.c.job_id == job.id)):
+            if job.artifact_ids and connection.scalar(sa.select(windows.c.mode).where(windows.c.job_id == job.id)):
                 self._link_outputs(connection, job)
         return job
 
@@ -194,8 +195,10 @@ class JobQueue:
             connection.execute(t.jobs.insert().values(id=job.id, project_id=job.project_id, revision=job.revision,
                 idempotency_key=storage_key, record=job.model_dump(mode="json")))
             if capture_window:
+                expire_source = (self.settings.expire_youtube_sources and request.kind == "clip_extraction"
+                                 and bool(plan.parameters.get("url")))
                 connection.execute(t.clip_output_windows.insert().values(
-                    job_id=job.id, policy_version=1, mode=mode, window_seconds=1200))
+                    job_id=job.id, policy_version=2 if expire_source else 1, mode=mode, window_seconds=1200))
             connection.execute(t.job_queue.insert().values(job_id=job.id, workflow=plan.workflow,
                 payload=plan.model_dump(mode="json"), results={}, state="queued", enqueued_us=time_us(now)))
             self._event(connection, job.id, "queued", "Processing queued.")

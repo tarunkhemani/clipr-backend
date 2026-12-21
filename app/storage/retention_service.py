@@ -2,7 +2,7 @@
 
 The irreversible decision and a checked file manifest commit before any unlink.
 Recovery rechecks ownership, references, leases and remaining file identities.
-Unjournaled files, originals and unscoped history are never cleanup candidates.
+Only scoped provider downloads can expire with a Clips job. Uploads stay protected.
 """
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -105,7 +105,7 @@ class RetentionService:
             aid = row.asset_id
             job = jobs.get(row.job_id)
             if (self.settings.clip_output_retention_mode != "enforce" or row.mode != "enforce"
-                    or row.policy_version != 1 or row.expires_us is None or row.expires_us > now
+                    or row.policy_version not in (1, 2) or row.expires_us is None or row.expires_us > now
                     or not job or job["state"] not in {"completed", "partial"}
                     or job["kind"] not in {"clip_extraction", "preview", "export"}
                     or (row.export_id and row.export_id not in job["export_ids"]) or aid not in assets):
@@ -130,6 +130,64 @@ class RetentionService:
             due[aid] = max(due.get(aid, 0), row.expires_us)
         return by_job, by_export, due, held
 
+    def _expired_imports(self, connection, jobs, assets, now, expired, due):
+        """Group a new URL download with its source-specific analysis files."""
+        groups = {}
+        if self.settings.clip_output_retention_mode != "enforce":
+            return groups
+        windows, queue = t.clip_output_windows, t.job_queue
+        rows = connection.execute(sa.select(windows.c.job_id, windows.c.expires_us,
+            queue.c.payload, queue.c.results).select_from(windows.join(queue, windows.c.job_id == queue.c.job_id))
+            .where(windows.c.mode == "enforce", windows.c.policy_version == 2, windows.c.expires_us <= now))
+        consumers = {}
+        for row in rows:
+            job = jobs[row.job_id]
+            params = row.payload["parameters"]
+            imported = row.results.get("import", {})
+            source = imported.get("data", {}).get("source_asset_id")
+            if (job["kind"] != "clip_extraction" or job["state"] not in {"completed", "partial"}
+                    or source not in assets or imported.get("artifact_ids") != [source]):
+                continue
+            asset, key = assets[source]
+            provenance = asset.provenance
+            if (provenance.origin != "provider" or provenance.provider not in {"youtube", "wikimedia_commons"}
+                    or asset.metadata.kind != "video" or not params.get("url")
+                    or provenance.source_identity != params["url"]
+                    or not re.fullmatch(rf"uploads/{source}\.[a-zA-Z0-9]+", key)):
+                continue
+            consumers.setdefault(source, {})[row.job_id] = row.expires_us
+            # A saved-source retry must never opt an older library file into deletion.
+            if not params.get("source_asset_id") and asset.created_at >= datetime.fromisoformat(job["created_at"]):
+                groups[source] = {source}
+        if not groups:
+            return groups
+        for table, columns in ((t.speech_analyses, ("raw_response_asset_id",)),
+                               (t.analysis_proxies, ("proxy_asset_id", "frame_map_asset_id"))):
+            for row in connection.execute(sa.select(table).where(table.c.source_asset_id.in_(groups))).mappings():
+                source = row["source_asset_id"]
+                for column in columns:
+                    aid = row[column]
+                    if aid not in assets:
+                        continue
+                    asset, key = assets[aid]
+                    if (asset.provenance.origin in {"provider", "derived"}
+                            and asset.provenance.parent_asset_ids == [source]
+                            and key in {f"uploads/{aid}.bin", f"uploads/{aid}.mp4", f"uploads/{aid}.json"}):
+                        groups[source].add(aid)
+        from app.storage.asset_service import SHOT_MAP_VALIDATOR_VERSION
+        for aid, (asset, key) in assets.items():
+            parents = asset.provenance.parent_asset_ids
+            if (asset.validator_version == SHOT_MAP_VALIDATOR_VERSION and asset.provenance.origin == "derived"
+                    and key == f"uploads/{aid}.json" and parents and parents[0] in groups
+                    and set(parents) <= groups[parents[0]]):
+                groups[parents[0]].add(aid)
+        for source, members in groups.items():
+            for job_id, deadline in consumers[source].items():
+                expired.setdefault(job_id, set()).update(members)
+            for aid in members:
+                due[aid] = max(consumers[source].values())
+        return groups
+
     def _graph(self, connection):
         now = time_us(self.clock())
         assets = {row["id"]: (Asset.model_validate(row["record"]), row["storage_key"])
@@ -137,9 +195,25 @@ class RetentionService:
         keys = {key: aid for aid, (_, key) in assets.items()}
         jobs = {row["id"]: row["record"] for row in connection.execute(sa.select(t.jobs)).mappings()}
         expired, exports, due, protected = self._expired_outputs(connection, jobs, assets, now)
-        protected.update(aid for aid, (asset, _) in assets.items()
-            if asset.retain_original or asset.provenance.origin != "derived"
-            or (asset.metadata.kind == "data" and aid not in due))
+        groups = self._expired_imports(connection, jobs, assets, now, expired, due)
+        imports = set().union(*groups.values())
+        from app.storage.asset_service import PLAYBACK_VALIDATOR_VERSION
+        disposable_recipes = {}
+        for alias in connection.execute(sa.select(t.aliases).where(t.aliases.c.kind == "playback_recipe")):
+            if alias.legacy_id not in due:
+                continue
+            recipe, key = assets[alias.asset_id]
+            if (recipe.validator_version == PLAYBACK_VALIDATOR_VERSION and not recipe.retain_original
+                    and recipe.provenance.origin == "derived" and key == f"clips/{alias.asset_id}.json"
+                    and groups.keys() & set(recipe.provenance.parent_asset_ids)):
+                disposable_recipes[alias.asset_id] = alias.legacy_id
+                due[alias.asset_id] = due[alias.legacy_id]
+        for aid, (asset, _) in assets.items():
+            if aid in imports:
+                continue
+            if (asset.retain_original or asset.provenance.origin != "derived"
+                    or (asset.metadata.kind == "data" and aid not in due)):
+                protected.add(aid)
 
         def references(value, historical=()):
             if isinstance(value, str):
@@ -155,7 +229,15 @@ class RetentionService:
         # A review keeps the output's identity. An actual timeline input or
         # ordinary library attachment still needs its bytes in every revision.
         identities = {}
+        historical_inputs = {}
+        for job_id, members in expired.items():
+            inputs = historical_inputs.setdefault(jobs[job_id]["project_id"], set())
+            inputs.update(members & imports)
+            inputs.update(recipe for recipe, output in disposable_recipes.items() if output in members)
+        active_projects = {job["project_id"] for job in jobs.values() if job["state"] not in TERMINAL}
         for row in connection.execute(sa.select(t.revision_assets)):
+            if row.project_id not in active_projects and row.asset_id in historical_inputs.get(row.project_id, ()):
+                continue
             if row.asset_id in due and row.asset_id not in protected:
                 key = (row.project_id, row.revision)
                 if key not in identities:
@@ -172,24 +254,32 @@ class RetentionService:
             if alias.kind in {"playback", "playback_clip_rate_v1"} and alias.asset_id in due and alias.legacy_id in due:
                 continue
             if alias.kind == "playback_recipe" and alias.legacy_id in due:
+                if alias.asset_id in disposable_recipes:
+                    continue
                 recipes[alias.asset_id] = alias.legacy_id
             protected.add(alias.asset_id)
         for job_id, value in jobs.items():
             references(value, expired.get(job_id, ()))
         for row in connection.execute(sa.select(t.exports.c.id, t.exports.c.record)):
             references(row.record, exports.get(row.id, ()))
-        for table in (t.analysis_proxies, t.speech_analyses, t.narrations, t.scene_assets):
+        for table in (t.analysis_proxies, t.speech_analyses):
+            for row in connection.execute(sa.select(table.c.source_asset_id, table.c.record)):
+                references(row.record, groups.get(row.source_asset_id, ()))
+        for table in (t.narrations, t.scene_assets):
             for value in connection.execute(sa.select(table.c.record)).scalars():
                 references(value)
         for row in connection.execute(sa.select(t.job_queue.c.job_id, t.job_queue.c.payload, t.job_queue.c.results)):
-            references(row.payload)
+            historical = imports.intersection(expired.get(row.job_id, ()))
+            references(row.payload, historical)
             for stage, result in row.results.items():
-                references(result, expired.get(row.job_id, ()) if stage == "render" else ())
+                references(result, expired.get(row.job_id, ()) if stage == "render" else historical)
         cache = t.artifact_cache
         for row in connection.execute(sa.select(t.artifact_cache_assets.c.asset_id, cache.c.namespace,
                 cache.c.scope, cache.c.record_id).join(cache).where(
             ~sa.exists(sa.select(t.artifact_cache_rejections.c.cache_id).where(
                 t.artifact_cache_rejections.c.cache_id == t.artifact_cache_assets.c.cache_id)))):
+            if row.asset_id in imports and row.namespace in {"speech", "proxy", "shot_map", "creation", "preview", "export"}:
+                continue
             if row.namespace == "creation" and row.asset_id == row.record_id and row.asset_id in expired.get(row.scope, ()):
                 continue
             if row.namespace in {"preview", "export"} and row.asset_id in exports.get(row.record_id, ()):
@@ -210,6 +300,9 @@ class RetentionService:
                 if parent and parent not in protected:
                     protected.add(parent)
                     pending.append(parent)
+        for members in groups.values():
+            if members & protected:
+                protected.update(members)
         executions = {row["id"]: row for row in connection.execute(sa.select(t.executions)).mappings()}
         paths = list(connection.execute(sa.select(t.execution_paths)).mappings())
         busy = (connection.execute(sa.select(t.executions.c.id).where(t.executions.c.lease_expires_us > now).limit(1)).first()
@@ -332,13 +425,20 @@ class RetentionService:
                 if aid not in graph["protected"]:
                     deadline = graph["due"].get(aid)
                     self._schedule(connection, key, asset_id=aid, eligible_us=deadline, deadline=deadline)
+            deadlines = {}
+            if present and self.settings.clip_output_retention_mode == "enforce":
+                windows = t.clip_output_windows
+                deadlines = dict(connection.execute(sa.select(windows.c.job_id, windows.c.expires_us).where(
+                    windows.c.mode == "enforce", windows.c.policy_version == 2,
+                    windows.c.expires_us.is_not(None))).all())
             for row in graph["paths"]:
                 if (row["execution_id"], row["path"], row["directory"]) not in present or row["path"] in graph["keys"]:
                     continue
                 terminal_at = self._terminal_at(graph, row["execution_id"])
                 if terminal_at is not None:
+                    job_id = graph["executions"][row["execution_id"]]["job_id"]
                     self._schedule(connection, row["path"], execution_id=row["execution_id"],
-                        directory=row["directory"], eligible_us=terminal_at)
+                        directory=row["directory"], eligible_us=terminal_at, deadline=deadlines.get(job_id))
             for entry in connection.execute(sa.select(t.retention_objects).where(
                     t.retention_objects.c.state == "scheduled")).mappings().all():
                 reason = self._eligible(entry, graph)
@@ -490,7 +590,14 @@ class RetentionService:
         return self.status()
 
     def _check_output_access(self, connection, asset, job_id, export_id, now):
-        if self.settings.clip_output_retention_mode != "enforce" or asset.provenance.origin != "derived":
+        if self.settings.clip_output_retention_mode != "enforce":
+            return
+        if asset.provenance.origin == "provider" or (asset.provenance.origin == "derived" and
+                asset.metadata.kind == "data"):
+            graph = self._graph(connection)
+            if asset.id in graph["due"] and asset.id not in graph["protected"]:
+                raise StoreError("asset_expired", "This file has expired. Submit the video link again.", 410)
+        if asset.provenance.origin != "derived":
             return
         links, windows = t.clip_output_links, t.clip_output_windows
         query = sa.select(windows.c.expires_us).select_from(links.join(windows)).where(
@@ -560,8 +667,10 @@ class RetentionService:
         policy = {}
         if self.settings.clip_output_retention_mode == "enforce":
             interval = min(interval, 60)
-            policy["policy"] = ("Preserve originals and project history. Time-limited Clips outputs expire 20 minutes "
-                                "after completion. Cleanup waits for other consumers and active work.")
+            scope = ("Clips outputs and new YouTube downloads" if self.settings.expire_youtube_sources
+                     else "Time-limited Clips outputs")
+            policy["policy"] = (f"{scope} expire 20 minutes after completion. "
+                                "Cleanup waits for other consumers and active work.")
         return RetentionStatus(enabled=self.settings.retention_enabled, **policy,
             grace_seconds=self.settings.retention_grace_seconds, interval_seconds=interval,
             batch_size=self.settings.retention_batch_size, scheduled_objects=counts.get("scheduled", 0),

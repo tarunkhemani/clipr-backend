@@ -100,6 +100,70 @@ def video_output(repo, clock, *, retain=False):
     return asset, path
 
 
+@pytest.mark.parametrize("kind", ["download", "upload", "legacy", "shared", "no_candidates"])
+def test_url_retention_owns_only_new_provider_downloads(repo, clock, kind):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", expire_youtube_sources=True)
+    queue = JobQueue(repo, settings=settings, clock=clock)
+    service = RetentionService(repo, settings, clock)
+    url = "https://www.youtube.com/watch?v=AbCdEfGhI_1"
+
+    def submit(key, **parameters):
+        project = repo.create_project(ProjectCreate(name=key))
+        request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key=key)
+        return queue.submit(request, WorkPlan(workflow=request.kind, stages=["import", "render"],
+                                              parameters={"url": url, **parameters}))
+
+    job = submit("first")
+    claim = queue.claim(new_id())
+    with operation(repo, "import", settings=settings, job_id=job.id, owner_id=claim.attempt_id, clock=clock) as context:
+        intermediate = repo.store.output(repo.store.root / "downloads" / f"{new_id()}.mp4")
+        intermediate.write_bytes(b"intermediate")
+        context.check(force=True)
+    aid = new_id()
+    path = repo.store.root / "uploads" / f"{aid}.mp4"
+    path.write_bytes(b"saved source")
+    provenance = (Provenance(origin="upload", source_identity=url) if kind == "upload" else
+                  Provenance(origin="provider", provider="youtube", source_identity=url))
+    source = Asset(id=aid, sha256=sha256_file(path), size_bytes=path.stat().st_size, media_type="video/mp4",
+        metadata=MediaMetadata(kind="video", duration_us=1000000, width=32, height=24), provenance=provenance,
+        created_at=clock() - timedelta(seconds=int(kind == "legacy")), validated_at=clock(), validator_version=VALIDATOR_VERSION)
+    repo.register_asset(source, path)
+    imported = StageOutput(artifact_ids=[aid], data={"source_asset_id": aid})
+    queue.complete(claim, imported)
+    if kind == "no_candidates":
+        queue.complete(queue.claim(new_id()), StageOutput(no_candidates=True))
+    else:
+        output, _ = video_output(repo, clock)
+        queue.complete(queue.claim(new_id()), StageOutput(artifact_ids=[output.id]))
+    assert output_window(repo, job.id)["policy_version"] == 2
+    service.sweep()
+    clock.advance(1199)
+    service.sweep()
+    assert intermediate.exists()
+    if kind == "shared":
+        submit("reuse", source_asset_id=aid)
+        queue.complete(queue.claim(new_id()), imported)
+        second, _ = video_output(repo, clock)
+        queue.complete(queue.claim(new_id()), StageOutput(artifact_ids=[second.id]))
+    lease = service.acquire_download(aid)
+    clock.advance(1)
+    service.sweep()
+    assert path.exists()
+    assert not intermediate.exists()
+    service.release_download(lease)
+    if kind in {"upload", "legacy", "shared"}:
+        service.sweep()
+        assert path.exists()
+        if kind != "shared":
+            return
+        clock.advance(1199)
+    with pytest.raises(StoreError) as error:
+        service.acquire_download(aid)
+    assert error.value.status == 410
+    service.sweep()
+    assert not path.exists() and repo.get_asset(aid).availability == "expired"
+
+
 def test_expired_partial_checkpoint_requires_new_submission(repo, clock):
     queue = JobQueue(repo, settings=replace(get_settings(), clip_output_retention_mode="enforce"), clock=clock)
     project = repo.create_project(ProjectCreate(name="Partial"))

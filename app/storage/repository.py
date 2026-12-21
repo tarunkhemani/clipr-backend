@@ -133,11 +133,15 @@ class Repository:
 
     def find_source_asset(self, checksum):
         with self.engine.connect() as connection:
-            row = connection.execute(sa.select(t.assets.c.record).where(t.assets.c.record["sha256"].as_string() == checksum,
+            query = sa.select(t.assets.c.record).where(t.assets.c.record["sha256"].as_string() == checksum,
                 t.assets.c.record["metadata"]["kind"].as_string().in_(["audio", "video"]),
                 sa.or_(t.assets.c.record["provenance"]["origin"].as_string() == "upload",
                        t.assets.c.record["provenance"]["provider"].as_string().in_(["youtube", "wikimedia_commons"])))
-                .order_by(t.assets.c.id).limit(1)).scalar_one_or_none()
+            if self.database.retention_ready:
+                journal = t.retention_objects
+                query = query.where(~sa.exists().where(journal.c.asset_id == t.assets.c.id,
+                                                       journal.c.state.in_(["deleting", "expired"])))
+            row = connection.scalar(query.order_by(t.assets.c.id).limit(1))
         return Asset.model_validate(row) if row else None
 
     def saved_youtube_source_ids(self, url):
@@ -378,7 +382,20 @@ class Repository:
         rows = connection.execute(sa.select(links.c.asset_id, links.c.job_id).join(
             journal, journal.c.asset_id == links.c.asset_id).where(
                 links.c.asset_id.in_(refs), links.c.export_id == "", journal.c.state.in_(["deleting", "expired"])))
-        return {row.asset_id for row in rows if refs[row.asset_id] == row.job_id}
+        historical = {row.asset_id for row in rows if refs[row.asset_id] == row.job_id}
+        # Saved decisions can identify expired downloads after a later URL submission.
+        sources = {r.source_asset_id for r in snapshot.clip_reviews if r.output_asset_id in historical}
+        inputs = set(sources)
+        for sequence in snapshot.sequences:
+            capture = sequence.captured_clip
+            if capture and capture.output_asset_id in historical:
+                sources.add(capture.source_asset_id)
+                inputs.update((capture.source_asset_id, capture.recipe_asset_id))
+        inputs.update(transcript.raw_asr_asset_id for transcript in snapshot.transcripts if transcript.asset_id in sources)
+        if inputs:
+            historical.update(connection.scalars(sa.select(journal.c.asset_id).where(
+                journal.c.asset_id.in_(inputs), journal.c.state.in_(["deleting", "expired"]))))
+        return historical
 
     def _validate_snapshot(self, connection, snapshot):
         # Revalidate even when callers constructed a model via unchecked model_copy.
