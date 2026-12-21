@@ -1,4 +1,4 @@
-"""Render the personal workspace configuration from its two encrypted parameters."""
+"""Render the personal workspace configuration from encrypted parameters."""
 import os
 from pathlib import Path
 import subprocess
@@ -30,12 +30,14 @@ def main():
     template = Path(__file__).with_name("Caddyfile").read_text(encoding="utf-8")
     write(gateway / "Caddyfile", template.replace("__OWNER_HASH__", hashed))
     write(directory / "workspace.env", "\n".join([
-        "CLIPR_DATA_DIR=/data", "CLIPR_TEXT_PROVIDER=codex", "CLIPR_SINGLE_PASS_CLIPS=true",
+        "CLIPR_DATA_DIR=/data", "CLIPR_TEXT_PROVIDER=agentrouter", "CLIPR_SINGLE_PASS_CLIPS=true",
+        "CLIPR_AGENTROUTER_TRANSPORT=codex", "CLIPR_AGENTROUTER_MODEL=deepseek-v4.1-flash",
+        "CLIPR_PROVIDER_RETRY_TIMEOUT_SECONDS=600", "AGENTROUTER_API_KEY=" + parameter("agentrouter"),
         "CLIPR_STYLE_CLIPS=true", "CLIPR_CLIP_SOURCE_FULL_HD_ONLY=true",
         "CLIPR_CLIP_OUTPUT_RETENTION_MODE=enforce",
         "CLIPR_EXPIRE_YOUTUBE_SOURCES=true",
         "CLIPR_CLIP_EVIDENCE_YOUTUBE_COMMENTS=true", "CLIPR_CLIP_EVIDENCE_YOUTUBE_REPLAY=true",
-        "CLIPR_CODEX_MODEL=gpt-6-luna", "CLIPR_CORS_ORIGINS=https://freeclip.studio",
+        "CLIPR_CORS_ORIGINS=https://freeclip.studio",
         "CLIPR_REUSE_SAVED_YOUTUBE_SOURCES=true",
         "CLIPR_YOUTUBE_COMMONS_FALLBACK=true",
         "CLIPR_SAVED_YOUTUBE_JOB_MIN_SECONDS=16200",

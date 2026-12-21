@@ -40,6 +40,7 @@ Resources:
                 NotResource:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/freeclip/owner/site-password
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/freeclip/owner/groq
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/freeclip/owner/agentrouter
   HostProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:

@@ -14,7 +14,8 @@ from app.storage.resource_service import check_execution
 
 AGENTROUTER_PROVIDER = (
     'model_providers.AgentRouter={name="AgentRouter",base_url="https://agentrouter.org/v1",'
-    'env_key="CODEX_GATEWAY_API_KEY",wire_api="responses",request_max_retries=0,stream_max_retries=0}'
+    'env_key="CODEX_GATEWAY_API_KEY",wire_api="responses",request_max_retries=0,stream_max_retries=0,'
+    'stream_idle_timeout_ms=600000}'
 )
 
 

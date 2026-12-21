@@ -185,7 +185,7 @@ def cli(monkeypatch, settings):
     return config
 
 
-@pytest.mark.parametrize("seconds", [8, 180])
+@pytest.mark.parametrize("seconds", [8, 180, 600])
 def test_agentrouter_cli_honors_style_window_and_names_route(cli, monkeypatch, seconds):
     def run(args, *, timeout, **kwargs):
         assert seconds - 1 < timeout <= seconds
@@ -196,6 +196,21 @@ def test_agentrouter_cli_honors_style_window_and_names_route(cli, monkeypatch, s
     with pytest.raises(MediaError, match=f"AgentRouter via the Codex CLI timed out after {seconds} seconds") as error:
         generate_text("Synthetic", temperature=0, max_tokens=64, settings=cli, timeout_seconds=seconds)
     assert error.value.code == "provider_timeout" and error.value.retryable
+
+
+def test_agentrouter_cli_uses_configured_timeout_without_style_override(cli, monkeypatch):
+    config = replace(cli, provider_retry_timeout_seconds=600)
+    monkeypatch.setattr("app.providers.retry.get_settings", lambda: config)
+
+    def run(args, *, timeout, **kwargs):
+        assert 599 < timeout <= 600
+        assert any("stream_idle_timeout_ms=600000" in arg for arg in args)
+        raise MediaError("process_timeout", "Timed out.", stage="model")
+
+    monkeypatch.setattr("app.providers.codex_text.run_supervised", run)
+    monkeypatch.setattr("app.providers.retry.automatic", lambda failure: False)
+    with pytest.raises(MediaError, match="timed out after 600 seconds"):
+        generate_text("Synthetic", temperature=0, max_tokens=64, settings=config)
 
 
 @pytest.mark.parametrize("usage", [None, {"input_tokens": 5847, "output_tokens": 31},
