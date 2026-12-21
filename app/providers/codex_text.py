@@ -53,7 +53,9 @@ def codex_completion(settings, contents, *, max_tokens, json_output, timeout, re
         except MediaError as error:
             if error.code != "process_timeout":
                 raise
-            raise ProviderError("provider_timeout", "The Codex request timed out.", stage="model", retryable=True) from error
+            route = "AgentRouter via the Codex CLI" if agentrouter else "Codex"
+            raise ProviderError("provider_timeout", f"The request to {route} timed out after {timeout:.0f} seconds.",
+                                stage="model", retryable=True) from error
 
     if result.returncode:
         diagnostic = (result.stdout + result.stderr).lower()

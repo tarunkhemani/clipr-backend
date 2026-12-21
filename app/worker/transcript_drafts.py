@@ -1,4 +1,4 @@
-"""Source-timed draft clips when a rate limit prevents editorial ranking."""
+"""Source-timed draft clips when editorial ranking is unavailable."""
 from app.domain.dialogue_discovery import contiguous_cut
 
 

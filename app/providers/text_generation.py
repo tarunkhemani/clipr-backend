@@ -136,8 +136,14 @@ def generate_text(contents, *, temperature, max_tokens, json_output=False, setti
             completion = openrouter_completion
 
         def generate(receipt):
+            # Styled jobs already bound each call by the retry policy, remaining
+            # execution time and render reserve. Allow slow CLI turns that full window.
+            cli = settings.text_provider == "agentrouter" and settings.agentrouter_transport == "codex"
+            limit = 120
+            if timeout_seconds is not None:
+                limit = timeout_seconds if cli else min(limit, timeout_seconds)
             return completion(settings, contents, temperature=temperature, max_tokens=max_tokens,
-                json_output=json_output, timeout=retry_timeout(120), receipt=receipt)
+                json_output=json_output, timeout=retry_timeout(limit), receipt=receipt)
 
         return request_with_retry(generate, settings.text_provider, settings.text_model, stage="model",
                                   requested_input_units=len(contents), input_unit="characters", timeout_seconds=timeout_seconds)

@@ -242,15 +242,25 @@ def select_clips(context, source, path):
                     source.metadata.duration_us, plan.versions)
             stage = next(s for s in context.claim.job.stages if s.name == "selection")
             if ("clip_style_review" in plan.versions and result.errors and not result.data["candidates"]
-                    and result.errors[0].code in {"provider_rate_limited", "invalid_model_output"}
                     and (not result.errors[0].retryable or len(stage.attempts) >= context.claim.job.retry_policy.max_attempts)):
+                from app.worker.style_delivery import reviewed_drafts
                 from app.worker.transcript_drafts import transcript_drafts
-                drafts = transcript_drafts(dialogue, options, source.metadata.duration_us, [])
+                failure = result.errors[0]
+                reasons = {
+                    "provider_rate_limited": "The model reached its usage limit.",
+                    "invalid_model_output": "The model could not return a valid style review.",
+                    "provider_timeout": failure.message,
+                    "style_review_incomplete": "Review was incomplete and no cut was ranked for this style.",
+                }
+                if failure.code not in reasons:
+                    return result
+                if failure.code == "style_review_incomplete":
+                    drafts = reviewed_drafts(result.data, dialogue, options, source.metadata.duration_us, plan.versions)
+                else:
+                    drafts = transcript_drafts(dialogue, options, source.metadata.duration_us, [])
                 if drafts:
-                    reason = ("The model reached its usage limit." if result.errors[0].code == "provider_rate_limited"
-                              else "The model could not return a valid style review.")
-                    warning = result.errors[0].model_copy(update={"retryable": False, "message":
-                        reason + " These transcript drafts are unranked and await style review."})
+                    warning = failure.model_copy(update={"retryable": False, "message":
+                        reasons[failure.code] + " These transcript drafts are unranked and may not match your style."})
                     result.data.update(candidates=drafts, selection_method="transcript_draft", selection_warning=warning.model_dump(mode="json"))
                     result.errors = []
             return result
@@ -498,7 +508,11 @@ def style_render_candidates(context, selection, source, analysis):
         raise MediaError("invalid_clip_selection", "The saved selection does not match the captured source and preferences.", stage="render")
     duration_us = source.metadata.duration_us
     if selection.get("selection_method") == "transcript_draft":
-        candidates = transcript_drafts(dialogue, options, duration_us, [])
+        if selection["selection_warning"]["code"] == "style_review_incomplete":
+            from app.worker.style_delivery import reviewed_drafts
+            candidates = reviewed_drafts(selection, dialogue, options, duration_us, plan.versions)
+        else:
+            candidates = transcript_drafts(dialogue, options, duration_us, [])
     else:
         candidates = resolve_style_candidates(selection, dialogue, options, duration_us, plan.versions)
     if not candidates or candidates != selection.get("candidates"):

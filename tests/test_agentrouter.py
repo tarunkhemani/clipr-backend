@@ -185,6 +185,19 @@ def cli(monkeypatch, settings):
     return config
 
 
+@pytest.mark.parametrize("seconds", [8, 180])
+def test_agentrouter_cli_honors_style_window_and_names_route(cli, monkeypatch, seconds):
+    def run(args, *, timeout, **kwargs):
+        assert seconds - 1 < timeout <= seconds
+        raise MediaError("process_timeout", "Timed out.", stage="model")
+
+    monkeypatch.setattr("app.providers.codex_text.run_supervised", run)
+    monkeypatch.setattr("app.providers.retry.automatic", lambda failure: False)
+    with pytest.raises(MediaError, match=f"AgentRouter via the Codex CLI timed out after {seconds} seconds") as error:
+        generate_text("Synthetic", temperature=0, max_tokens=64, settings=cli, timeout_seconds=seconds)
+    assert error.value.code == "provider_timeout" and error.value.retryable
+
+
 @pytest.mark.parametrize("usage", [None, {"input_tokens": 5847, "output_tokens": 31},
                                   {"input_tokens": -1, "output_tokens": True}])
 def test_agentrouter_responses_uses_isolated_gateway_and_completed_turn(monkeypatch, cli, usage):

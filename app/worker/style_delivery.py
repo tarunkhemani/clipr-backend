@@ -27,7 +27,7 @@ def resolve_style_candidates(selection, dialogue, options, duration_us, versions
                          stage="render") from error
 
 
-def _resolve(selection, dialogue, options, duration_us, versions):
+def _reviewed_cuts(selection, dialogue, options, duration_us, versions):
     report = selection["style_review"]
     construction = build_style_cuts(dialogue, options, duration_us, selection["selection_source"]["input_hash"],
                                     selection["discovery"]["proposals"])
@@ -52,6 +52,35 @@ def _resolve(selection, dialogue, options, duration_us, versions):
         if revised != expected or cut_id in cuts:
             raise ValueError("The revised cut does not match its original and source review.")
         cuts[cut_id] = expected
+    return cuts
+
+
+def reviewed_drafts(selection, dialogue, options, duration_us, versions):
+    """Rebuild unranked drafts only from cuts that passed both transcript checks."""
+    from app.worker.transcript_drafts import transcript_drafts
+
+    try:
+        cuts = _reviewed_cuts(selection, dialogue, options, duration_us, versions)
+        report = selection["style_review"]
+        finalists = []
+        for cut_id in report["verified_cut_ids"]:
+            if cut_id in report["needs_media"]:
+                continue
+            cut, record = cuts[cut_id], report["reviews"][cut_id]
+            if record["outcome"] != "faithful":
+                raise ValueError("Missing transcript review.")
+            check_review(dialogue, cut, record, "faithful")
+            finalists.append({**cut, "review": record})
+        return transcript_drafts(dialogue, options, duration_us, finalists) if finalists else []
+    except (KeyError, TypeError, ValueError, IndexError, MediaError) as error:
+        raise MediaError("invalid_clip_selection", "The draft clips no longer match the reviewed source cuts.",
+                         stage="render") from error
+
+
+def _resolve(selection, dialogue, options, duration_us, versions):
+    cuts = _reviewed_cuts(selection, dialogue, options, duration_us, versions)
+    report = selection["style_review"]
+    reviews = report["reviews"]
 
     # A group ranking can supply the result when it is the only group with a
     # survivor. Otherwise the final comparison determines the published order.

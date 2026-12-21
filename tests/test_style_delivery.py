@@ -569,6 +569,58 @@ def test_style_render_validation_rejects_changed_rank_evidence_and_revised_bound
         style_render_candidates(context, data, source, analysis)
 
 
+def test_empty_rank_after_exhausted_revision_delivers_only_faithful_drafts(scan_job):
+    def respond(contents, manifest):
+        reply = scripted_reviews(contents, manifest, abstain=True)
+        request = payload(contents)
+        if kind_of(request) == "fidelity":
+            decisions = json.loads(reply)
+            for cut, decision in zip(request["cuts"], decisions, strict=True):
+                if cut["viewer"]["takeaway"].startswith("Attendance doubled. Only"):
+                    ref = cut["before"][-1]["ref"]
+                    decision.update(verdict="revise", extend_start_to=ref, evidence_refs=[ref])
+            return wire(decisions)
+        return reply
+
+    worker, job_id, _ = scan_job(respond, style_review=True, speech_lines=LINES, max_clips=3)
+    job = finish(worker, job_id)
+    assert job.state == "partial" and job.artifact_ids, job.errors
+    data = worker.queue.results(job_id)["selection"].data
+    report = data["style_review"]
+    assert report["outcomes"]["repair_limit"] and not report["ranked"] and not report["complete"]
+    assert data["selection_warning"]["code"] == "style_review_incomplete"
+    assert report["batches"][-1]["choices"] == []
+    cuts = data["cut_construction"]["cuts"] + report["revised_cuts"]
+    verified = {(c["start_us"], c["end_us"]) for c in cuts if c["cut_id"] in report["verified_cut_ids"]}
+    for draft in data["candidates"]:
+        assert draft["selection_method"] == "transcript_draft" and "recommendation" not in draft
+        assert (draft["start_us"], draft["end_us"]) in verified
+    plan = worker.queue.plan_for(job_id)
+    analysis = worker.queue.repository.get_speech_analysis(job.transcription_ids[0])
+    source = worker.queue.repository.get_asset(analysis.source_asset_id)
+    report["reviews"][report["verified_cut_ids"][0]]["viewer"]["payoff_quote"] = "Invented payoff"
+    with pytest.raises(MediaError, match="reviewed source cuts"):
+        style_render_candidates(SimpleNamespace(claim=SimpleNamespace(plan=plan)), data, source, analysis)
+
+
+def test_style_timeout_retries_before_rendering_unranked_drafts(scan_job):
+    def timeout(contents, manifest):
+        raise TimeoutError("offline")
+
+    worker, job_id, calls = scan_job(timeout, style_review=True, speech_lines=LINES)
+    attempts = worker.queue.repository.get_job(job_id).retry_policy.max_attempts
+    for _ in range(attempts - 1):
+        assert worker.run_once()
+        assert worker.queue.repository.get_job(job_id).stages[2].state == "waiting_retry"
+        worker.queue.clock.advance(40)
+    job = finish(worker, job_id)
+    assert len(calls) == attempts and job.state == "partial" and job.artifact_ids, job.errors
+    data = worker.queue.results(job_id)["selection"].data
+    assert data["selection_warning"]["code"] == "provider_timeout"
+    assert not data["discovery"]["examined_focus"] and not data["discovery"]["complete"]
+    assert data["selection_method"] == "transcript_draft"
+
+
 def test_style_quota_failure_delivers_unranked_drafts_and_retains_source(scan_job, monkeypatch):
     monkeypatch.setenv("CLIPR_PROVIDER_RETRY_ATTEMPTS", "1")
     get_settings.cache_clear()
