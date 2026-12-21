@@ -44,6 +44,11 @@ def codex_completion(settings, contents, *, max_tokens, json_output, timeout, re
         if not settings.agentrouter_api_key or not model:
             raise ProviderError("provider_configuration", "Set AGENTROUTER_API_KEY and CLIPR_AGENTROUTER_MODEL.", stage="model")
         env["CODEX_GATEWAY_API_KEY"] = settings.agentrouter_api_key
+        if settings.agentrouter_proxy:
+            for name in list(env):
+                if name.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"}:
+                    env.pop(name)
+            env["HTTPS_PROXY"] = settings.agentrouter_proxy
     format_hint = "Return only the requested JSON value." if json_output else "Return only the requested text."
     with tempfile.TemporaryDirectory(prefix="clipr-codex-") as cwd, tempfile.TemporaryFile() as prompt:
         prompt.write(f"{format_hint} Limit the answer to {max_tokens} tokens.\n\n{contents}".encode("utf-8"))

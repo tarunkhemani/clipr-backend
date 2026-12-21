@@ -213,6 +213,25 @@ def test_agentrouter_cli_uses_configured_timeout_without_style_override(cli, mon
         generate_text("Synthetic", temperature=0, max_tokens=64, settings=config)
 
 
+def test_agentrouter_proxy_only_changes_cli_child_environment(monkeypatch, cli):
+    config = replace(cli, agentrouter_proxy="http://clipr:fixture@100.64.0.50:8765")
+    monkeypatch.setenv("https_proxy", "http://other-client:8080")
+    monkeypatch.setenv("NO_PROXY", "agentrouter.org")
+
+    def run(args, *, env, **kwargs):
+        assert env["HTTPS_PROXY"] == config.agentrouter_proxy
+        assert "https_proxy" not in env and "NO_PROXY" not in env
+        assert config.agentrouter_proxy not in repr(args)
+        events = [{"type": "item.completed", "item": {"type": "agent_message", "text": '{"ok":true}'}},
+                  {"type": "turn.completed"}]
+        return SimpleNamespace(returncode=0, stdout="\n".join(map(json.dumps, events)), stderr="")
+
+    monkeypatch.setattr("app.providers.codex_text.run_supervised", run)
+    assert generate_text("test", temperature=0, max_tokens=8, settings=config).text == '{"ok":true}'
+    import os
+    assert os.environ["NO_PROXY"] == "agentrouter.org"
+
+
 @pytest.mark.parametrize("usage", [None, {"input_tokens": 5847, "output_tokens": 31},
                                   {"input_tokens": -1, "output_tokens": True}])
 def test_agentrouter_responses_uses_isolated_gateway_and_completed_turn(monkeypatch, cli, usage):

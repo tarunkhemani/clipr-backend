@@ -86,6 +86,7 @@ class Settings:
     openrouter_api_key: str = field(default="", repr=False)
     agentrouter_model: str = ""
     agentrouter_api_key: str = field(default="", repr=False)
+    agentrouter_proxy: str = field(default="", repr=False)
     agentrouter_transport: str = "chat"
     codex_binary: str = "codex.exe" if os.name == "nt" else "codex"
     codex_model: str = "gpt-6-luna"
@@ -221,6 +222,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         openrouter_api_key=value("OPENROUTER_API_KEY"),
         agentrouter_model=value("CLIPR_AGENTROUTER_MODEL"),
         agentrouter_api_key=value("AGENTROUTER_API_KEY"),
+        agentrouter_proxy=value("CLIPR_AGENTROUTER_PROXY"),
         agentrouter_transport=agentrouter_transport,
         gemini_model=value("CLIPR_GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
         transcription_model=value("CLIPR_TRANSCRIPTION_MODEL", "whisper-large-v3-turbo"),

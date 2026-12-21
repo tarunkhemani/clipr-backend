@@ -28,6 +28,12 @@ def main():
     if provider == "agentrouter":
         text_config = ["CLIPR_TEXT_PROVIDER=agentrouter", "CLIPR_AGENTROUTER_TRANSPORT=codex",
                        "CLIPR_AGENTROUTER_MODEL=deepseek-v4.1-flash", "AGENTROUTER_API_KEY=" + parameter("agentrouter")]
+        proxy_file = os.environ.get("FREECLIP_AGENTROUTER_PROXY_FILE")
+        if proxy_file:
+            proxy = Path(proxy_file).read_text(encoding="utf-8").strip()
+            if not proxy.startswith("http://") or len(proxy.splitlines()) != 1:
+                raise ValueError("Invalid AgentRouter proxy configuration")
+            text_config.append("CLIPR_AGENTROUTER_PROXY=" + proxy)
     elif provider == "codex":
         text_config = ["CLIPR_TEXT_PROVIDER=codex", "CLIPR_CODEX_MODEL=gpt-6-luna"]
     else:

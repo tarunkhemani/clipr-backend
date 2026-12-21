@@ -10,9 +10,9 @@ The site serves the React workspace, including the Clips tool and project histor
 
 ## Text generation
 
-The live deployment keeps ChatGPT Plus until the server can complete a synthetic AgentRouter request. The API records a 600-second provider retry window for new jobs. Style selection can use up to ten minutes per request, subject to the job deadline and time reserved for rendering. Existing jobs keep their recorded policy. The optional evidence pass has a separate eight-second limit.
+The API records a 600-second provider retry window for new jobs. Style selection can use up to ten minutes per request, subject to the job deadline and time reserved for rendering. Existing jobs keep their recorded policy. The optional evidence pass has a separate eight-second limit.
 
-For a future switch, store the AgentRouter key as an SSM SecureString in `/freeclip/owner/agentrouter` and apply the [host template](host.yml). Verify a synthetic JSON request from the host using the Codex CLI with AgentRouter's Responses API and `deepseek-v4.1-flash`. Only after that succeeds, set `FREECLIP_TEXT_PROVIDER=agentrouter` when running the installer. The installer defaults to `codex`. The AgentRouter route uses its own key and has no automatic fallback to ChatGPT.
+Store the AgentRouter key as an SSM SecureString in `/freeclip/owner/agentrouter` and apply the [host template](host.yml). Verify a synthetic JSON request from the host using the Codex CLI with AgentRouter's Responses API and `deepseek-v4.1-flash`. For the owner's workstation route, run [the AgentRouter tunnel](agentrouter_proxy.py) on loopback and forward that port within the private Tailscale network using Tailscale Serve. The workstation must be online and signed into Windows during clip selection. Keep the authenticated proxy URL in the root-only `/etc/freeclip/agentrouter-proxy.url`. When rerunning the installer for this route, set `FREECLIP_TEXT_PROVIDER=agentrouter` and `FREECLIP_AGENTROUTER_PROXY_FILE=/etc/freeclip/agentrouter-proxy.url`. The installer defaults to `codex`. The AgentRouter route uses its own key and has no automatic fallback to ChatGPT.
 
 ## Download deadlines
 
