@@ -90,6 +90,23 @@ def test_gemini_probe_uses_one_bounded_json_request(monkeypatch):
     assert probe("gemini")["status"] == "passed" and calls == ["model", "generate"]
 
 
+@pytest.mark.parametrize("override, expected", [(None, 600), (600, 600), (8, 8)])
+def test_codex_respects_provider_window_and_render_reserve(monkeypatch, override, expected):
+    from app.core.settings import load_settings
+    from app.providers.text_generation import generate_text
+
+    settings = load_settings({"CLIPR_ENV_FILE": "", "CLIPR_TEXT_PROVIDER": "codex",
+                              "CLIPR_PROVIDER_RETRY_TIMEOUT_SECONDS": "600"})
+    monkeypatch.setattr("app.providers.retry.get_settings", lambda: settings)
+
+    def complete(settings, contents, *, timeout, **kwargs):
+        assert expected - 1 < timeout <= expected
+        return "ok"
+
+    monkeypatch.setattr("app.providers.codex_text.codex_completion", complete)
+    assert generate_text("test", temperature=0, max_tokens=8, settings=settings, timeout_seconds=override).text == "ok"
+
+
 @pytest.mark.parametrize("outcome", ["success", "quota", "incomplete"])
 def test_codex_uses_local_login_and_reports_completed_turns(monkeypatch, outcome):
     from pathlib import Path

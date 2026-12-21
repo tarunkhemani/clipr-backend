@@ -6,9 +6,13 @@ The owner signs in to `https://freeclip.studio` as `owner`. From PowerShell, cop
 Set-Clipboard -Value ((aws ssm get-parameter --profile clipr --region ap-south-1 --name /freeclip/owner/site-password --with-decryption --query Parameter.Value --output text).Trim())
 ```
 
-The site serves the React workspace, including the Clips tool and project history. Caddy authenticates the static site, API requests and media downloads. The API listens on the host's loopback interface. The AWS worker uses Groq for transcription and AgentRouter `deepseek-v4.1-flash` for text generation. The Codex CLI connects to AgentRouter's Responses API with the AgentRouter key. No ChatGPT sign-in is required. [Gateway configuration](Caddyfile) · [Containers](compose.yml)
+The site serves the React workspace, including the Clips tool and project history. Caddy authenticates the static site, API requests and media downloads. The API listens on the host's loopback interface. The AWS worker uses Groq for transcription and the owner's ChatGPT sign-in through Codex for selection. Only the worker mounts the Codex session directory. [Gateway configuration](Caddyfile) · [Containers](compose.yml)
 
-The API captures a 600-second provider retry window for new jobs. Style selection can use up to ten minutes per request, subject to the job deadline and time reserved for rendering. Saved jobs retain their recorded policy.
+## Text generation
+
+The live deployment keeps ChatGPT Plus until the server can complete a synthetic AgentRouter request. The API records a 600-second provider retry window for new jobs. Style selection can use up to ten minutes per request, subject to the job deadline and time reserved for rendering. Existing jobs keep their recorded policy. The optional evidence pass has a separate eight-second limit.
+
+For a future switch, store the AgentRouter key as an SSM SecureString in `/freeclip/owner/agentrouter` and apply the [host template](host.yml). Verify a synthetic JSON request from the host using the Codex CLI with AgentRouter's Responses API and `deepseek-v4.1-flash`. Only after that succeeds, set `FREECLIP_TEXT_PROVIDER=agentrouter` when running the installer. The installer defaults to `codex`. The AgentRouter route uses its own key and has no automatic fallback to ChatGPT.
 
 ## Download deadlines
 
@@ -16,7 +20,7 @@ The owner deployment sets `CLIPR_CLIP_OUTPUT_RETENTION_MODE=enforce` and `CLIPR_
 
 ## When YouTube declines an import
 
-The private deployment uses style selection with timestamped comments and replay peaks when available. Chat is off.
+The private deployment uses style selection with timestamped comments and replay peaks when available. Chat is off. The owner worker uses the existing Codex sign-in for selection.
 
 For signed-in Clips jobs, provision a YouTube-only Netscape export on the encrypted host at `/var/lib/freeclip/youtube/session.txt` before running the installer. The directory should belong to root with group 10001 and mode 0750. Use the same ownership and mode 0440 for the file. Only the worker mounts this directory, read-only. The API's standalone import endpoint remains anonymous to YouTube. Never include a session in Git, a build context, a shell command or a log.
 
@@ -46,12 +50,13 @@ The tool uses the site's authenticated upload and submission endpoints, verifies
 
 The CloudFormation stack is `freeclip-owner` in Mumbai. Supply the VPC, subnet, Ubuntu 24.04 amd64 image and reserved Elastic IP allocation to the host template. Name.com's root A record points to that address. The host accepts HTTP for redirection and certificate validation, and HTTPS for the workspace. Use Systems Manager Session Manager for administration. [Host template](host.yml)
 
-Store the AgentRouter key in `/freeclip/owner/agentrouter`, the Groq key in `/freeclip/owner/groq` and a high-entropy site password in `/freeclip/owner/site-password` as SSM SecureString parameters in `ap-south-1`. For an existing stack, apply the host template's parameter permissions before switching providers. Place this deployment directory on the instance, then run `sudo bash install.sh <backend-commit> <frontend-commit>` from it with full Git commit IDs. The installer builds the pinned application sources, hashes the site password, starts the services and lets Caddy obtain HTTPS. It can be rerun with the same revisions. [Installer](install.sh)
+Store the Groq key in `/freeclip/owner/groq` and a high-entropy site password in `/freeclip/owner/site-password` as SSM SecureString parameters in `ap-south-1`. Place this deployment directory on the instance, then run `sudo bash install.sh <backend-commit> <frontend-commit>` from it with full Git commit IDs. The installer builds the pinned application sources, hashes the site password, starts the services and lets Caddy obtain HTTPS. It can be rerun with the same revisions. [Installer](install.sh)
 
-After rotating the AgentRouter parameter, rerun the installer when idle. This short synthetic check uses provider quota.
+To renew the worker's personal sign-in, enable device-code sign-in in ChatGPT Settings → Security. In a Systems Manager session, run the following and complete the device flow in the owner's browser.
 
 ```sh
-sudo docker exec freeclip-worker-1 python -B -m tools.check_providers --live --probe agentrouter
+sudo docker exec -it freeclip-worker-1 sh -c 'exec "$CLIPR_CODEX_BINARY" --no-daemon login --device-auth'
+sudo docker exec freeclip-worker-1 sh -c '"$CLIPR_CODEX_BINARY" --no-daemon login status'
 ```
 
-The encrypted root disk holds projects and media under `/var/lib/freeclip/media` and Caddy's certificate state under `/var/lib/freeclip/caddy-data`. The volume survives instance termination. Before replacing the instance, stop the services and snapshot the volume so you can restore the workspace and its credentials privately. Storage and the allocated public IPv4 address are metered independently of compute.
+The encrypted root disk holds projects and media under `/var/lib/freeclip/media`, the worker session under `/var/lib/freeclip/worker-codex` and Caddy's certificate state under `/var/lib/freeclip/caddy-data`. The volume survives instance termination. Before replacing the instance, stop the services and snapshot the volume so you can restore the workspace and its credentials privately. Storage and the allocated public IPv4 address are metered independently of compute.

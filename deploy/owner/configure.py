@@ -24,15 +24,22 @@ def main():
     directory = Path("/etc/freeclip")
     gateway = directory / "gateway"
     gateway.mkdir(parents=True, exist_ok=True)
+    provider = os.environ.get("FREECLIP_TEXT_PROVIDER", "codex")
+    if provider == "agentrouter":
+        text_config = ["CLIPR_TEXT_PROVIDER=agentrouter", "CLIPR_AGENTROUTER_TRANSPORT=codex",
+                       "CLIPR_AGENTROUTER_MODEL=deepseek-v4.1-flash", "AGENTROUTER_API_KEY=" + parameter("agentrouter")]
+    elif provider == "codex":
+        text_config = ["CLIPR_TEXT_PROVIDER=codex", "CLIPR_CODEX_MODEL=gpt-6-luna"]
+    else:
+        raise ValueError("FREECLIP_TEXT_PROVIDER must be codex or agentrouter")
     password = parameter("site-password")
     hashed = subprocess.run(["htpasswd", "-niBC", "12", "owner"], input=password + "\n",
                             text=True, capture_output=True, check=True).stdout.strip().split(":", 1)[1]
     template = Path(__file__).with_name("Caddyfile").read_text(encoding="utf-8")
     write(gateway / "Caddyfile", template.replace("__OWNER_HASH__", hashed))
     write(directory / "workspace.env", "\n".join([
-        "CLIPR_DATA_DIR=/data", "CLIPR_TEXT_PROVIDER=agentrouter", "CLIPR_SINGLE_PASS_CLIPS=true",
-        "CLIPR_AGENTROUTER_TRANSPORT=codex", "CLIPR_AGENTROUTER_MODEL=deepseek-v4.1-flash",
-        "CLIPR_PROVIDER_RETRY_TIMEOUT_SECONDS=600", "AGENTROUTER_API_KEY=" + parameter("agentrouter"),
+        "CLIPR_DATA_DIR=/data", *text_config, "CLIPR_PROVIDER_RETRY_TIMEOUT_SECONDS=600",
+        "CLIPR_SINGLE_PASS_CLIPS=true",
         "CLIPR_STYLE_CLIPS=true", "CLIPR_CLIP_SOURCE_FULL_HD_ONLY=true",
         "CLIPR_CLIP_OUTPUT_RETENTION_MODE=enforce",
         "CLIPR_EXPIRE_YOUTUBE_SOURCES=true",

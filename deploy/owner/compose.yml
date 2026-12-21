@@ -21,6 +21,7 @@ services:
       CLIPR_COOKIE_FILE: ${FREECLIP_YOUTUBE_COOKIE_FILE:-}
     volumes:
       - /var/lib/freeclip/media:/data
+      - /var/lib/freeclip/worker-codex:/home/clipr/.codex
       - /var/lib/freeclip/youtube:/run/freeclip-youtube:ro
   gateway:
     image: caddy:2-alpine

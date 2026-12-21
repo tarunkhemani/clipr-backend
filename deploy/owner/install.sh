@@ -48,6 +48,7 @@ if [[ ! -s $site/index.html ]]; then
 fi
 echo 'Configuring owner access and persistent media'
 install -d -m 0750 -o 10001 -g 10001 /var/lib/freeclip/media
+install -d -m 0700 -o 10001 -g 10001 /var/lib/freeclip/worker-codex
 install -d -m 0750 -o root -g 10001 /var/lib/freeclip/youtube
 export FREECLIP_YOUTUBE_COOKIE_FILE=
 if [[ -s /var/lib/freeclip/youtube/session.txt ]]; then

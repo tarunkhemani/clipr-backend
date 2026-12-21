@@ -118,8 +118,9 @@ def generate_text(contents, *, temperature, max_tokens, json_output=False, setti
         from app.providers.codex_text import codex_completion
 
         def generate_codex(receipt):
+            limit = settings.provider_retry_timeout_seconds if timeout_seconds is None else timeout_seconds
             return TextResponse(codex_completion(settings, contents, max_tokens=max_tokens, json_output=json_output,
-                                                 timeout=retry_timeout(120), receipt=receipt))
+                                                 timeout=retry_timeout(limit), receipt=receipt))
 
         return request_with_retry(generate_codex, "codex", settings.codex_model, stage="model",
                                   requested_input_units=len(contents), input_unit="characters", timeout_seconds=timeout_seconds)
