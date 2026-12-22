@@ -116,9 +116,10 @@ def test_competing_independent_claimers_have_one_winner(repo):
         other.close()
 
 
-def test_slow_transcription_checkpoint_allows_heartbeat_and_cancellation(repo, monkeypatch):
+@pytest.mark.parametrize("stage", ["import", "transcription"])
+def test_slow_checkpoint_allows_heartbeat_and_cancellation(repo, monkeypatch, stage):
     queue = JobQueue(repo)
-    job = queued(repo, ("transcription", "selection"), queue=queue)
+    job = queued(repo, (stage, "selection"), queue=queue)
     claim = queue.claim(new_id())
     started, release = threading.Event(), threading.Event()
     checkpoint_hash = queue._checkpoint_hash
@@ -147,6 +148,89 @@ def test_slow_transcription_checkpoint_allows_heartbeat_and_cancellation(repo, m
         assert not queue.results(job.id)
     finally:
         other.close()
+
+
+def test_interrupted_import_recovers_only_its_own_verified_source(repo, media, monkeypatch):
+    from app.domain.records import Provenance
+    from app.storage import asset_service
+
+    url = "https://www.youtube.com/watch?v=AbCdEfGhI_1"
+    project = repo.create_project(ProjectCreate(name="Interrupted import"))
+    clock = Clock()
+    queue = JobQueue(repo, clock=clock)
+    job = queue.submit(JobRequest(project_id=project.id, revision=1, kind="clip_extraction",
+        idempotency_key="interrupted"), WorkPlan(workflow="clip_extraction",
+        parameters={"url": url}, stages=["import", "transcription"]))
+    published = []
+
+    def interrupt(context):
+        with repo.store.attempt() as attempt:
+            path = attempt.path(".mp4")
+            shutil.copyfile(media / "landscape_audio.mp4", path)
+            published.append(AssetService(repo).import_owned(attempt, path,
+                provenance=Provenance(origin="provider", provider="youtube", source_identity=url)))
+        raise LeaseLost()
+
+    worker = Worker(repo, handler=interrupt)
+    worker.queue = queue
+    assert worker.run_once()
+    source, = published
+    assets = AssetService(repo)
+    assert assets.interrupted_youtube_source(new_id(), url) is None
+    assert assets.interrupted_youtube_source(job.id, url[:-1] + "2") is None
+    assert not repo.saved_youtube_source_ids(url)
+    clock.advance(31)
+    retry = Worker(repo)
+    retry.queue = queue
+    monkeypatch.setattr(AssetService, "import_youtube", lambda *_: pytest.fail("download repeated"))
+    reads = []
+    def verify(path):
+        reads.append(path)
+        return sha256_file(path)
+    monkeypatch.setattr(asset_service, "sha256_file", verify)
+    assert retry.run_once()
+    assert queue.results(job.id)["import"].artifact_ids == [source.id]
+    path = repo.asset_path(source.id)[1]
+    assert reads == [path, path]  # Recovery and independent checkpoint verification.
+    change_file_without_changing_size_or_mtime(path)
+    assert assets.interrupted_youtube_source(job.id, url) is None
+
+
+def test_creation_source_hash_leaves_writer_free_and_rechecks_changed_bytes(repo, media, monkeypatch):
+    from app.domain.records import Provenance
+    from app.storage import asset_service
+
+    assets = AssetService(repo)
+    source = assets.import_source_path(media / "landscape_audio.mp4")
+    original = repo.asset_path(source.id)[1]
+    target = repo.store.root / "uploads" / f"{new_id()}.mp4"
+    shutil.copyfile(original, target)
+    result = assets._record(target, source.metadata, source.media_type,
+        Provenance(origin="derived", parent_asset_ids=[source.id]))
+    queue = JobQueue(repo)
+    queued(repo, ("render",), queue=queue)
+    claim = queue.claim(new_id())
+    reads = []
+    def observe(path):
+        if path == original:
+            reads.append(path)
+            if len(reads) == 1:
+                with repo.engine.connect() as writer:
+                    writer.exec_driver_sql("PRAGMA busy_timeout=200")
+                    writer.exec_driver_sql("BEGIN IMMEDIATE")
+        return sha256_file(path)
+    monkeypatch.setattr(asset_service, "sha256_file", observe)
+    register = repo.register_asset
+    def replace_input(*args, **kwargs):
+        registered = register(*args, **kwargs)
+        change_file_without_changing_size_or_mtime(original)
+        return registered
+    monkeypatch.setattr(repo, "register_asset", replace_input)
+    with pytest.raises(StoreError) as rejected:
+        queue.register_asset(claim, result, target, cache_hash="a" * 64)
+    assert rejected.value.code == "asset_changed" and reads == [original, original]
+    with pytest.raises(StoreError, match="Asset not found"):
+        repo.get_asset(result.id)
 
 
 def test_database_failure_diagnostic_uses_sqlite_result_name(repo):

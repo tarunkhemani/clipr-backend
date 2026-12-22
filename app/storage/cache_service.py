@@ -36,6 +36,19 @@ REJECTABLE = {"asset_missing", "asset_expired", "asset_changed", "cache_record_c
 
 
 class CacheService:
+    @classmethod
+    def for_publication(cls, repository, input_ids):
+        """Verify existing inputs before reserving the SQLite writer.
+
+        Keep this verifier local to one publication. Inside the transaction
+        resolve checks availability, checksum identity and file signature again.
+        """
+        assets = AssetService(repository, reuse_checkpoint_hashes=True)
+        for asset_id in set(input_ids):
+            if repository.get_asset(asset_id).validator_version in ASSET_VALIDATORS:
+                assets.resolve(asset_id)
+        return cls(repository, assets=assets)
+
     def __init__(self, repository, *, assets=None):
         self.repository, self.engine = repository, repository.engine
         self.assets = assets if assets is not None else AssetService(repository)

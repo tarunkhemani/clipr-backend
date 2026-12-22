@@ -1,12 +1,20 @@
 # Freeclip personal workspace
 
+## Release workflow
+
+Follow **Local → Testing → GitHub → AWS → Live verification**. Test the local changes and verify the published GitHub revision before deploying it. Build from that revision and wait for the queue to be idle before replacing services. Check the running revision, service health and affected feature. Record the results and rollback revision in the workspace handoff. Provision secrets separately.
+
 The owner signs in to `https://freeclip.studio` as `owner`. From PowerShell, copy the site password with the signed-in AWS profile.
 
 ```powershell
 Set-Clipboard -Value ((aws ssm get-parameter --profile clipr --region ap-south-1 --name /freeclip/owner/site-password --with-decryption --query Parameter.Value --output text).Trim())
 ```
 
-The site serves the React workspace, including the Clips tool and project history. Caddy authenticates the static site, API requests and media downloads. The API listens on the host's loopback interface. The AWS worker uses Groq for transcription and the owner's ChatGPT sign-in through Codex for selection. Only the worker mounts the Codex session directory. [Gateway configuration](Caddyfile) · [Containers](compose.yml)
+The site serves the React workspace, including the Clips tool and project history. Caddy authenticates the static site, API requests and media downloads. The API listens on the host's loopback interface. The AWS worker uses Groq for transcription and the configured text provider for selection. Only the worker mounts the Codex session directory. [Gateway configuration](Caddyfile) · [Containers](compose.yml)
+
+## Source quality and duration
+
+The owner deployment accepts sources up to three hours long. YouTube downloads prefer the highest available resolution up to 1080p within 6 GiB including audio. Each job reserves up to 13 GiB for separate tracks, the merged file and working space. With the current 20 GiB media budget, a second large job may need to wait until the first releases its reservation. Download and validation each have a three-hour timeout. Saved sources retain their original quality.
 
 ## Text generation
 
@@ -20,7 +28,7 @@ The owner deployment sets `CLIPR_CLIP_OUTPUT_RETENTION_MODE=enforce` and `CLIPR_
 
 ## When YouTube declines an import
 
-The private deployment uses style selection with timestamped comments and replay peaks when available. Chat is off. The owner worker uses the existing Codex sign-in for selection.
+The private deployment uses style selection with timestamped comments and replay peaks when available. Chat is off. Selection uses the configured text provider.
 
 For signed-in Clips jobs, provision a YouTube-only Netscape export on the encrypted host at `/var/lib/freeclip/youtube/session.txt` before running the installer. The directory should belong to root with group 10001 and mode 0750. Use the same ownership and mode 0440 for the file. Only the worker mounts this directory, read-only. The API's standalone import endpoint remains anonymous to YouTube. Never include a session in Git, a build context, a shell command or a log.
 

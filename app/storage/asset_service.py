@@ -1,4 +1,5 @@
 """Validated import/publication and database-only artifact resolution."""
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -141,8 +142,21 @@ def inspect_import(path, limits, started):
     return metadata, media_type, suffix
 
 
-def _file_signature(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+def _file_signature(path, info):
+    changed = info.st_ctime_ns
+    if os.name == "nt":
+        # Windows st_ctime is creation time. FILE_BASIC_INFO also exposes
+        # ChangeTime, which changes even when a writer restores LastWriteTime.
+        import ctypes
+        import msvcrt
+        basic = (ctypes.c_int64 * 5)()
+        with open(path, "rb") as stream:
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+            if not ctypes.windll.kernel32.GetFileInformationByHandleEx(
+                    handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+                return None
+        changed = basic[3]
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
 
 
 class AssetService:
@@ -308,9 +322,27 @@ class AssetService:
             from app.core.observability import log_event
             log_event("synthetic_replay_fixture_unavailable", stage="import", asset_id=asset.id, outcome="skipped")
 
+    def interrupted_youtube_source(self, job_id, url):
+        """Only recover registered originals published by this job before it lost its lease."""
+        paths, assets = t.execution_paths, t.assets
+        query = (sa.select(assets.c.id).join(paths, paths.c.path == assets.c.storage_key)
+                 .where(paths.c.execution_id == job_id, paths.c.directory.is_(False),
+                        assets.c.record["provenance"]["source_identity"].as_string() == url,
+                        assets.c.record["provenance"]["provider"].as_string() == "youtube",
+                        assets.c.record["provenance"]["origin"].as_string() == "provider",
+                        assets.c.record["metadata"]["kind"].as_string() == "video",
+                        assets.c.record["validator_version"].as_string() == VALIDATOR_VERSION)
+                 .order_by(assets.c.record["created_at"].as_string().desc()))
+        with self.repository.engine.connect() as connection:
+            candidates = connection.execute(query).scalars().all()
+        return self._validated_youtube_source(candidates, ImportLimits.configured(youtube=True))
+
     def _saved_youtube_source(self, url, limits):
+        return self._validated_youtube_source(self.repository.saved_youtube_source_ids(url), limits)
+
+    def _validated_youtube_source(self, candidates, limits):
         from app.core.observability import log_event
-        for asset_id in self.repository.saved_youtube_source_ids(url):
+        for asset_id in candidates:
             try:
                 asset, _ = self.resolve(asset_id)
                 limits.check_bytes(asset.size_bytes)
@@ -350,10 +382,12 @@ class AssetService:
         if verified is None:
             return sha256_file(path) == expected
         key = path, expected
-        signature = _file_signature(info)
+        signature = _file_signature(path, info)
+        if signature is None:
+            return sha256_file(path) == expected
         if verified.get(key) == signature:
             return True
-        if sha256_file(path) != expected or _file_signature(path.stat()) != signature:
+        if sha256_file(path) != expected or _file_signature(path, path.stat()) != signature:
             return False
         verified[key] = signature
         return True

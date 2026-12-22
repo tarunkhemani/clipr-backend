@@ -617,7 +617,12 @@ def _execute(context):
         if parameters.get("source_asset_id"):
             source, _ = assets.resolve(parameters["source_asset_id"])
         else:
-            source = assets.import_youtube(parameters["url"])
+            attempts = next(s for s in job.stages if s.name == stage).attempts
+            source = None
+            if any(a.state == "stale" for a in attempts):
+                source = assets.interrupted_youtube_source(job.id, parameters["url"])
+            if source is None:
+                source = assets.import_youtube(parameters["url"])
         return StageOutput(artifact_ids=[source.id], data={"source_asset_id": source.id})
     if stage == "transcription":
         if parameters.get("manual_source"):

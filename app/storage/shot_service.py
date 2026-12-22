@@ -73,9 +73,10 @@ class ShotService:
 
             store.publish(attempt, temporary, destination, validate=validate, inputs=(path,))
             try:
+                cache = CacheService.for_publication(self.repository, parents)
                 with self.repository.publication() as connection:
                     self.repository.register_asset(asset, destination, connection=connection)
-                    self.cache.register("shot_map", input_hash, asset, connection=connection)
+                    cache.register("shot_map", input_hash, asset, connection=connection)
             except BaseException:
                 self.assets.discard_unregistered_asset(asset, destination)
                 raise

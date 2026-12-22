@@ -213,7 +213,9 @@ def test_agentrouter_cli_uses_configured_timeout_without_style_override(cli, mon
         generate_text("Synthetic", temperature=0, max_tokens=64, settings=config)
 
 
-@pytest.mark.parametrize("model,effort", [("deepseek-v4.1-flash", "max"), (MODEL, "low")])
+@pytest.mark.parametrize("model,effort", [
+    ("deepseek-v4.1-flash", "max"), ("gemini-4-neon", "max"), (MODEL, "low"),
+])
 def test_agentrouter_proxy_and_model_effort(monkeypatch, cli, model, effort):
     config = replace(cli, agentrouter_model=model, agentrouter_proxy="http://clipr:fixture@100.64.0.50:8765")
     monkeypatch.setenv("https_proxy", "http://other-client:8080")

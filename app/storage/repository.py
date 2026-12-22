@@ -214,6 +214,8 @@ class Repository:
         proxy = AnalysisProxy.model_validate(proxy.model_dump(mode="json"))
         if {asset.id for asset, _ in artifacts} != {proxy.proxy_asset_id, proxy.frame_map_asset_id}:
             raise StoreError("invalid_proxy", "Proxy requires exactly its validated video and frame map.")
+        from app.storage.cache_service import CacheService
+        cache = CacheService.for_publication(self, [proxy.source_asset_id])
         with self.publication() as connection:
             source, _ = self._asset(connection, proxy.source_asset_id)
             if source.metadata.kind != "video":
@@ -228,8 +230,7 @@ class Repository:
             connection.execute(t.analysis_proxies.insert().values(id=proxy.id, source_asset_id=source.id,
                 proxy_asset_id=proxy.proxy_asset_id, frame_map_asset_id=proxy.frame_map_asset_id,
                 input_hash=proxy.input_hash, record=proxy.model_dump(mode="json")))
-            from app.storage.cache_service import CacheService
-            CacheService(self).register("proxy", proxy.input_hash, proxy, connection=connection)
+            cache.register("proxy", proxy.input_hash, proxy, connection=connection)
         return proxy
 
     def get_speech_analysis(self, analysis_id):
@@ -268,6 +269,12 @@ class Repository:
         expected = {record.raw_response_asset_id} if record.raw_response_asset_id else set()
         if artifacts and ({asset.id for asset, _ in artifacts} != expected or len(artifacts) != len(expected)):
             raise StoreError("invalid_transcription", "Speech analysis requires exactly its raw response artifact.")
+        from app.storage.cache_service import CacheService
+        inputs = [record.source_asset_id]
+        if record.proxy_id:
+            proxy = self.get_proxy(record.proxy_id)
+            inputs.extend([proxy.proxy_asset_id, proxy.frame_map_asset_id])
+        cache = CacheService.for_publication(self, inputs)
         with self.publication() as connection:
             source, _ = self._asset(connection, record.source_asset_id)
             if source.metadata.duration_us is None or record.source_interval.end_us > source.metadata.duration_us:
@@ -307,8 +314,7 @@ class Repository:
                     raise StoreError("invalid_transcription", "Combined analysis requires ordered chunks from the same source and request.")
                 previous = child.source_interval
                 connection.execute(t.speech_analysis_chunks.insert().values(analysis_id=record.id, chunk_id=child_id, position=position))
-            from app.storage.cache_service import CacheService
-            CacheService(self).register("speech", record.input_hash, record, connection=connection)
+            cache.register("speech", record.input_hash, record, connection=connection)
         return record
 
     def get_narration(self, narration_id):

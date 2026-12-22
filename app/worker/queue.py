@@ -776,8 +776,9 @@ class JobQueue:
     def complete(self, claim, output):
         output = StageOutput.model_validate(output.model_dump(mode="json"))
         json.dumps(output.model_dump(mode="json"), allow_nan=False)
+        assets = AssetService(self.repository, reuse_checkpoint_hashes=True)
         for asset_id in output.artifact_ids:
-            asset, _ = AssetService(self.repository).resolve(asset_id)
+            asset, _ = assets.resolve(asset_id)
             if claim.stage == claim.plan.stages[-1] and claim.job.kind != "analysis":
                 if asset.metadata.kind != "video" or (claim.job.kind in {"template_video", "script_video"} and not asset.metadata.has_audio):
                     raise MediaError("invalid_job_output", "The requested video output is missing its required media streams.", stage=claim.stage)
@@ -787,14 +788,14 @@ class JobQueue:
                     claim.job.project_id, claim.job.revision, claim.job.sequence_id, claim.job.kind) or export.asset_id not in output.artifact_ids:
                 raise StoreError("invalid_job_export", "Export does not belong to this job's captured revision.")
         checkpoint_hash = None
-        if claim.stage == "transcription" and not output.errors:
-            # A long transcript can require hashing a full HD source and every
-            # speech response. These records are immutable. A WAL read snapshot
-            # leaves the writer available for heartbeats and cancellation.
+        if not output.errors:
+            # Verifying large immutable inputs can take longer than SQLite's
+            # busy timeout. Keep the writer free for heartbeats and cancellation.
+            # Recheck claim ownership and budget in the publication transaction.
             with self.engine.connect() as reader:
                 reader.exec_driver_sql("BEGIN")
                 _, stage, _ = self._active(reader, claim)
-                checkpoint_hash = self._checkpoint_hash(stage, output, connection=reader)
+                checkpoint_hash = self._checkpoint_hash(stage, output, connection=reader, assets=assets)
         with self.transaction() as connection:
             job, stage, row = self._active(connection, claim)
             self._check_execution(connection, claim)
@@ -816,9 +817,7 @@ class JobQueue:
             attempt.state, attempt.finished_at = ("failed" if output.errors else "completed"), now
             attempt.error = output.errors[0] if output.errors else None
             stage.state, stage.progress, stage.artifact_ids = ("failed" if output.errors else "completed"), 1, output.artifact_ids
-            if not output.errors and checkpoint_hash is None:
-                checkpoint_hash = self._checkpoint_hash(stage, output, connection=connection)
-            stage.checkpoint_hash = None if output.errors else checkpoint_hash
+            stage.checkpoint_hash = checkpoint_hash
             stage.checkpoint_version = None if output.errors else CHECKPOINT_VERSION
             for field in ("export_ids", "transcription_ids", "narration_ids"):
                 setattr(job, field, list(dict.fromkeys([*getattr(job, field), *getattr(output, field)])))
@@ -899,6 +898,9 @@ class JobQueue:
 
     def register_asset(self, claim, asset, path, *, alias=None, cache_hash=None, playback_recipe=None,
                        clip_card=None, shot_analysis=None):
+        if cache_hash:
+            from app.storage.cache_service import CacheService
+            cache = CacheService.for_publication(self.repository, asset.provenance.parent_asset_ids)
         with self.transaction() as connection:
             job, stage, row = self._active(connection, claim)
             self._check_execution(connection, claim)
@@ -908,8 +910,7 @@ class JobQueue:
                 self.repository.register_asset(recipe_asset, recipe_path,
                     alias=("playback_recipe", result.id, 0), connection=connection)
             if cache_hash:
-                from app.storage.cache_service import CacheService
-                CacheService(self.repository).register("creation", cache_hash, result, scope=claim.job.id, connection=connection)
+                cache.register("creation", cache_hash, result, scope=claim.job.id, connection=connection)
             if clip_card is not None:
                 if job.kind != "clip_extraction" or stage.name != "render" or alias != ("clip", job.id, clip_card["clip_number"]):
                     raise ValueError("A clip card requires its own render alias")
