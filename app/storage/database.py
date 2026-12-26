@@ -15,6 +15,8 @@ _migration_lock = threading.Lock()
 class Database:
     def __init__(self, root: Path):
         self.retention_ready = False
+        self.publishing_ready = False
+        self.publishing_media_ready = False
         self.store = AssetStore(root)
         self.path = self.store.check(root / "clipr.sqlite3")
         # Also protect SQLite's adjacent write-ahead-log/shared-memory files.
@@ -47,7 +49,10 @@ class Database:
             clip_output_windows.create(connection, checkfirst=True)
             clip_output_links.create(connection, checkfirst=True)
             connection.commit()
-            self.retention_ready = sa.inspect(connection).has_table("retention_objects")
+            inspector = sa.inspect(connection)
+            self.retention_ready = inspector.has_table("retention_objects")
+            self.publishing_ready = inspector.has_table("publishing_intents")
+            self.publishing_media_ready = inspector.has_table("publishing_transfers")
 
     def close(self):
         self.engine.dispose()

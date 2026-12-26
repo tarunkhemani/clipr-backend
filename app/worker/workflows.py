@@ -466,15 +466,18 @@ def recover_rendered_clips(context, candidates, directory):
 
 def execute(context):
     from app.media.render_capture import capture_renders
-    from app.media.versions import caption_fallback_enabled
+    from app.media.versions import REEL_EXPORT, caption_fallback_enabled, reel_export_enabled
+    plan = context.claim.plan
+    clip_render = context.claim.stage == "render" and plan.workflow == "clip_extraction"
+    reel = reel_export_enabled.set(clip_render and plan.parameters.get("publishing_export") == REEL_EXPORT)
     fonts = caption_fallback_enabled.set("caption_fallback" in context.claim.plan.versions)
     try:
-        with capture_renders(clip_validation=context.claim.stage == "render" and
-                             context.claim.plan.workflow == "clip_extraction") as records:
+        with capture_renders(clip_validation=clip_render) as records:
             context.render_recipes = records
             return _execute(context)
     finally:
         caption_fallback_enabled.reset(fonts)
+        reel_export_enabled.reset(reel)
 
 
 def visual_citations(clip, selection):

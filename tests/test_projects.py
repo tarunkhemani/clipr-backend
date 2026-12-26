@@ -76,7 +76,7 @@ def test_upgrade_previous_fixture_database_preserves_project(tmp_path):
     database.upgrade()
     assert Repository(database).get_revision(project.id) == before
     with database.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "0012"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "0019"
         assert "artifact_aliases" in sa.inspect(connection).get_table_names()
     database.close()
 

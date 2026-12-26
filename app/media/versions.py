@@ -8,6 +8,8 @@ from app.storage.asset_service import sha256_file
 
 FALLBACK_FONT = BACKEND_ROOT / "fonts" / "NotoSansDevanagari.ttf"
 caption_fallback_enabled = ContextVar("caption_fallback_enabled", default=True)
+REEL_EXPORT = "reels-mp4-v1"
+reel_export_enabled = ContextVar("reel_export_enabled", default=False)
 
 
 @lru_cache(maxsize=8)

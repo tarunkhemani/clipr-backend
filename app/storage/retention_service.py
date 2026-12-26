@@ -310,8 +310,14 @@ class RetentionService:
             or connection.execute(sa.select(t.worker_slots.c.name).where(t.worker_slots.c.lease_expires_us > now).limit(1)).first())
         downloads = set(connection.execute(sa.select(t.download_leases.c.asset_id).where(
             t.download_leases.c.lease_expires_us > now)).scalars())
+        publishing = set()
+        if self.repository.database.publishing_ready:
+            publishing = set(connection.scalars(sa.select(t.publishing_files.c.asset_id).where(
+                t.publishing_files.c.protected_until_us > now)))
+        # These holds affect physical deletion only. They do not protect an
+        # output's parents or extend any download deadline.
         return dict(assets=assets, keys=keys, protected=protected, jobs=jobs, due=due,
-            executions=executions, paths=paths, busy=bool(busy), downloads=downloads)
+            executions=executions, paths=paths, busy=bool(busy), downloads=downloads, publishing=publishing)
 
     def _terminal_at(self, graph, execution_id):
         execution = graph["executions"].get(execution_id)
@@ -362,6 +368,8 @@ class RetentionService:
         if aid is not None:
             if aid in graph["downloads"]:
                 return "active_download"
+            if aid in graph["publishing"]:
+                return "publishing_staging"
             if aid not in graph["assets"] or graph["assets"][aid][1] != entry["storage_key"]:
                 return "ownership_changed"
             if aid in graph["protected"]:

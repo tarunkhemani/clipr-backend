@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import ConfigDict, Field
 
 from app.domain.base import ClientId, Contract, Id, PositiveInt, Text, Versioned
+from app.domain.publishing import PublishingRequest
 from app.domain.records import Project
 
 Voice = Literal["christopher", "guy", "ryan", "jenny", "aria", "sonia"]
@@ -90,3 +91,5 @@ class ProjectCreationRequest(Versioned):
     replacement_asset_id: Id | None = Field(default=None, exclude_if=unset)
     file_mode: Literal["automatic"] | None = Field(default=None, exclude_if=unset,
         description="Find clips automatically in the uploaded video attached to this clip draft.")
+    publishing: PublishingRequest | None = Field(default=None, exclude_if=unset,
+        description="Opt in for this submission with specific destination account IDs.")

@@ -595,7 +595,7 @@ def test_screen_result_is_captured_by_worker_with_older_composition_supported(re
                 ready = PlaybackService(Repository(reopened)).prepare(job.id, asset_id, job.revision)
                 assert ready.model_dump(mode="json") == manifest
                 with reopened.engine.connect() as connection:
-                    assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0012"
+                    assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0019"
             finally:
                 reopened.close()
             saved = {"manifest": manifest, "preview_assets": {key: sha256_file(AssetService(repo).resolve(aid)[1])

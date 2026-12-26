@@ -1,0 +1,74 @@
+"""Publishing may use a declared upload. A YouTube URL is only a lookup key."""
+from urllib.parse import parse_qs, urlsplit
+
+import sqlalchemy as sa
+
+from app.domain.base import utc_now
+from app.domain.youtube import youtube_video_id
+from app.storage.asset_service import AssetService
+from app.storage.repository import StoreError
+from app.storage.resource_service import time_us
+from app.storage.tables import publishing_originals as originals
+
+
+def video_key(url):
+    try:
+        key = youtube_video_id(url)
+        values = parse_qs(urlsplit(url.strip()).query, keep_blank_values=True).get("v")
+        if values is not None and values != [key]:
+            raise ValueError()
+        return key
+    except ValueError:
+        raise StoreError("publishing_link_invalid", "Use a link identifying one YouTube video.") from None
+
+
+def conflict():
+    return StoreError("publishing_original_conflict", "Check the original, video identity and owner declaration.", 409)
+
+
+def attach_original(repository, owner_id, asset_id, *, rights_confirmed, url=None):
+    if not owner_id or rights_confirmed is not True:
+        raise StoreError("publishing_rights_required", "Confirm your authority to publish the original.", 403)
+    video_id = video_key(url) if url is not None else None
+    asset, _ = AssetService(repository).resolve(asset_id)
+    provenance = asset.provenance
+    if (provenance.origin != "upload" or asset.metadata.kind != "video" or provenance.provider
+            or provenance.parent_asset_ids or (provenance.source_identity and video_key(provenance.source_identity) != video_id)):
+        raise conflict()
+    with repository.engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        match = (originals.c.asset_id == asset_id) | (
+            (originals.c.sha256 == asset.sha256) & (originals.c.owner_id != owner_id))
+        if video_id:
+            match |= originals.c.video_id == video_id
+        existing = connection.execute(sa.select(originals).where(match)).all()
+        if existing:
+            row = existing[0]
+            if len(existing) != 1 or (row.owner_id, row.asset_id, row.video_id, row.sha256) != (
+                    owner_id, asset_id, video_id, asset.sha256):
+                raise conflict()
+        else:
+            connection.execute(originals.insert().values(owner_id=owner_id, asset_id=asset_id,
+                video_id=video_id, sha256=asset.sha256, authorized_us=time_us(utc_now())))
+    return {"asset_id": asset_id, "video_id": video_id}
+
+
+def original_for(repository, owner_id, draft):
+    if not owner_id:
+        raise StoreError("publishing_owner_required", "Sign in as the publishing owner.", 403)
+    match = originals.c.asset_id == draft.source_asset_id if draft.source_asset_id else (
+        originals.c.video_id == video_key(draft.url))
+    with repository.engine.connect() as connection:
+        row = connection.execute(sa.select(originals).where(match, originals.c.owner_id == owner_id)).one_or_none()
+    if row is None:
+        raise StoreError("publishing_original_required", "Attach an authorized original before publishing.", 409)
+    if draft.url and video_key(draft.url) != row.video_id:
+        raise conflict()
+    return row
+
+
+def verify_original(connection, binding, source):
+    # Recheck under the submission writer after resolving and hashing the file.
+    if (source.id != binding.asset_id or source.sha256 != binding.sha256 or
+            connection.execute(sa.select(originals).where(originals.c.asset_id == source.id)).one_or_none() != binding):
+        raise conflict()

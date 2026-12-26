@@ -12,6 +12,22 @@ Set-Clipboard -Value ((aws ssm get-parameter --profile clipr --region ap-south-1
 
 The site serves the React workspace, including the Clips tool and project history. Caddy authenticates the static site, API requests and media downloads. The API listens on the host's loopback interface. The AWS worker uses Groq for transcription and the configured text provider for selection. Only the worker mounts the Codex session directory. [Gateway configuration](Caddyfile) · [Containers](compose.yml)
 
+## Instagram owner connection
+
+Release the owner gateway first and verify that an authenticated, same-origin `POST /api/v1/publishing/session` sets a secure cookie. The Instagram connection is disabled by default. After the owner approves the real connection, provision these values in the existing root-only `/etc/freeclip/owner-session.env` on the API host.
+
+| Setting | Value |
+| --- | --- |
+| `CLIPR_META_APP_ID` | Meta app ID for Freeclip Publishing |
+| `CLIPR_META_CONFIG_ID` | ID of the Instagram-compatible Facebook Login for Business configuration |
+| `CLIPR_META_INSTAGRAM_ACCOUNT_ID` | Graph ID of the intended professional Instagram account |
+| `CLIPR_META_APP_SECRET` | Meta app secret, provisioned privately |
+| `CLIPR_PUBLISHING_CREDENTIAL_KEY` | Persistent Fernet key dedicated to the publishing credential store |
+
+The callback registered with Meta is `https://freeclip.studio/api/v1/publishing/instagram/callback`. Start the connection from the authenticated site with a top-level form `POST /api/v1/publishing/instagram/connect` after issuing the session. Share only the configured professional account. The callback redirects to `/api/v1/publishing/accounts`, which lists the account ID and username. Verify those against the intended account. The API sets a fresh state for each attempt. Keep the code, tokens and callback query out of verification artifacts. [Meta setup](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/get-started)
+
+This configuration enables account connections while publishing stays disabled. If the token expires or Meta removes access, reconnect. `DELETE /api/v1/publishing/instagram/connection` removes the saved credential and returns `manual_revocation_required`. To revoke the remote grant, remove Freeclip under Meta Business settings → Integrations → Connected apps. To disable the connection routes after disconnecting, remove the five settings and recreate the API after checking for active work. [Meta token management](https://developers.facebook.com/documentation/facebook-login/facebook-login-for-business#supported-access-tokens)
+
 ## Source quality and duration
 
 The owner deployment accepts sources up to three hours long. YouTube downloads prefer the highest available resolution up to 1080p within 6 GiB including audio. Each job reserves up to 13 GiB for separate tracks, the merged file and working space. With the current 20 GiB media budget, a second large job may need to wait until the first releases its reservation. Download and validation each have a three-hour timeout. Saved sources retain their original quality.

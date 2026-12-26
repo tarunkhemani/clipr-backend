@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Form, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.owner_session import install_owner_sessions
+from app.api.publishing import install_publishing
 from app.api.uploads import import_slot, offload, receive_upload, upload_body
 from app.api.v1 import artifact_response, install_errors, router as project_router
 from app.core.capabilities import inspect_capabilities
@@ -14,10 +16,12 @@ from app.domain.narration import VOICES
 from app.domain.retry import JobRetryRequest
 from app.media.assets import safe_id
 from app.media.errors import MediaError
+from app.publisher.instagram_login import instagram_from_environment
 from app.domain.drafts import ClipRequest
 from app.storage.asset_service import AssetService
 from app.storage.database import Database
 from app.storage.job_service import JobService, submission_identity
+from app.storage.publishing_accounts import AccountService
 from app.storage.repository import Repository, StoreError
 from app.worker.queue import JobQueue
 from app.storage.resource_service import ResourceService
@@ -25,6 +29,7 @@ from app.worker.workflows import creation_status
 from voice_generator import get_voices_list
 
 settings = get_settings()
+instagram, publishing_key = instagram_from_environment()
 DOWNLOADS_DIR = str(settings.directory("downloads"))
 CLIPS_DIR = str(settings.directory("clips"))
 SHORTS_DIR = str(settings.directory("shorts"))
@@ -36,6 +41,7 @@ async def lifespan(application: FastAPI):
     configure_logging()
     initialized, database = True, None
     application.state.repository = None
+    application.state.publishing_accounts = None
     try:
         initialize_storage(settings)
     except OSError:
@@ -52,9 +58,13 @@ async def lifespan(application: FastAPI):
         except Exception as error:
             log_event("storage_startup_failed", cause=type(error).__name__, outcome="failed")
     application.state.capabilities["projects"] = {"available": application.state.repository is not None, "schema_version": 1}
+    if instagram is not None and application.state.repository is not None:
+        application.state.publishing_accounts = AccountService(application.state.repository, {"instagram": instagram},
+                                                               key=publishing_key)
     try:
         yield
     finally:
+        application.state.publishing_accounts = None
         application.state.repository = None
         if database is not None:
             database.close()
@@ -63,6 +73,11 @@ async def lifespan(application: FastAPI):
 app = FastAPI(title="Clipr API", version="2.0.0", lifespan=lifespan)
 app.include_router(project_router)
 install_errors(app)
+owner_access = install_owner_sessions(app)
+if instagram is not None:
+    if owner_access is None:
+        raise ValueError("Instagram connection requires an authenticated HTTPS owner gateway")
+    install_publishing(app, None, owner_access, connections_only=True)
 app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
                    allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 

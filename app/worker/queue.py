@@ -18,6 +18,7 @@ from app.providers.retry import automatic, delay_us
 from app.storage import tables as t
 from app.storage.asset_service import AssetService
 from app.storage.admission_service import AdmissionService
+from app.storage.publishing_service import capture_batch
 from app.storage.repository import StoreError
 from app.storage.retention_service import assert_output_current
 from app.storage.resource_service import ResourceService, current_execution, storage_transaction
@@ -98,6 +99,9 @@ class JobQueue:
             ).values(completed_us=completed, expires_us=completed + windows.c.window_seconds * 1_000_000))
             if published and connection.scalar(sa.select(windows.c.mode).where(windows.c.job_id == job.id)):
                 self._link_outputs(connection, job)
+        if (job.kind == "clip_extraction" and job.state in {"completed", "partial"}
+                and self.repository.database.publishing_ready):
+            capture_batch(connection, job)
         return job
 
     @staticmethod

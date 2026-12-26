@@ -505,7 +505,7 @@ def test_upgrade_from_0003_preserves_assets_and_projects(environment, media):
     database.upgrade()
     assert prior.get_asset(source.id) == source and prior.get_project(project.id) == project
     with database.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0012"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0019"
     database.close()
 
 

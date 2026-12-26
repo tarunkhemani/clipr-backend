@@ -4,6 +4,7 @@
 
 freeclip.studio {
 	route {
+		log_skip /api/v1/publishing/*
 		basic_auth {
 			owner __OWNER_HASH__
 		}
@@ -23,14 +24,22 @@ freeclip.studio {
 			X-Frame-Options DENY
 			Referrer-Policy same-origin
 		}
+		handle /api/v1/publishing/* {
+			reverse_proxy 127.0.0.1:8000 {
+				header_up -Authorization
+				header_up X-Clipr-Owner-Gateway __OWNER_GATEWAY_TOKEN__
+			}
+		}
 		handle /api/v1/* {
 			reverse_proxy 127.0.0.1:8000 {
 				header_up -Authorization
+				header_up -X-Clipr-Owner-Gateway
 			}
 		}
 		handle_path /api/* {
 			reverse_proxy 127.0.0.1:8000 {
 				header_up -Authorization
+				header_up -X-Clipr-Owner-Gateway
 			}
 		}
 		handle {

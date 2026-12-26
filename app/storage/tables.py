@@ -219,3 +219,141 @@ download_leases = sa.Table("download_leases", metadata,
     sa.Column("asset_id", sa.ForeignKey("assets.id"), nullable=False),
     sa.Column("created_us", sa.BigInteger, nullable=False),
     sa.Column("lease_expires_us", sa.BigInteger, nullable=False))
+
+publishing_intents = sa.Table("publishing_intents", metadata,
+    sa.Column("job_id", sa.ForeignKey("submissions.job_id"), primary_key=True),
+    sa.Column("source_job_id", sa.ForeignKey("jobs.id")),
+    sa.Column("request", sa.JSON, nullable=False),
+    sa.Column("instruction", sa.JSON, nullable=False))
+publishing_batches = sa.Table("publishing_batches", metadata,
+    # A same-job retry gets a new batch only when it commits another render result.
+    sa.Column("id", sa.String(32), primary_key=True),
+    sa.Column("job_id", sa.ForeignKey("publishing_intents.job_id"), nullable=False),
+    sa.Column("ready_us", sa.BigInteger, nullable=False),
+    sa.Column("expanded_us", sa.BigInteger),
+    sa.Column("result_state", sa.String(16), nullable=False),
+    sa.Column("failed_clip_numbers", sa.JSON, nullable=False),
+    sa.Column("holds", sa.JSON, nullable=False))
+sa.Index("publishing_pending_batches", publishing_batches.c.ready_us, publishing_batches.c.id,
+         sqlite_where=publishing_batches.c.expanded_us.is_(None))
+publishing_files = sa.Table("publishing_files", metadata,
+    sa.Column("batch_id", sa.ForeignKey("publishing_batches.id"), primary_key=True),
+    sa.Column("asset_id", sa.ForeignKey("assets.id"), primary_key=True),
+    sa.Column("position", sa.Integer, nullable=False),
+    sa.Column("clip_number", sa.Integer, nullable=False),
+    sa.Column("sha256", sa.String(64), nullable=False),
+    sa.Column("size_bytes", sa.BigInteger, nullable=False),
+    sa.Column("is_draft", sa.Boolean, nullable=False),
+    sa.Column("protected_until_us", sa.BigInteger),
+    sa.UniqueConstraint("batch_id", "position"))
+sa.Index("publishing_file_protection", publishing_files.c.protected_until_us, publishing_files.c.asset_id,
+         sqlite_where=publishing_files.c.protected_until_us.is_not(None))
+publishing_deliveries = sa.Table("publishing_deliveries", metadata,
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column("batch_id", sa.String(32), nullable=False),
+    sa.Column("asset_id", sa.String(32), nullable=False),
+    sa.Column("state", sa.String(24), nullable=False),
+    sa.ForeignKeyConstraint(["batch_id", "asset_id"], ["publishing_files.batch_id", "publishing_files.asset_id"]))
+publishing_reservations = sa.Table("publishing_reservations", metadata,
+    sa.Column("delivery_id", sa.ForeignKey("publishing_deliveries.id"), primary_key=True),
+    sa.Column("platform", sa.String(12), nullable=False),
+    sa.Column("account_id", sa.String(128), nullable=False),
+    sa.Column("sha256", sa.String(64), nullable=False),
+    sa.Column("scheduled_us", sa.BigInteger, nullable=False),
+    sa.Column("interval_minutes", sa.Integer, nullable=False),
+    sa.Column("published_us", sa.BigInteger),
+    sa.UniqueConstraint("platform", "account_id", "sha256"),
+    sa.UniqueConstraint("platform", "account_id", "scheduled_us"))
+publishing_attempts = sa.Table("publishing_attempts", metadata,
+    sa.Column("id", sa.String(32), primary_key=True),
+    sa.Column("delivery_id", sa.ForeignKey("publishing_deliveries.id"), nullable=False, index=True),
+    sa.Column("started_us", sa.BigInteger, nullable=False),
+    sa.Column("finished_us", sa.BigInteger),
+    sa.Column("record", sa.JSON, nullable=False))
+
+publishing_media = sa.Table("publishing_media", metadata,
+    sa.Column("id", sa.String(32), primary_key=True),
+    sa.Column("batch_id", sa.String(32), nullable=False),
+    sa.Column("asset_id", sa.String(32), nullable=False),
+    sa.Column("state", sa.String(16), nullable=False),
+    sa.Column("claim_id", sa.String(32)),
+    sa.Column("process_after_us", sa.BigInteger, nullable=False),
+    sa.Column("retain_until_us", sa.BigInteger),
+    sa.Column("error_code", sa.String(40)),
+    sa.ForeignKeyConstraint(["batch_id", "asset_id"], ["publishing_files.batch_id", "publishing_files.asset_id"]),
+    sa.UniqueConstraint("batch_id", "asset_id"))
+
+publishing_transfers = sa.Table("publishing_transfers", metadata,
+    sa.Column("id", sa.String(32), primary_key=True),
+    sa.Column("media_id", sa.ForeignKey("publishing_media.id"), nullable=False, index=True),
+    sa.Column("delivery_id", sa.ForeignKey("publishing_deliveries.id"), nullable=False),
+    sa.Column("expires_us", sa.BigInteger, nullable=False))
+
+publishing_control = sa.Table("publishing_control", metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("paused", sa.Boolean, nullable=False))
+publishing_dispatch = sa.Table("publishing_dispatch", metadata,
+    sa.Column("delivery_id", sa.ForeignKey("publishing_deliveries.id"), primary_key=True),
+    sa.Column("claim_id", sa.ForeignKey("publishing_attempts.id"), unique=True),
+    sa.Column("worker_id", sa.String(32)),
+    sa.Column("lease_expires_us", sa.BigInteger),
+    sa.Column("operation_id", sa.String(32)),
+    sa.Column("provider_operation_id", sa.String(128)),
+    sa.Column("post_id", sa.String(128)),
+    sa.Column("next_attempt_us", sa.BigInteger),
+    sa.Column("retries", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("polls", sa.Integer, nullable=False, server_default="0"),
+    sa.Column("error_code", sa.String(48)))
+
+publishing_logins = sa.Table("publishing_logins", metadata,
+    sa.Column("platform", sa.String(16), primary_key=True),
+    sa.Column("state_hash", sa.String(64), nullable=False),
+    sa.Column("session_hash", sa.String(64), nullable=False),
+    sa.Column("redirect_uri", sa.Text, nullable=False),
+    sa.Column("expires_us", sa.BigInteger, nullable=False),
+    sa.Column("claimed", sa.Boolean, nullable=False))
+
+publishing_accounts = sa.Table("publishing_accounts", metadata,
+    sa.Column("platform", sa.String(16), primary_key=True),
+    sa.Column("owner_id", sa.String(64), nullable=False),
+    sa.Column("account_id", sa.String(128), nullable=False),
+    sa.Column("display_name", sa.String(200), nullable=False),
+    sa.Column("credentials", sa.LargeBinary, nullable=False),
+    sa.Column("version", sa.String(32), nullable=False))
+
+publishing_originals = sa.Table("publishing_originals", metadata,
+    sa.Column("asset_id", sa.ForeignKey("assets.id"), primary_key=True),
+    sa.Column("owner_id", sa.String(64), nullable=False),
+    sa.Column("video_id", sa.String(11), unique=True),
+    sa.Column("sha256", sa.String(64), nullable=False),
+    sa.Column("authorized_us", sa.BigInteger, nullable=False))
+
+publishing_metadata = sa.Table("publishing_metadata", metadata,
+    sa.Column("delivery_id", sa.String(64), sa.ForeignKey("publishing_deliveries.id"), primary_key=True),
+    sa.Column("approved_us", sa.BigInteger, nullable=False),
+    sa.Column("record", sa.JSON, nullable=False))
+
+publishing_edits = sa.Table("publishing_edits", metadata,
+    sa.Column("id", sa.Integer, primary_key=True),
+    sa.Column("delivery_id", sa.ForeignKey("publishing_metadata.delivery_id"), nullable=False),
+    sa.Column("approved_us", sa.BigInteger, nullable=False),
+    sa.Column("record", sa.JSON, nullable=False))
+sa.Index("publishing_edit_history", publishing_edits.c.delivery_id, publishing_edits.c.id)
+
+publishing_uploads = sa.Table("publishing_uploads", metadata,
+    sa.Column("delivery_id", sa.String(64), sa.ForeignKey("publishing_metadata.delivery_id"), primary_key=True),
+    sa.Column("session", sa.LargeBinary),
+    sa.Column("video_id", sa.String(128)),
+    sa.Column("ready", sa.Boolean, nullable=False, server_default=sa.false()))
+
+publishing_reels = sa.Table("publishing_reels", metadata,
+    sa.Column("id", sa.String(32), primary_key=True),
+    sa.Column("delivery_id", sa.String(64), sa.ForeignKey("publishing_metadata.delivery_id"), nullable=False),
+    sa.Column("created_us", sa.BigInteger, nullable=False),
+    sa.Column("container_id", sa.String(128), unique=True),
+    sa.Column("ready_us", sa.BigInteger),
+    sa.Column("retired", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("media_id", sa.String(128), unique=True),
+    sa.Column("permalink", sa.String(256)))
+sa.Index("one_active_reel", publishing_reels.c.delivery_id, unique=True,
+         sqlite_where=publishing_reels.c.retired.is_(False))

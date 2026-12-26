@@ -24,6 +24,7 @@ from app.media.probe import MediaStream, binary, probe_media, validate_image
 from app.media.process import run_process
 from app.media.render import render_media
 from app.media.speech_audio import measured_audio_origin
+from app.media.versions import reel_export_enabled
 
 LEGACY_EXPORT_VERSION = "ass-original-export-v4"
 EXPORT_VERSION = "ass-original-export-v5"
@@ -79,8 +80,8 @@ def validate_export(path, media, spec, has_audio, clip_rate=NORMAL_RATE):
     if has_audio:
         if not audio or (audio.codec, audio.sample_rate, audio.channels) != ("aac", spec.sample_rate, spec.channels):
             raise fail("export_audio_format", "Encoded audio does not match the export format.")
-        # AAC priming is represented by MP4 edit lists; ffprobe's logical stream
-        # duration is checked separately from raw decoder padding (<=1023 samples).
+        # Ordinary MP4s use edit lists for AAC priming. Check logical stream
+        # duration separately from raw decoder padding (<=1023 samples).
         if audio.start_us != 0 or audio.duration_us is None or abs(audio.duration_us - Fraction(clock.sample_count * 1_000_000, spec.sample_rate)) > 2:
             raise fail("export_audio_timing", "Encoded audio does not cover the intended timeline.")
     elif audio is not None:
@@ -283,8 +284,16 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
         options = ["-copyts", *args, "-filter_complex_script", str(graph), "-map", f"[{visual}]",
                    "-c:v", "libx264", "-preset", spec.preset, "-crf", str(spec.crf), "-pix_fmt", spec.pixel_format,
                    "-fps_mode:v", "passthrough", "-enc_time_base:v", f"1/{rate.numerator}", "-video_track_timescale", str(rate.numerator)]
+        reel = reel_export_enabled.get()
+        if reel:
+            # No B-frame reordering or negative AAC priming packet. Both tracks must
+            # still pass the exact frame and sample checks without MP4 edit lists.
+            options += ["-bf", "0", "-flags:v", "+cgop", "-maxrate:v", "16M", "-bufsize:v", "8M", "-use_editlist", "0"]
         if audio_labels:
-            options += ["-map", "[audio]", "-c:a", "aac", "-ar", str(spec.sample_rate), "-ac", str(spec.channels), "-b:a", "128k"]
+            options += ["-map", "[audio]", "-c:a", "aac", "-ar", str(spec.sample_rate), "-ac", str(spec.channels),
+                        "-b:a", "124k" if reel else "128k"]
+            if reel:
+                options += ["-bsf:a", "noise=drop='lt(pts,0)'"]
         else:
             options += ["-an"]
         options += ["-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart",

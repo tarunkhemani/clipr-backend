@@ -603,7 +603,7 @@ def test_migration_preserves_prior_jobs_revision_hashes_and_recoverable_keys(tmp
         assert JobQueue(repo).usage(job.id).admission is None
         with database.engine.connect() as connection:
             assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0012"
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0019"
     finally:
         database.close()
 

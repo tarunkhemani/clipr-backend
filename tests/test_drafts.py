@@ -253,7 +253,7 @@ def test_upgrade_retains_raw_previous_records_and_adds_draft_history(tmp_path):
         assert immutable_records(prior) == raw
         assert DraftService(prior).get(project.id).project == project
         with database.engine.connect() as connection:
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0012"
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0019"
     finally:
         database.close()
 

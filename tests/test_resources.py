@@ -728,7 +728,7 @@ def test_execution_migration_preserves_existing_job_hashes_and_does_not_invent_u
         assert queue.usage(job.id).execution is None
         with repo.engine.connect() as connection:
             assert connection.execute(sa.select(sa.func.count()).select_from(t.executions)).scalar_one() == 0
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0012"
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0019"
             assert connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
     finally:
         database.close()

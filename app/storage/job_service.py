@@ -1,5 +1,6 @@
 """Validate immutable inputs and enqueue work without running a provider or renderer."""
 from dataclasses import asdict
+from datetime import timedelta
 
 from app.core.settings import get_settings
 from app.domain.base import new_id
@@ -10,11 +11,14 @@ from app.domain.drafts import ClipPreferences, DEFAULT_CLIP_AUDIENCE, ProjectCre
 from app.domain.hashing import digest
 from app.domain.narration import VOICES
 from app.domain.preview import PreviewRequest
+from app.domain.publishing import PublishingDestination, PublishingInstruction, SimulationBinding
 from app.domain.records import JobRequest, ProjectCreate
 from app.domain.timeline import EditSnapshot, ProjectSettings, ScriptWord
 from app.media.youtube import canonical_youtube_url
 from app.storage.asset_service import AssetService, sha256_file
 from app.storage.preview_service import PreviewService
+from app.storage.publishing_originals import conflict, original_for, verify_original
+from app.storage.publishing_service import authorized_accounts, save_intent
 from app.storage.repository import StoreError
 from app.worker.contracts import WorkPlan
 from app.worker.queue import JobQueue
@@ -34,9 +38,13 @@ def submission_identity(client_id="local", key=None):
 
 
 class JobService:
-    def __init__(self, repository, *, settings=None):
+    def __init__(self, repository, *, settings=None, publishing_owner=None, publishing_approval=None,
+                 publishing_simulation=False):
+        self.publishing_simulation = publishing_simulation
         self.repository, self.settings = repository, settings or get_settings()
         self.queue = JobQueue(repository, settings=self.settings)
+        self.publishing_approval = publishing_approval
+        self.publishing_owner = publishing_owner
 
     def submit(self, request):
         request = JobRequest.model_validate(request.model_dump(mode="json"))
@@ -101,6 +109,14 @@ class JobService:
                 current_revision=workspace.project.current_revision)
         draft = workspace.draft
         automatic_file = request.file_mode == "automatic"
+        binding = None
+        if request.publishing and request.publishing.enabled:
+            if draft.kind != "clips" or (draft.source_asset_id and not automatic_file):
+                raise StoreError("publishing_requires_final_clips", "Publishing requires automatic clip creation.")
+            binding = original_for(self.repository, self.publishing_owner, draft)
+            # Resolve even a link-only draft as a local file. No URL reaches the worker.
+            draft = draft.model_copy(update={"source_asset_id": binding.asset_id, "url": "", "file_mode": "automatic"})
+            automatic_file = True
         if automatic_file and (draft.kind != "clips" or not draft.source_asset_id):
             raise StoreError("clip_file_required", "Choose a source video before finding clips from a file.")
         if draft.kind == "clips":
@@ -168,14 +184,39 @@ class JobService:
                     retained_analysis = None
                 if retry_render and not new_style and results["selection"].data.get("selection_input_hash"):
                     retained_selection_job_id = prior_job.id
+        publishing_intent = None
+        if binding is not None:
+            if retained_source and retained_source.id != binding.asset_id:
+                raise conflict()
+            # Connecting an account is separate from consenting to a batch.
+            accounts = self.publishing_approval(workspace, request) if self.publishing_approval else ()
+            consent = request.publishing.simulation
+            simulation = None
+            if consent:
+                if not self.publishing_simulation:
+                    raise StoreError("publishing_unavailable", "Publishing simulation is disabled.", 403)
+                now = self.queue.clock()
+                first = consent.start_at or now
+                gap = timedelta(minutes=consent.interval_minutes)
+                if first < now or first >= now + timedelta(days=1) - gap * ((draft.max_clips or 5) - 1):
+                    raise StoreError("publishing_window", "Choose future slots within the 24-hour media window.", 409)
+                simulation = SimulationBinding(owner_id=self.publishing_owner, original_id=binding.asset_id, consent=consent)
+                accounts = request.publishing.destinations
+            instruction = PublishingInstruction(enabled=True, source_eligible=True, simulation=simulation,
+                start_at=consent.start_at if consent else None, interval_minutes=consent.interval_minutes if consent else 60,
+                destinations=tuple(
+                PublishingDestination(account=account, authorized=account in accounts)
+                for account in request.publishing.destinations))
+            publishing_intent = request, instruction, binding
         return self.submit_creation(workflow, parameters, client_id=client_id, idempotency_key=key,
             project_id=project_id, expected_revision=request.expected_revision, saved_request_hash=request_hash,
             automatic_file=automatic_file, retained_source=retained_source, retained_analysis=retained_analysis,
-            retained_selection_job_id=retained_selection_job_id)
+            retained_selection_job_id=retained_selection_job_id, publishing_intent=publishing_intent)
 
     def submit_creation(self, workflow, parameters, *, client_id="local", idempotency_key=None, upload=None,
                         project_id=None, expected_revision=None, saved_request_hash=None, retained_source=None, retained_analysis=None,
-                        retained_selection_job_id=None, arcade_split=False, check_visitor_limit=None, automatic_file=False):
+                        retained_selection_job_id=None, arcade_split=False, check_visitor_limit=None, automatic_file=False,
+                        publishing_intent=None):
         # These adapters preserve the existing three creation forms. Their
         # generated decisions remain checkpoints until the project editor lands.
         parameters = dict(parameters)
@@ -354,6 +395,11 @@ class JobService:
                     plan_parameters["dialogue_options"] = (
                         options if style_selection or single_pass or selector in SOURCE_SCAN_VERSIONS
                         else DialogueOptions()).model_dump(mode="json")
+                # A saved selection can be reused without inheriting its publishing settings.
+                plan_parameters.pop("publishing_export", None)
+                if publishing_intent and any(a.platform == "instagram" for a in authorized_accounts(publishing_intent[1])):
+                    from app.media.versions import REEL_EXPORT
+                    plan_parameters["publishing_export"] = REEL_EXPORT
                 if not project_id:
                     project = self.repository.create_project(ProjectCreate(name=name, kind=kind), connection=connection)
                 script_text = parameters.get("script", "").split()
@@ -367,8 +413,13 @@ class JobService:
                     snapshot = previous.model_copy(update={"asset_ids": snapshot.asset_ids})
                 revision = self.repository.save(project.id, project.current_revision, snapshot, connection=connection)
                 request = JobRequest(project_id=project.id, revision=revision.revision, kind=workflow, idempotency_key=key, client_id=client_id)
-                return self.queue.submit(request, WorkPlan(workflow=workflow, parameters=plan_parameters, versions=versions, stages=stages),
+                job = self.queue.submit(request, WorkPlan(workflow=workflow, parameters=plan_parameters, versions=versions, stages=stages),
                     request_hash=request_hash, scope=scope, estimate=estimate, connection=connection, admission_checked=True)
+                if publishing_intent:
+                    creation, instruction, binding = publishing_intent
+                    verify_original(connection, binding, source)
+                    save_intent(connection, job.id, creation, instruction)
+                return job
         except BaseException:
             if published is not None:
                 assets.discard_unregistered_import(prepared)

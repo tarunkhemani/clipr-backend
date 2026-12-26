@@ -1268,7 +1268,7 @@ def test_upgrade_from_cache_schema_preserves_records_and_cache_fingerprints(tmp_
     assert database.retention_ready and digest(repo.get_asset(asset.id)) == before
     assert CacheService(repo).find("creation", digest("previous-cache")).id == asset.id
     with database.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0012"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0019"
         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
         with pytest.raises(sa.exc.IntegrityError, match="immutable"):
             connection.execute(t.assets.update().where(t.assets.c.id == asset.id).values(record={}))

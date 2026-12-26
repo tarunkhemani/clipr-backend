@@ -281,5 +281,5 @@ def test_upgrade_from_0005_preserves_old_rows(environment):
     database.upgrade()
     assert repo.get_project(project.id) == project
     with repo.engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "0012"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar() == "0019"
     database.close()

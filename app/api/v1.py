@@ -74,6 +74,7 @@ Offset = Annotated[int, Query(ge=0)]
 
 
 class VersionedCapabilities(Versioned):
+    publishing_simulation: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     projects: bool
     project_drafts: bool = False
     style_clips: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
@@ -136,6 +137,7 @@ def capabilities(request: Request):
     worker = JobQueue(request.app.state.repository).status() if ready else {"running": False}
     return VersionedCapabilities(projects=ready, project_drafts=ready, asset_upload=ready, url_import=ready, analysis_proxies=ready, normalized_transcription=ready, chunked_transcription=ready, script_alignment=ready, preview_render=ready,
         style_clips=ready and settings.style_clips_enabled,
+        publishing_simulation=ready and getattr(request.app.state, "publishing_simulation", False),
         durable_jobs=ready, idempotent_submissions=ready, usage_reporting=ready, execution_limits=ready, export_render=ready, worker_running=worker["running"], job_cancellation=ready, job_retry=ready,
         worker_retention=ready and settings.retention_enabled, file_expiry=ready, download_protection=ready,
         max_import_bytes=settings.import_max_bytes, max_youtube_bytes=settings.youtube_max_bytes,
@@ -177,8 +179,17 @@ def save_project_draft(project_id: Id, body: DraftSave, repo: Repo):
 
 @router.post("/projects/{project_id}/creations", response_model=Job, status_code=202, tags=["jobs"],
              description="Submit the saved creation draft. The job captures an immutable revision and uses a project-scoped recovery key.")
-def submit_project_creation(project_id: Id, body: ProjectCreationRequest, repo: Repo):
-    return JobService(repo).submit_saved_creation(project_id, body)
+def submit_project_creation(project_id: Id, body: ProjectCreationRequest, repo: Repo, request: Request):
+    owner = None
+    if body.publishing and body.publishing.enabled:
+        access = getattr(request.app.state, "publishing_access", None)
+        if access is None:
+            raise StoreError("publishing_unavailable", "Publishing is not enabled on this server.", 403)
+        owner = access.owner(request).owner_id
+    simulate = getattr(request.app.state, "publishing_simulation", False)
+    if body.publishing and body.publishing.simulation and not simulate:
+        raise StoreError("publishing_unavailable", "This server does not run the publishing simulation.", 403)
+    return JobService(repo, publishing_owner=owner, publishing_simulation=simulate).submit_saved_creation(project_id, body)
 
 
 @router.patch("/projects/{project_id}", response_model=Project, tags=["projects"])

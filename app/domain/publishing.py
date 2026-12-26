@@ -1,0 +1,246 @@
+"""Plan clip deliveries from validated render results and an account queue snapshot."""
+
+from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, Literal
+
+from pydantic import AwareDatetime, ConfigDict, Field, StrictBool, StringConstraints, model_validator
+
+from app.domain.base import Contract, Digest, Id, PositiveInt, unique
+from app.domain.hashing import digest
+from app.domain.publishing_metadata import ApprovedMetadata
+
+
+class PublishingAccount(Contract):
+    model_config = ConfigDict(frozen=True)
+
+    platform: Literal["youtube", "instagram"]
+    account_id: Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^\S+$")]
+
+
+class SimulationConsent(Contract):
+    rights_confirmed: StrictBool
+    confirmed: StrictBool
+    reels_public: StrictBool
+    review_first: StrictBool
+    start_at: AwareDatetime | None = None
+    interval_minutes: int = Field(strict=True, ge=1, le=1440)
+    metadata: ApprovedMetadata
+
+    def for_platform(self, platform):
+        if platform == "instagram":
+            return self.metadata.model_copy(update={"visibility": "public"})
+        return self.metadata
+
+
+class PublishingRequest(Contract):
+    enabled: StrictBool = False
+    destinations: tuple[PublishingAccount, ...] = Field(default=(), max_length=2)
+    simulation: SimulationConsent | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def distinct_platforms(self):
+        unique((account.platform for account in self.destinations), "publishing platforms")
+        if self.enabled and not self.destinations:
+            raise ValueError("Choose a destination before enabling publishing")
+        if self.simulation:
+            consent = self.simulation
+            if not self.enabled or not consent.rights_confirmed or not consent.confirmed:
+                raise ValueError("Confirm publishing rights and this batch")
+            if consent.reels_public != any(a.platform == "instagram" for a in self.destinations):
+                raise ValueError("Confirm public Reel visibility for Instagram")
+        return self
+
+
+class PublishingDestination(Contract):
+    account: PublishingAccount
+    # The caller has verified the owner's posting consent and destination requirements.
+    authorized: StrictBool = False
+
+
+class SimulationBinding(Contract):
+    owner_id: str
+    original_id: Id
+    consent: SimulationConsent
+
+
+class PublishingInstruction(Contract):
+    simulation: SimulationBinding | None = Field(default=None, exclude_if=lambda value: value is None)
+    enabled: StrictBool = False
+    source_eligible: StrictBool = False
+    review_first: StrictBool = False
+    destinations: tuple[PublishingDestination, ...] = ()
+    start_at: AwareDatetime | None = None
+    interval_minutes: PositiveInt = 60
+
+    @model_validator(mode="after")
+    def distinct_destinations(self):
+        unique((destination.account for destination in self.destinations), "publishing destinations")
+        return self
+
+
+class FinalClip(Contract):
+    clip_number: PositiveInt
+    asset_id: Id
+    sha256: Digest
+    is_draft: StrictBool = False
+
+
+class FinishedClips(Contract):
+    state: Literal["queued", "running", "completed", "partial", "failed", "cancelled"]
+    clips: tuple[FinalClip, ...] = ()  # In final results order.
+    failed_clip_numbers: tuple[PositiveInt | None, ...] = ()
+
+
+class PlannedDelivery(Contract):
+    id: Digest
+    account: PublishingAccount
+    clip: FinalClip
+    scheduled_at: AwareDatetime
+    interval_minutes: PositiveInt
+
+
+class AccountReservation(Contract):
+    delivery: PlannedDelivery
+    published_at: AwareDatetime | None = None
+
+
+class PublishingHold(Contract):
+    reason: Literal[
+        "publishing_disabled", "job_not_publishable", "no_final_clips", "source_ineligible",
+        "batch_needs_review", "no_destinations", "destination_not_authorized", "render_failed",
+        "draft_needs_review", "already_reserved", "duplicate_file", "invalid_final_clip", "staging_hold_expired",
+    ]
+    clip_number: PositiveInt | None = None
+    account: PublishingAccount | None = None
+
+
+class PublishingPlan(Contract):
+    deliveries: tuple[PlannedDelivery, ...] = ()
+    holds: tuple[PublishingHold, ...] = ()
+
+
+def _clock_utc(clock: Callable[[], datetime]) -> datetime:
+    now = clock()
+    if now.utcoffset() is None:
+        raise ValueError("The publishing clock must return a timezone-aware time")
+    return now.astimezone(timezone.utc)
+
+
+def _after_reservation(reservation: AccountReservation, interval_minutes: int) -> datetime:
+    anchor = reservation.published_at or reservation.delivery.scheduled_at
+    gap = timedelta(minutes=max(interval_minutes, reservation.delivery.interval_minutes))
+    return anchor.astimezone(timezone.utc) + gap
+
+
+def plan_publication(
+    instruction: PublishingInstruction,
+    outputs: FinishedClips,
+    reservations: Sequence[AccountReservation],
+    *,
+    clock: Callable[[], datetime],
+) -> PublishingPlan:
+    """Propose new slots from the current queue, after applying any reschedule.
+
+    The caller must read the snapshot and save the resulting slots atomically.
+    """
+    if not instruction.enabled:
+        return PublishingPlan(holds=(PublishingHold(reason="publishing_disabled"),))
+
+    holds = [PublishingHold(reason="render_failed", clip_number=number) for number in outputs.failed_clip_numbers]
+    if outputs.state not in {"completed", "partial"}:
+        return PublishingPlan(holds=(*holds, PublishingHold(reason="job_not_publishable")))
+    if not outputs.clips:
+        return PublishingPlan(holds=(*holds, PublishingHold(reason="no_final_clips")))
+    if not instruction.source_eligible:
+        return PublishingPlan(holds=(*holds, PublishingHold(reason="source_ineligible")))
+    if instruction.review_first:
+        return PublishingPlan(holds=(*holds, PublishingHold(reason="batch_needs_review")))
+    if not instruction.destinations:
+        return PublishingPlan(holds=(*holds, PublishingHold(reason="no_destinations")))
+
+    accounts = []
+    for destination in instruction.destinations:
+        if destination.authorized:
+            accounts.append(destination.account)
+        else:
+            holds.append(PublishingHold(reason="destination_not_authorized", account=destination.account))
+    if not accounts:
+        return PublishingPlan(holds=tuple(holds))
+
+    due_at = _clock_utc(clock)
+    if instruction.start_at is not None:
+        due_at = max(due_at, instruction.start_at.astimezone(timezone.utc))
+    reserved_files = set()
+    for reservation in reservations:
+        delivery = reservation.delivery
+        if delivery.account in accounts:
+            reserved_files.add((delivery.account, delivery.clip.sha256))
+            due_at = max(due_at, _after_reservation(reservation, instruction.interval_minutes))
+
+    seen_files = set()
+    deliveries = []
+    interval = timedelta(minutes=instruction.interval_minutes)
+    for clip in outputs.clips:
+        if clip.is_draft:
+            holds.append(PublishingHold(reason="draft_needs_review", clip_number=clip.clip_number))
+            continue
+        if clip.sha256 in seen_files:
+            holds.append(PublishingHold(reason="duplicate_file", clip_number=clip.clip_number))
+            continue
+        seen_files.add(clip.sha256)
+
+        slot = []
+        for account in accounts:
+            if (account, clip.sha256) in reserved_files:
+                holds.append(PublishingHold(reason="already_reserved", clip_number=clip.clip_number, account=account))
+                continue
+            # A saved retry can copy identical bytes into a new asset record.
+            delivery_id = digest(["publishing-delivery-v1", account.platform, account.account_id, clip.sha256])
+            slot.append(PlannedDelivery(id=delivery_id, account=account, clip=clip, scheduled_at=due_at,
+                                        interval_minutes=instruction.interval_minutes))
+        if slot:
+            deliveries.extend(slot)
+            due_at += interval
+    return PublishingPlan(deliveries=tuple(deliveries), holds=tuple(holds))
+
+
+def reschedule_account(
+    account: PublishingAccount,
+    reservations: Sequence[AccountReservation],
+    *,
+    clock: Callable[[], datetime],
+    occupied: frozenset[datetime] = frozenset(),
+    requested: tuple[str, datetime] | None = None,
+) -> tuple[PlannedDelivery, ...]:
+    """Space one account's pending deliveries after downtime or a late publication."""
+    now = _clock_utc(clock)
+    pending, published = [], []
+    for reservation in reservations:
+        if reservation.delivery.account != account:
+            continue
+        if reservation.published_at is None:
+            pending.append(reservation.delivery)
+        else:
+            published.append(reservation)
+
+    previous = max(published, key=lambda record: record.published_at.astimezone(timezone.utc), default=None)
+    rescheduled = []
+    before_target = requested is not None
+    for delivery in sorted(pending, key=lambda item: item.scheduled_at.astimezone(timezone.utc)):
+        if before_target and delivery.id != requested[0]:
+            previous = AccountReservation(delivery=delivery)
+            continue
+        before_target = False
+        target = requested[1] if requested and requested[0] == delivery.id else delivery.scheduled_at
+        due_at = max(now, target.astimezone(timezone.utc))
+        if previous is not None:
+            due_at = max(due_at, _after_reservation(previous, delivery.interval_minutes))
+        # Cancelled and failed slots still identify their original files in the
+        # journal. Use the next free instant without adding another full gap.
+        while due_at in occupied:
+            due_at += timedelta(microseconds=1)
+        delivery = delivery.model_copy(update={"scheduled_at": due_at})
+        rescheduled.append(delivery)
+        previous = AccountReservation(delivery=delivery)
+    return tuple(rescheduled)

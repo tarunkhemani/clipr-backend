@@ -1,6 +1,9 @@
 """Render the personal workspace configuration from encrypted parameters."""
+from base64 import urlsafe_b64encode
 import os
 from pathlib import Path
+import re
+import secrets
 import subprocess
 
 import boto3
@@ -41,8 +44,20 @@ def main():
     password = parameter("site-password")
     hashed = subprocess.run(["htpasswd", "-niBC", "12", "owner"], input=password + "\n",
                             text=True, capture_output=True, check=True).stdout.strip().split(":", 1)[1]
+    session_env = directory / "owner-session.env"
+    if not session_env.exists():
+        write(session_env, "\n".join([
+            "CLIPR_OWNER_ORIGIN=https://freeclip.studio",
+            "CLIPR_OWNER_GATEWAY_TOKEN=" + secrets.token_urlsafe(32),
+            "CLIPR_OWNER_SESSION_KEY=" + urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii"), "",
+        ]))
+    session_settings = dict(line.split("=", 1) for line in session_env.read_text(encoding="utf-8").splitlines())
+    gateway_token = session_settings.get("CLIPR_OWNER_GATEWAY_TOKEN", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", gateway_token):
+        raise ValueError("Invalid owner gateway token in owner-session.env")
     template = Path(__file__).with_name("Caddyfile").read_text(encoding="utf-8")
-    write(gateway / "Caddyfile", template.replace("__OWNER_HASH__", hashed))
+    write(gateway / "Caddyfile", template.replace("__OWNER_HASH__", hashed)
+          .replace("__OWNER_GATEWAY_TOKEN__", gateway_token))
     write(directory / "workspace.env", "\n".join([
         "CLIPR_DATA_DIR=/data", *text_config, "CLIPR_PROVIDER_RETRY_TIMEOUT_SECONDS=600",
         "CLIPR_SINGLE_PASS_CLIPS=true",

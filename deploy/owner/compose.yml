@@ -11,6 +11,9 @@ x-workspace: &workspace
 services:
   api:
     <<: *workspace
+    env_file:
+      - /etc/freeclip/workspace.env
+      - /etc/freeclip/owner-session.env
     command: [python, -B, -m, uvicorn, "main:app", --host, 0.0.0.0, --port, "8000", --no-access-log]
     ports: ["127.0.0.1:8000:8000"]
     volumes: ["/var/lib/freeclip/media:/data"]
@@ -23,6 +26,15 @@ services:
       - /var/lib/freeclip/media:/data
       - /var/lib/freeclip/worker-codex:/home/clipr/.codex
       - /var/lib/freeclip/youtube:/run/freeclip-youtube:ro
+  publisher:
+    profiles: [publishing-sim]
+    image: freeclip-owner:${BACKEND_REV:?Set BACKEND_REV}
+    init: true
+    command: [python, -B, publisher.py, --simulation-dir, /data]
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["publishing-simulation:/data"]
   gateway:
     image: caddy:2-alpine
     restart: unless-stopped
@@ -37,3 +49,5 @@ services:
       - /var/lib/freeclip/caddy-config:/config
     logging:
       options: {max-size: 10m, max-file: "3"}
+volumes:
+  publishing-simulation:

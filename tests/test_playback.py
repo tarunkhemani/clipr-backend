@@ -181,7 +181,7 @@ def test_captured_preview_survives_project_edits_database_restart_and_never_rere
         assert reopened.read(job.id, output, job.revision) == prepared
         assert reopened.prepare(job.id, output, job.revision) == prepared
         with other.engine.connect() as connection:
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0012"
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0019"
             assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     finally:
         other.close()
