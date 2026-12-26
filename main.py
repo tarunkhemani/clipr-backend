@@ -73,7 +73,7 @@ async def lifespan(application: FastAPI):
 app = FastAPI(title="Clipr API", version="2.0.0", lifespan=lifespan)
 app.include_router(project_router)
 install_errors(app)
-owner_access = install_owner_sessions(app)
+owner_access = install_owner_sessions(app, instagram_enabled=instagram is not None)
 if instagram is not None:
     if owner_access is None:
         raise ValueError("Instagram connection requires an authenticated HTTPS owner gateway")

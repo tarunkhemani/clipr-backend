@@ -37,7 +37,9 @@ class PrivateCallback:
 
         async def private_send(message):
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message).update(PRIVATE)
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = PRIVATE["Cache-Control"]
+                headers.setdefault("Referrer-Policy", PRIVATE["Referrer-Policy"])
             await send(message)
 
         await self.app(scope, receive, private_send)

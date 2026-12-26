@@ -10,6 +10,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Request, Response
 from starlette.datastructures import Headers
 
+from app.api.instagram_setup import setup_page
 from app.api.publishing import PREFIX, PRIVATE, PublishingAccess
 from app.storage.publishing_accounts import OwnerSession, denied
 
@@ -70,8 +71,13 @@ class OwnerSessions:
                                 secure=True, httponly=True, samesite="lax")
         return response
 
+    def instagram_setup(self, request: Request):
+        if not self._behind_gateway(request):
+            raise denied()
+        return setup_page()
 
-def install_owner_sessions(app, *, clock=time):
+
+def install_owner_sessions(app, *, clock=time, instagram_enabled=False):
     gateway_token = os.environ.get("CLIPR_OWNER_GATEWAY_TOKEN", "")
     session_key = os.environ.get("CLIPR_OWNER_SESSION_KEY", "")
     origin = os.environ.get("CLIPR_OWNER_ORIGIN", "")
@@ -80,4 +86,7 @@ def install_owner_sessions(app, *, clock=time):
     sessions = OwnerSessions(origin=origin, gateway_token=gateway_token, session_key=session_key, clock=clock)
     app.add_middleware(OwnerGateway, sessions=sessions)
     app.add_api_route(PREFIX + "/session", sessions.issue, methods=["POST"], include_in_schema=False)
+    if instagram_enabled:
+        app.add_api_route(PREFIX + "/instagram/setup", sessions.instagram_setup, methods=["GET"],
+                          include_in_schema=False)
     return sessions.access

@@ -117,8 +117,22 @@ def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform):
         trust = ssl.create_default_context(cafile=str(ca))
         client = cleanup.enter_context(httpx.Client(base_url=origin, verify=trust, trust_env=False))
         route = PREFIX + "/session"
+        setup = PREFIX + "/instagram/setup"
         assert client.post(route, headers={"Origin": origin, GATEWAY_HEADER: token}).status_code == 401
+        assert client.get(setup, headers={GATEWAY_HEADER: token}).status_code == 401
         client.auth = ("owner", password)
+        page = client.get(setup)
+        if platform == "instagram":
+            assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
+            assert page.headers.get_list("referrer-policy")[-1] == "same-origin"
+            assert "form-action 'self' https://www.facebook.com" in page.headers["content-security-policy"]
+            assert f'action="{PREFIX}/instagram/connect"' in page.text
+            assert "Continue to Meta" in page.text and provider.secret not in page.text
+            if os.environ.get("CLIPR_PLAYWRIGHT_MODULE"):
+                subprocess.run(["node", str(Path(__file__).with_name("instagram_setup_browser.cjs")),
+                                origin, password, setup], check=True, timeout=30)
+        else:
+            assert page.status_code == 404
         assert client.post(route, headers={"Origin": "https://elsewhere.invalid"}).status_code == 403
         assert client.post(route, headers={"Origin": origin, GATEWAY_HEADER: "forged"}).status_code == 204
         assert client.cookies.get(COOKIE)
@@ -135,6 +149,7 @@ def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform):
         callback = client.get(query["redirect_uri"][0], params=params)
         assert callback.status_code == 303 and provider.exchanges == 1
         assert callback.headers["cache-control"] == "no-store"
+        assert callback.headers.get_list("referrer-policy")[-1] == "no-referrer"
         assert client.get(PREFIX + "/accounts").json()[0]["account_id"] == account_id
         assert client.get(query["redirect_uri"][0], params=params).status_code == 403
         if platform == "instagram":
