@@ -14,31 +14,45 @@ main { box-sizing: border-box; width: min(100%, 37rem); margin: 10vh auto 0; pad
 a { color: #90cfc1; }
 h1 { margin: 2rem 0 .75rem; font-size: clamp(1.9rem, 6vw, 2.5rem); letter-spacing: -.04em; }
 p { max-width: 44ch; line-height: 1.6; color: #bccbcd; }
-form { margin-top: 1.75rem; }
 button { font: inherit; font-weight: 650; padding: .7rem 1rem; border: 0; border-radius: .45rem;
-         color: #10211d; background: #90cfc1; cursor: pointer; }
+         color: #10211d; background: #90cfc1; cursor: pointer; margin-top: .5rem; }
 button:disabled { opacity: .55; cursor: default; }
 :focus-visible { outline: 2px solid #f1f5f5; outline-offset: 4px; }
 """
 SCRIPT = f"""
-const form = document.querySelector('form');
-const button = form.querySelector('button');
+const button = document.querySelector('button');
 const status = document.querySelector('[role=status]');
+const link = document.querySelector('#meta-sign-in');
 button.disabled = false;
-form.addEventListener('submit', async event => {{
-    event.preventDefault();
+button.addEventListener('click', async () => {{
     button.disabled = true;
+    link.hidden = true;
     status.textContent = 'Opening Meta…';
     try {{
-        const session = await fetch('{PREFIX}/session', {{method: 'POST', redirect: 'error'}});
+        const options = {{method: 'POST', redirect: 'error', signal: AbortSignal.timeout(12000)}};
+        const session = await fetch('{PREFIX}/session', options);
         if (session.status !== 204) throw new Error('Owner session unavailable');
-        form.submit();
+        const authorization = await fetch('{PREFIX}/instagram/authorization', options);
+        if (!authorization.ok) throw new Error('Meta sign-in unavailable');
+        const destination = new URL((await authorization.json()).url);
+        if (destination.origin !== 'https://www.facebook.com' || destination.pathname !== '/dialog/oauth') {{
+            throw new Error('Unexpected Meta sign-in URL');
+        }}
+        link.href = destination.href;
+        link.hidden = false;
+        status.textContent = 'If Meta does not open, use the sign-in link below.';
+        window.location.assign(destination.href);
     }} catch {{
-        status.textContent = 'Could not start your owner session. Sign in to Freeclip and try again.';
+        status.textContent = 'Could not open Meta sign-in. Try again.';
+    }} finally {{
         button.disabled = false;
     }}
 }});
-window.addEventListener('pageshow', () => {{ button.disabled = false; status.textContent = ''; }});
+window.addEventListener('pageshow', () => {{
+    button.disabled = false;
+    status.textContent = '';
+    link.hidden = true;
+}});
 """
 
 
@@ -58,14 +72,13 @@ def setup_page():
     <h1>Connect Instagram</h1>
     <p>Continue to Meta to share your Freeclip professional account and grant profile access
        and Reel publishing permission. Sending is disabled during this check.</p>
-    <form action="{PREFIX}/instagram/connect" method="post">
-        <button disabled>Continue to Meta</button>
-    </form>
+    <button type="button" disabled>Continue to Meta</button>
     <p role="status"></p>
+    <a id="meta-sign-in" hidden>Open Meta sign-in</a>
     <noscript>Enable JavaScript to start the secure owner session.</noscript>
 </main>
 <script>{SCRIPT}</script>
 </html>""", headers={**PRIVATE, "Referrer-Policy": "same-origin", "Content-Security-Policy": (
         f"default-src 'none'; script-src {_digest(SCRIPT)}; style-src {_digest(STYLE)}; "
-        "connect-src 'self'; form-action 'self' https://www.facebook.com; "
+        "connect-src 'self'; form-action 'none'; "
         "base-uri 'none'; frame-ancestors 'none'")})

@@ -101,10 +101,18 @@ def install_publishing(app, service, access, *, simulation=False, connections_on
     def redirect_uri(platform):
         return f"{access.origin}{PREFIX}/{platform}/callback"
 
+    def start_authorization(request, platform):
+        session = access.owner(request)
+        return account_service(request).start(session, platform, redirect_uri(platform))
+
+    if connections_only:
+        @router.post("/instagram/authorization")
+        def instagram_authorization(request: Request):
+            return {"url": start_authorization(request, "instagram")}
+
     @router.post("/{platform}/connect")
     def connect(platform: str, request: Request):
-        session = access.owner(request)
-        url = account_service(request).start(session, platform, redirect_uri(platform))
+        url = start_authorization(request, platform)
         return RedirectResponse(url, status_code=303)
 
     @router.get("/{platform}/callback")

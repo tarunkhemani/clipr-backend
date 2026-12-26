@@ -118,16 +118,19 @@ def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform):
         client = cleanup.enter_context(httpx.Client(base_url=origin, verify=trust, trust_env=False))
         route = PREFIX + "/session"
         setup = PREFIX + "/instagram/setup"
+        authorization = PREFIX + "/instagram/authorization"
         assert client.post(route, headers={"Origin": origin, GATEWAY_HEADER: token}).status_code == 401
         assert client.get(setup, headers={GATEWAY_HEADER: token}).status_code == 401
+        assert client.post(authorization, headers={"Origin": origin}).status_code == 401
         client.auth = ("owner", password)
         page = client.get(setup)
         if platform == "instagram":
             assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
             assert page.headers.get_list("referrer-policy")[-1] == "same-origin"
-            assert "form-action 'self' https://www.facebook.com" in page.headers["content-security-policy"]
-            assert f'action="{PREFIX}/instagram/connect"' in page.text
+            assert "form-action 'none'" in page.headers["content-security-policy"]
+            assert authorization in page.text
             assert "Continue to Meta" in page.text and provider.secret not in page.text
+            assert client.post(authorization, headers={"Origin": origin}).status_code == 403
             if os.environ.get("CLIPR_PLAYWRIGHT_MODULE"):
                 subprocess.run(["node", str(Path(__file__).with_name("instagram_setup_browser.cjs")),
                                 origin, password, setup], check=True, timeout=30)
@@ -137,14 +140,22 @@ def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform):
         assert client.post(route, headers={"Origin": origin, GATEWAY_HEADER: "forged"}).status_code == 204
         assert client.cookies.get(COOKIE)
         assert client.post("/api" + route, headers={"Origin": origin, GATEWAY_HEADER: token}).status_code == 403
-        response = client.post(f"{PREFIX}/{platform}/connect", headers={"Origin": origin})
-        assert response.status_code == 303
-        query = parse_qs(urlsplit(response.headers["location"]).query)
-        assert query["redirect_uri"] == [f"{origin}{PREFIX}/{platform}/callback"]
         if platform == "instagram":
-            assert urlsplit(response.headers["location"]).netloc == "www.facebook.com"
+            assert client.post(authorization, headers={"Origin": "https://elsewhere.invalid"}).status_code == 403
+            response = client.post(authorization, headers={"Origin": origin})
+            assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+            provider_url = response.json()["url"]
+            return_url = urlsplit(provider_url)
+            query = parse_qs(return_url.query)
+            assert return_url.netloc == "www.facebook.com"
             assert query["config_id"] == [provider.config_id] and query["response_type"] == ["code"]
-            assert "scope" not in query and provider.secret not in response.headers["location"]
+            assert "scope" not in query and provider.secret not in provider_url
+        else:
+            assert client.post(authorization, headers={"Origin": origin}).status_code == 404
+            response = client.post(f"{PREFIX}/{platform}/connect", headers={"Origin": origin})
+            assert response.status_code == 303
+            query = parse_qs(urlsplit(response.headers["location"]).query)
+        assert query["redirect_uri"] == [f"{origin}{PREFIX}/{platform}/callback"]
         params = {"state": query["state"][0], "code": "private-callback-fixture"}
         callback = client.get(query["redirect_uri"][0], params=params)
         assert callback.status_code == 303 and provider.exchanges == 1
