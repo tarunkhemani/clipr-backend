@@ -8,6 +8,7 @@ from app.storage.publishing_dispatch import ClaimLost
 from app.storage.publishing_staging import TRANSFER_LEASE
 from app.storage.publishing_uploads import PreparationJournal
 from app.storage.resource_service import time_us
+from app.storage.retention_service import from_us
 
 reels = t.publishing_reels
 FETCH_WINDOW = timedelta(minutes=3)
@@ -25,6 +26,13 @@ class ReelJournal(PreparationJournal):
     def creations(self, delivery_id):
         with self.engine.connect() as db:
             return db.scalar(sa.select(sa.func.count()).select_from(reels).where(reels.c.delivery_id == delivery_id))
+
+    def sent_at(self, operation):
+        a = t.publishing_attempts.c
+        with self.engine.connect() as db:
+            return from_us(db.execute(sa.select(a.started_us).where(
+                a.delivery_id == operation.delivery_id, a.record["action"].as_string() == "send",
+                a.record["operation_id"].as_string() == operation.id)).scalar_one_or_none())
 
     def begin(self, operation, object_id):
         """Fence even a crash before create returns. An async fetch outlives the RPC lease."""

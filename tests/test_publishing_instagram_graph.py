@@ -8,7 +8,9 @@ import pytest
 from app.api.publishing import PREFIX
 from app.domain.publishing_delivery import MAX_FAILURES
 from app.domain.records import Provenance
-from app.publisher import instagram_graph, instagram_runtime
+from app.media.probe import binary
+from app.media.process import run_process
+from app.publisher import instagram_graph, instagram_runtime, reel_match
 from app.publisher.instagram import ProviderRefusal, RateLimited
 from app.storage import tables as t
 from app.storage.publishing_dispatch import CLAIM_LEASE
@@ -36,9 +38,12 @@ class FakeGraph:
         self.before_send = None
         self.status = "IN_PROGRESS"
         self.timestamp = None
+        self.recent = []
 
     def __call__(self, method, path, *, token, params):
         assert token.startswith("token-fixture")
+        if method == "GET" and path == f"{ACCOUNT}/media":
+            return {"data": self.recent}
         if method == "GET" and path == f"{ACCOUNT}/content_publishing_limit":
             if self.before_send and self.status == "FINISHED":
                 self.before_send()
@@ -181,6 +186,73 @@ def test_lost_acknowledgement_keeps_account_blocked(repo, scene, error, caplog):
     assert_redacted(repo, caplog)
 
 
+def test_reconcile_lost_receipt_by_transcoded_video(repo, scene, mp4, monkeypatch, caplog):
+    build, clock, graph, client, _ = scene
+    active = build(sending_enabled=True)
+    assert active.prepare_next() and active.prepare_next() and active.deliver_next("instagram")
+    clock.now += timedelta(minutes=1)
+    assert active.deliver_next("instagram")
+    graph.fail_publish = OSError
+    assert active.deliver_next("instagram")
+    for _ in range(MAX_FAILURES - 1):
+        clock.now += timedelta(minutes=5)
+        assert active.deliver_next("instagram")
+    first = slots(repo, "instagram")[0]
+    assert first.state == "needs_review"
+    graph.recent = [{"id": "87654", "owner": {"id": ACCOUNT}, "caption": CAPTIONS[0],
+                     "media_product_type": "REELS", "permalink": LINK, "media_url": SIGNED,
+                     "timestamp": graph.timestamp.isoformat()}]
+
+    def download(url, path):
+        assert url == SIGNED
+        run_process([binary("ffmpeg"), "-v", "error", "-i", str(mp4), "-vf", "scale=270:480",
+                     "-c:v", "libx264", "-c:a", "aac", str(path)])
+        return True
+
+    monkeypatch.setattr(reel_match, "_download", download)
+    clock.now += timedelta(hours=3)
+    active.dispatch.change(first.delivery_id, "reconcile")
+    assert build().deliver_next("instagram")
+    confirmed, second = slots(repo, "instagram")
+    assert confirmed.operation_id == first.operation_id and confirmed.post_id == "87654"
+    assert confirmed.state == "published" and second.state == "queued"
+    assert second.scheduled_us - confirmed.published_us >= 3_600_000_000
+    assert graph.publishes == 1 and not rows(repo, t.publishing_transfers)
+    assert client.get(PREFIX + "/overview").json()[0]["reels"][0]["link"] == LINK
+    assert_redacted(repo, caplog)
+
+
+def test_no_guess_from_caption_time_or_ambiguous_media(tmp_path):
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    item = {"id": "55", "owner": {"id": ACCOUNT}, "caption": "same", "media_product_type": "REELS",
+            "permalink": LINK, "media_url": SIGNED, "timestamp": now.isoformat()}
+    graph = instagram_graph.InstagramGraph(request=lambda *args, **kwargs: result)
+    for result in ({"data": [item, dict(item, id="56")]}, {"data": [item], "paging": {"next": "more"}},
+                   {"data": [dict(item, owner={"id": "1"})]}, {"data": [dict(item, caption="changed")]},
+                   {"data": [dict(item, timestamp=(now - timedelta(minutes=8)).isoformat())]}):
+        assert graph.recover("test", ACCOUNT, "123", sent=now, now=now, caption="same",
+                             matches=lambda url: pytest.fail("unexpected media download")) is None
+    result = {"data": [item]}
+    assert graph.recover("test", ACCOUNT, "123", sent=now, now=now, caption="same", matches=lambda url: False) is None
+    for url in ("http://media.fbcdn.net/x", "https://media.fbcdn.net.evil.example/x", "https://x@media.fbcdn.net/x"):
+        assert not reel_match._download(url, tmp_path / "bad.mp4")
+
+
+def test_mismatched_picture_or_audio_stays_unconfirmed():
+    import numpy as np
+
+    rng = np.random.default_rng(1)
+    frames = rng.uniform(0, 255, (10, 960)).astype(np.float32)
+    audio = rng.normal(size=10000).astype(np.float32)
+    source = frames, audio
+    assert not reel_match._same(source, (255 - frames, audio))
+    assert not reel_match._same(source, (frames, rng.normal(size=10000)))
+    assert not reel_match._same(source, (frames, np.zeros_like(audio)))
+    assert reel_match._same(source, (frames + 2, np.pad(audio * 0.8, (100, 0))))
+
+
 @pytest.mark.parametrize("failure", ["transfer", "withdrawal", "reconnect"])
 def test_failed_transfer_and_changed_authorization_never_publish(repo, scene, failure):
     build, clock, graph, _, original = scene
@@ -237,7 +309,7 @@ def test_graph_http_classifies_only_confirmed_refusals(monkeypatch):
             pass
 
     def connection(host, timeout):
-        assert host == "graph.facebook.com" and timeout == 10
+        assert host == "graph.facebook.com" and timeout == (60 if writes else 10)
         return Connection()
 
     monkeypatch.setattr(instagram_graph, "HTTPSConnection", connection)

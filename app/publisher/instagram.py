@@ -8,6 +8,8 @@ from app.domain.base import utc_now
 from app.domain.publishing_delivery import MAX_FAILURES, ProviderReply
 from app.domain.publishing_metadata import ApprovedReelCaption
 from app.publisher.reel_media import valid_reel
+from app.publisher.reel_match import matches_reel
+from app.storage.publishing_staging import DEFAULT_STAGING_BYTES, PublishingStaging
 from app.storage.publishing_metadata import PublishingMetadata
 from app.storage.publishing_reels import ReelJournal
 from app.storage.retention_service import from_us
@@ -77,6 +79,7 @@ class InstagramAdapter:
         self.metadata = PublishingMetadata(repository, clock=clock)
         self.journal = ReelJournal(repository, clock, instagram_owner=instagram_owner)
         self.assets, self.store, self.service = repository.store, store, service
+        self.staging = PublishingStaging(repository, store, max_bytes=DEFAULT_STAGING_BYTES, clock=clock)
         self.sign_get, self.clock = sign_get, clock
 
     def _limit(self, token, account, *, creating):
@@ -203,6 +206,13 @@ class InstagramAdapter:
         self.journal.update(operation, row.id, sending=True, media_id=media_id)
         return self.check(operation, access_token=access_token)
 
+    def _matches(self, operation, url):
+        lease = self.staging.acquire_transfer(operation.delivery_id)
+        try:
+            return matches_reel(self.assets, self.store.read(lease.object_id), operation, url)
+        finally:
+            self.staging.release_transfer(lease.id)
+
     def check(self, operation, *, access_token):
         """Reconcile a possibly accepted write. Never infer a match from caption or time."""
         row = self.journal.load(operation.delivery_id)
@@ -217,6 +227,13 @@ class InstagramAdapter:
                 if status.status_code != "PUBLISHED":
                     return ProviderReply(outcome="unknown", retry_after_seconds=60)
             media = self.service.resolve(access_token, account, row.container_id, row.media_id)
+            recover = getattr(self.service, "recover", None)
+            if not media and not row.media_id and recover:
+                approval = self.metadata.approved(operation.delivery_id)
+                sent = self.journal.sent_at(operation)
+                if sent and isinstance(approval, ApprovedReelCaption) and approval.visibility == "public":
+                    media = recover(access_token, account, row.container_id, sent=sent, now=self.clock(),
+                                    caption=approval.reel_caption, matches=lambda url: self._matches(operation, url))
         except RateLimited as error:
             return ProviderReply(outcome="unknown", retry_after_seconds=max(60, error.seconds))
         except ProviderRefusal as error:

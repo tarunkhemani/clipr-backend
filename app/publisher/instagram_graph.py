@@ -1,5 +1,5 @@
 """Meta Graph publishing for the connected Instagram Unified Login account."""
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.client import HTTPSConnection, HTTPException
 import json
 import re
@@ -15,7 +15,8 @@ PERMALINK = re.compile(r"https://www\.instagram\.com/reel/[A-Za-z0-9_-]{1,128}/"
 
 def graph_request(method, path, *, token, params):
     """Use one request per write, with credentials in headers and media URLs in the body."""
-    connection = HTTPSConnection(GRAPH_HOST, timeout=10)
+    # Publishing can take longer than a status read. Never retry a POST on timeout.
+    connection = HTTPSConnection(GRAPH_HOST, timeout=60 if path.endswith("/media_publish") else 10)
     try:
         headers = {"Authorization": f"Bearer {token}"}
         target = f"/{GRAPH_VERSION}/{path}"
@@ -96,6 +97,28 @@ class InstagramGraph:
             return None
         result = self.request("GET", meta_id(media_id), token=token,
                               params={"fields": "id,owner,media_product_type,permalink,timestamp"})
+        return self._reel(result, account_id, container_id, media_id)
+
+    def recover(self, token, account_id, container_id, *, sent, now, caption, matches):
+        """Only after PUBLISHED. Refuse ambiguous, incomplete or unverified results."""
+        end = min(now, sent + timedelta(minutes=5))
+        result = self.request("GET", f"{meta_id(account_id)}/media", token=token, params={
+            "fields": "id,owner,media_product_type,permalink,timestamp,caption,media_url",
+            "since": int(sent.timestamp()) - 1, "until": int(end.timestamp()) + 1, "limit": 25})
+        if result.get("paging", {}).get("next") or len(result["data"]) >= 25:
+            return None
+        candidates = []
+        for item in result["data"]:
+            reel = self._reel(item, account_id, container_id, meta_id(item["id"]))
+            if reel and sent <= reel.timestamp <= end and item.get("caption", "") == caption:
+                candidates.append((reel, item.get("media_url")))
+        if len(candidates) != 1:
+            return None
+        reel, url = candidates[0]
+        return reel if url and matches(url) else None
+
+    @staticmethod
+    def _reel(result, account_id, container_id, media_id):
         try:
             owner = meta_id(result["owner"]["id"])
             stamp = datetime.fromisoformat(result["timestamp"])
