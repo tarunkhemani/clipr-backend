@@ -108,8 +108,29 @@ def test_whole_transcript_through_the_saved_worker(repo, wired, monkeypatch, tmp
     assert plan.versions["clip_prompt"] == (LEGACY_TRANSCRIPT_PROMPT_VERSION if mode == "legacy_prompt"
                                             else TRANSCRIPT_PROMPT_VERSION)
     job = finish(worker, job_id)
-    assert job.state == ("partial" if mode == "quota" else "completed")
+    assert job.state == ("failed" if mode == "quota" else "completed")
     assert len(calls) == (2 if mode == "repair" else 1)
+    if mode == "quota":
+        assert job.errors[0].code == "provider_rate_limited" and not job.artifact_ids
+        status = client.get(f"/status/{job_id}").json()
+        assert not status["clips"] and not status["can_retry"] and status["source_asset_id"] == source.id
+
+        # Submitting again gets a separate selection job and reuses the retained analysis.
+        def available(contents, **kwargs):
+            calls.append(contents)
+            return SimpleNamespace(text=wire([{**DETAILS, "setup": "L2", "anchor": "L3", "payoff": "L4"}]))
+        monkeypatch.setattr("app.worker.dialogue_selection.generate_text", available)
+        monkeypatch.setattr(AssetService, "import_youtube", lambda *args: pytest.fail("Re-selection must use the retained source"))
+        monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
+        get_settings.cache_clear()
+        rerun = client.post(f"/api/v1/projects/{job.project_id}/creations", json={
+            "expected_revision": job.revision, "idempotency_key": "after-quota", "source_job_id": job.id})
+        assert rerun.status_code == 202, rerun.json()
+        next_job = Worker(repo)
+        assert rerun.json()["id"] != job.id and finish(next_job, rerun.json()["id"]).state == "completed"
+        assert next_job.queue.results(rerun.json()["id"])["transcription"].data["analysis_id"] == job.transcription_ids[0]
+        assert len(calls) == 2 and len(speech.calls) == 1
+        return
     selection = worker.queue.results(job_id)["selection"].data
     assert selection["selection_source"]["source_asset_id"] == source.id
     assert selection["one_call"]["mode"] == "whole_transcript"
@@ -136,7 +157,7 @@ def test_whole_transcript_through_the_saved_worker(repo, wired, monkeypatch, tmp
     candidate, clip = selection["candidates"][0], status["clips"][0]
     assert candidate["start_us"] == 111_000_000 and candidate["end_us"] == 153_000_000
     assert len(candidate["cut_id"]) == 32 and candidate["text"].endswith(QUALIFICATION)
-    assert clip["selection_method"] == ("transcript_draft" if mode == "quota" else "model_transcript")
+    assert clip["selection_method"] == "model_transcript"
     assert client.get(clip["download_url"]).status_code == 200
     manifest = client.get(f"/api/v1/jobs/{job_id}/outputs/{clip['asset_id']}/playback?revision={job.revision}").json()
     assert manifest["sequence"]["items"][0]["source"] == {"start_us": 111_000_000, "end_us": 153_000_000}
@@ -183,30 +204,6 @@ def test_whole_transcript_through_the_saved_worker(repo, wired, monkeypatch, tmp
             assert client.get(clip["download_url"]).content == original
             assert client.get(sibling["download_url"]).content == sibling_bytes
             assert client.get(review_path, params=params).json()["decision"] == kept.json()["decision"]
-
-    if mode == "quota":
-        # Submitting again gets a separate selection job and reuses the retained analysis.
-        render = job.stages[-1]
-        assert render.state == render.attempts[-1].state == "completed" and render.checkpoint_hash
-        assert job.errors[0].code == "provider_rate_limited" and not status["can_retry"]
-        def available(contents, **kwargs):
-            calls.append(contents)
-            return SimpleNamespace(text=wire([{**DETAILS, "setup": "L2", "anchor": "L3", "payoff": "L4"}]))
-        def unexpected_download(*args, **kwargs):
-            pytest.fail("Re-selection must use the retained source")
-        monkeypatch.setattr("app.worker.dialogue_selection.generate_text", available)
-        monkeypatch.setattr(AssetService, "import_youtube", unexpected_download)
-        monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
-        get_settings.cache_clear()
-        rerun = client.post(f"/api/v1/projects/{job.project_id}/creations", json={
-            "expected_revision": kept.json()["current_revision"], "idempotency_key": "after-quota", "source_job_id": job.id})
-        assert rerun.status_code == 202
-        next_job = Worker(repo)
-        assert finish(next_job, rerun.json()["id"]).state == "completed"
-        assert rerun.json()["id"] != job.id
-        assert next_job.queue.results(rerun.json()["id"])["transcription"].data["analysis_id"] == job.transcription_ids[0]
-        assert len(calls) == 2 and len(speech.calls) == 1 and client.get(clip["download_url"]).status_code == 200
-        assert client.get(review_path, params=params).json()["decision"] == kept.json()["decision"]
 
 
 def test_saved_video_retries_failed_transcription_without_downloading_or_reusing_failure(repo, wired, monkeypatch):

@@ -226,6 +226,22 @@ def test_discovery_rejects_unsupported_evidence(change, match):
         style_proposals(wire([{**proposal, **change}]), [[1, 1, TEXTS[17]], [2, 2, TEXTS[0]], [3, 2, TEXTS[1]]], (3, 3))
 
 
+def test_discovery_keeps_supported_proposals_beside_a_faulty_one():
+    # On December 21, 2026 one anchor past the focus discarded the other seven picks in its reply.
+    rows = [[1, 1, TEXTS[17]], [2, 2, TEXTS[0]], [3, 2, TEXTS[1]], [4, 2, TEXTS[2]]]
+    good = {"setup": 2, "anchor": 3, "payoff": 3, "quote": TEXTS[1], "reason": "Dry reply.", "needs_media": False}
+    outside = {**good, "anchor": 4, "payoff": 4, "quote": TEXTS[2]}
+    rejected = []
+    assert style_proposals(wire([outside, good, {"setup": 2}, {**good, "quote": "translated words"}]), rows, (2, 3),
+                           rejected=rejected) == [good]
+    assert len(rejected) == 3 and "inside the focus" in rejected[0] and "exact quote" in rejected[2]
+    with pytest.raises(ModelOutputRuleError, match="inside the focus"):
+        style_proposals(wire([outside]), rows, (2, 3))
+    for unusable in ("{}", "not json", '{"proposals": []}'):
+        with pytest.raises(ValueError):
+            style_proposals(unusable, rows, (2, 3))
+
+
 def test_ranking_preserves_requested_order_and_rejects_invented_quotes():
     first, second = "a" * 32, "b" * 32
     transcripts = {first: TEXTS[0], second: TEXTS[1]}

@@ -190,7 +190,9 @@ def test_only_a_complete_review_can_report_no_candidates(scan_job, wired, limite
         assert not report["complete"] and not selection.no_candidates
         assert len(calls) == 1  # the remaining two requests cannot cover all three review passes
         assert job.errors[0].code == "provider_request_budget"
-        assert status["status"] == "error" and status["selection_summary"]["review_status"] == "incomplete"
+        # The moments it did find are delivered as unreviewed picks.
+        assert {draft["draft_review"] for draft in selection.data["candidates"]} == {"unfinished"}
+        assert status["status"] == "partial" and status["selection_summary"]["review_status"] == "incomplete"
     else:
         assert report["complete"] and selection.no_candidates and job.outcome == "no_candidates"
         assert selection.data["no_candidates_reason"] == "no_matching_style_cuts"
@@ -276,6 +278,28 @@ def test_rank_quotes_distinct_moments_and_half_open_intervals():
         validate_ranking(wire([{**ranked[0], "evidence_quote": "an invented laugh"}]), batch, 2)
     [flagged] = validate_ranking(wire([{**ranked[0], "needs_media": True}]), batch, 2)
     assert flagged["needs_media"] is True
+
+
+@pytest.mark.parametrize("drops", [1, 2])
+def test_dropped_connection_is_asked_again_before_its_cuts_go_unreviewed(scan_job, drops):
+    dropped = []
+
+    def respond(contents, manifest):
+        if kind_of(payload(contents)) == "fidelity" and len(dropped) < drops:
+            dropped.append(contents)
+            raise ConnectionError("offline")
+        return scripted_reviews(contents, manifest)
+
+    worker, job_id, calls = scan_job(respond, focus_bytes=32 * 1024, max_clips=3, style_review=True, speech_lines=LINES)
+    assert worker.run_once()
+    stage = worker.queue.repository.get_job(job_id).stages[2]
+    assert dropped == [dropped[0]] * drops and calls.count(dropped[0]) == (2 if drops == 1 else drops)
+    if drops == 2:  # A second drop in a row waits for the scheduled stage retry, as before.
+        assert stage.state == "waiting_retry" and stage.attempts[-1].error.code == "provider_connection"
+        return
+    data = worker.queue.results(job_id)["selection"].data
+    assert stage.state == "completed" and data["style_review"]["ranked"]
+    assert all(batch["status"] == "completed" for batch in data["style_review"]["batches"])
 
 
 def test_invalid_extensions_give_specific_repair_then_render_drafts(scan_job):

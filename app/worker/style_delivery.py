@@ -7,6 +7,10 @@ from app.worker.dialogue_selection import recommendation_item
 from app.worker.style_review import validate_fidelity, validate_ranking, validate_viewer
 
 
+PICKED_DRAFTS_VERSION = "picked-drafts-v1"
+UNFINISHED_REVIEWS = {"viewer_unverified", "source_unverified"}
+
+
 def check_review(dialogue, cut, record, verdict):
     viewer = validate_viewer({"cut_id": cut["cut_id"], **record["viewer"]}, cut)
     viewer.pop("cut_id")
@@ -55,8 +59,58 @@ def _reviewed_cuts(selection, dialogue, options, duration_us, versions):
     return cuts
 
 
+def picked_drafts(selection, dialogue, options, duration_us, versions):
+    """Offer the model's own cuts when review or ranking could not finish.
+
+    Cuts that passed both transcript checks come first. Cuts whose review never finished follow in the
+    model's order, with those it said depend on sound or picture last. A cut the review judged and did
+    not pass stays out, so an empty list means there is nothing the model stands behind.
+    """
+    try:
+        cuts = _reviewed_cuts(selection, dialogue, options, duration_us, versions)
+        report, construction = selection["style_review"], selection["cut_construction"]
+        reviews, proposals = report["reviews"], {}
+        for proposal, receipt in zip(selection["discovery"]["proposals"], construction["proposals"], strict=True):
+            proposals.setdefault(receipt.get("cut_id"), proposal)
+
+        choices, seen = [], set()
+        for original in dict.fromkeys([*report["finalist_cut_ids"], *(cut["cut_id"] for cut in construction["cuts"])]):
+            review = reviews.get(original, {})
+            # The review asked for this longer version, so offer it in place of the original.
+            cut_id = review["repair_cut_id"] if review.get("outcome") == "repair_requested" else original
+            if cut_id in seen:
+                continue
+            seen.add(cut_id)
+            cut, record = cuts[cut_id], reviews.get(cut_id, {})
+            outcome = record.get("outcome", "viewer_unverified")
+            checked = outcome == "faithful" and cut_id not in report["needs_media"]
+            if checked:
+                check_review(dialogue, cut, record, "faithful")
+            elif outcome not in UNFINISHED_REVIEWS:
+                continue
+            choices.append((not checked, not checked and cut["needs_media"], len(choices), cut, proposals[original]))
+    except (KeyError, TypeError, ValueError, IndexError, MediaError) as error:
+        raise MediaError("invalid_clip_selection", "The draft clips no longer match the reviewed source cuts.",
+                         stage="render") from error
+
+    selected, kept = [], []
+    for unchecked, _, _, cut, proposal in sorted(choices, key=lambda item: item[:3]):
+        start, end = cut["start_us"], cut["end_us"]
+        if any(cut["moment_id"] == prior["moment_id"] or start < prior["end_us"] and prior["start_us"] < end for prior in kept):
+            continue
+        kept.append(cut)
+        selected.append({"clip_number": len(selected) + 1, "selection_method": "transcript_draft",
+            "draft_review": "unfinished" if unchecked else "checked",
+            "start_us": start, "end_us": end, "start_time": start / 1e6, "end_time": end / 1e6,
+            "duration": (end - start) / 1e6, "hook": dialogue.units[cut["first"]].text,
+            "title": " ".join(proposal["quote"].split()[:12]), "why_viral": proposal["reason"]})
+        if len(selected) == options.max_choices:
+            break
+    return selected
+
+
 def reviewed_drafts(selection, dialogue, options, duration_us, versions):
-    """Rebuild unranked drafts only from cuts that passed both transcript checks."""
+    """Rebuild the drafts of jobs saved before `picked_drafts`, only from cuts that passed both checks."""
     from app.worker.transcript_drafts import transcript_drafts
 
     try:

@@ -131,7 +131,21 @@ def style_request_timeout(plan, execution, policy):
     return min(available, policy.synchronous_timeout_us / 1_000_000)
 
 
-def generate_style_text(context, batch_key, contents, limits, *, max_tokens, review_send=None, timeout_cap=None,
+def generate_style_text(*args, **options):
+    """Send one style request, and send it once more if the connection drops.
+
+    The stage retries only when nothing was ranked, so without this a dropped connection leaves
+    its lines unread or its cuts unreviewed whenever the other cuts are good enough to deliver.
+    """
+    try:
+        return send_style_text(*args, **options)
+    except MediaError as failure:
+        if failure.code != "provider_connection":
+            raise
+    return send_style_text(*args, **options)
+
+
+def send_style_text(context, batch_key, contents, limits, *, max_tokens, review_send=None, timeout_cap=None,
                         budget=None, reserve_attempts=0, final_ranking=False):
     context.check()
     request_bytes = len(contents.encode("utf-8"))
@@ -179,13 +193,20 @@ def generate_style_text(context, batch_key, contents, limits, *, max_tokens, rev
 def scan_batch(context, parts, scan_hash, scan, batch, prompt, entry, *, budget=None, reserve_attempts=0):
     key = entry["key"]
     lines, focus = scan.prompt_rows(batch), batch.focus_bounds
-    _, choices, reused = request_part(context, parts, scan_hash, "discovery", prompt,
-        lambda raw: style_proposals(raw, lines, focus, focus_rows=batch.focus), prefix=REQUEST_PREFIX,
+    rejected = []
+
+    def validate(raw):
+        rejected.clear()  # Describe the accepted reply, never an earlier one that needed repair.
+        return style_proposals(raw, lines, focus, focus_rows=batch.focus, rejected=rejected)
+
+    _, choices, reused = request_part(context, parts, scan_hash, "discovery", prompt, validate, prefix=REQUEST_PREFIX,
         generate_request=partial(generate_style_text, context, key, limits=scan.limits,
                                  budget=budget, reserve_attempts=reserve_attempts),
         reserve_repair=lambda number: context.queue.reserve_model_repair(context.claim,
             selection_key=REPAIR_PREFIX + digest({"batch": key, "number": number})))
     entry.update(status="completed", proposal_count=len(choices), saturated=len(choices) == MAX_SCAN_PROPOSALS, reused=reused)
+    if rejected:
+        entry["rejected_proposals"] = rejected
     return source_proposals(scan, key, choices)
 
 

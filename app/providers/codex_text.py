@@ -121,7 +121,8 @@ def agentrouter_cli_error(diagnostic):
     if any(term in diagnostic for term in ("rate limit", "rate_limit", "429 too many requests")):
         return ProviderError("provider_rate_limited", "AgentRouter reached its rate limit.", stage="model", status=429,
                              retryable=True)
-    if "error sending request" in diagnostic or "connection failed" in diagnostic:
+    if any(term in diagnostic for term in ("error sending request", "connection failed", "stream disconnected before completion",
+                                            "stream closed before response.completed")):
         return ProviderError("provider_connection", "The connection to AgentRouter failed.", stage="model", retryable=True)
     return ProviderError("provider_request_failed", "AgentRouter could not complete the Codex request. Check the CLI and model access.",
                          stage="model")

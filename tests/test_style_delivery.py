@@ -29,13 +29,14 @@ from app.worker import style_selection
 from app.worker.contracts import StageOutput
 from app.worker.runtime import Worker
 from app.worker.style_delivery import resolve_style_candidates
+from app.worker.transcript_drafts import transcript_drafts
 from app.worker.workflows import style_render_candidates, style_summary, visual_citations
 from test_dialogue_discovery import URL, long_payload, long_source, wired
 from test_dialogue_ranking import saved_job
 from test_public_beta import run_phone_browser
 from test_retries import HTTPFailure
 from test_agentrouter import KEY, MODEL, completion, reply
-from test_style_review import LINES, REPLY, kind_of, scripted_reviews
+from test_style_review import FILLER, LATE_PAYOFF, LINES, REPLY, kind_of, scripted_reviews
 from test_style_selection import WorkerStopped, model_reply, payload, scan_job, stored_parts
 from test_worker import Clock, finish, repo
 
@@ -594,7 +595,7 @@ def test_empty_rank_after_exhausted_revision_delivers_only_faithful_drafts(scan_
     verified = {(c["start_us"], c["end_us"]) for c in cuts if c["cut_id"] in report["verified_cut_ids"]}
     for draft in data["candidates"]:
         assert draft["selection_method"] == "transcript_draft" and "recommendation" not in draft
-        assert (draft["start_us"], draft["end_us"]) in verified
+        assert (draft["start_us"], draft["end_us"]) in verified and draft["draft_review"] == "checked"
     plan = worker.queue.plan_for(job_id)
     analysis = worker.queue.repository.get_speech_analysis(job.transcription_ids[0])
     source = worker.queue.repository.get_asset(analysis.source_asset_id)
@@ -603,7 +604,7 @@ def test_empty_rank_after_exhausted_revision_delivers_only_faithful_drafts(scan_
         style_render_candidates(SimpleNamespace(claim=SimpleNamespace(plan=plan)), data, source, analysis)
 
 
-def test_style_timeout_retries_before_rendering_unranked_drafts(scan_job):
+def test_style_timeout_retries_then_fails_without_inventing_clips(scan_job):
     def timeout(contents, manifest):
         raise TimeoutError("offline")
 
@@ -614,14 +615,107 @@ def test_style_timeout_retries_before_rendering_unranked_drafts(scan_job):
         assert worker.queue.repository.get_job(job_id).stages[2].state == "waiting_retry"
         worker.queue.clock.advance(40)
     job = finish(worker, job_id)
-    assert len(calls) == attempts and job.state == "partial" and job.artifact_ids, job.errors
+    assert len(calls) == attempts and job.state == "failed" and not job.artifact_ids
+    assert job.errors[0].code == "provider_retry_limit" and "no picks" in job.errors[0].message
     data = worker.queue.results(job_id)["selection"].data
-    assert data["selection_warning"]["code"] == "provider_timeout"
-    assert not data["discovery"]["examined_focus"] and not data["discovery"]["complete"]
-    assert data["selection_method"] == "transcript_draft"
+    assert not data["discovery"]["examined_focus"] and not data["candidates"] and "selection_method" not in data
 
 
-def test_style_quota_failure_delivers_unranked_drafts_and_retains_source(scan_job, monkeypatch):
+@pytest.mark.parametrize("stopped", ["viewer", "fidelity", "rank"])
+def test_unfinished_review_delivers_the_models_own_picks_in_its_order(scan_job, stopped):
+    def respond(contents, manifest):
+        if kind_of(payload(contents)) == stopped:
+            raise TimeoutError("offline")
+        return scripted_reviews(contents, manifest)
+
+    worker, job_id, calls = scan_job(respond, style_review=True, speech_lines=LINES, max_clips=5)
+    for _ in range(worker.queue.repository.get_job(job_id).retry_policy.max_attempts - 1):
+        assert worker.run_once()
+        worker.queue.clock.advance(40)
+    job = finish(worker, job_id)
+    assert job.state == "partial" and job.artifact_ids, job.errors
+    data = worker.queue.results(job_id)["selection"].data
+    report, proposals = data["style_review"], data["discovery"]["proposals"]
+    assert data["selection_warning"]["code"] == "provider_timeout" and "Watch each one" in data["selection_warning"]["message"]
+    cuts = {(cut["start_us"], cut["end_us"]): cut["cut_id"] for cut in data["cut_construction"]["cuts"] + report["revised_cuts"]}
+    picked = [cuts[draft["start_us"], draft["end_us"]] for draft in data["candidates"]]
+    if stopped == "rank":
+        assert set(picked) == set(report["verified_cut_ids"])
+    else:
+        assert picked == report["finalist_cut_ids"][:len(picked)] and len(picked) == 5
+    reasons = {proposal["reason"] for proposal in proposals}
+    for draft in data["candidates"]:
+        # Publishing holds every transcript draft, so an unreviewed pick is never posted by itself.
+        assert draft["selection_method"] == "transcript_draft" and "recommendation" not in draft
+        assert draft["draft_review"] == ("checked" if stopped == "rank" else "unfinished")
+        assert draft["why_viral"] in reasons
+    cards = worker.queue.results(job_id)["render"].data["clips"]
+    assert [card["draft_review"] for card in cards] == [draft["draft_review"] for draft in data["candidates"]]
+
+    plan = worker.queue.plan_for(job_id)
+    analysis = worker.queue.repository.get_speech_analysis(job.transcription_ids[0])
+    source = worker.queue.repository.get_asset(analysis.source_asset_id)
+    context = SimpleNamespace(claim=SimpleNamespace(plan=plan))
+    assert style_render_candidates(context, data, source, analysis) == data["candidates"]
+    with pytest.raises(MediaError, match="different version"):
+        style_render_candidates(context, {**data, "draft_policy": "picked-drafts-v0"}, source, analysis)
+
+    # A project saved before this policy still checks against the excerpts it delivered.
+    options = DialogueOptions.model_validate(plan.parameters["dialogue_options"])
+    dialogue = dialogue_boundaries(analysis, phrase_edges=True)
+    earlier = {key: value for key, value in data.items() if key != "draft_policy"}
+    earlier["candidates"] = transcript_drafts(dialogue, options, source.metadata.duration_us, [])
+    assert earlier["candidates"] != data["candidates"]
+    assert style_render_candidates(context, earlier, source, analysis) == earlier["candidates"]
+
+
+def test_picks_leave_out_rejected_cuts_and_put_media_dependent_cuts_last(scan_job):
+    def respond(contents, manifest):
+        request = payload(contents)
+        reply = json.loads(scripted_reviews(contents, manifest)) if kind_of(request) != "rank" else None
+        if kind_of(request) == "discovery":
+            return wire([{**item, "needs_media": item["quote"] == FILLER} for item in reply])
+        if kind_of(request) == "fidelity":
+            # Leave the first proposal and the last one unchecked. Everything else gets a verdict.
+            kept = [item for item, cut in zip(reply, request["cuts"], strict=True)
+                    if FILLER not in cut["viewer"]["takeaway"] and LATE_PAYOFF not in cut["viewer"]["takeaway"]]
+            return wire([{**item, "verdict": "drop", "extend_start_to": None, "extend_end_to": None} for item in kept])
+        if kind_of(request) == "repair":
+            return "[]"
+        return wire(reply)
+
+    worker, job_id, _ = scan_job(respond, style_review=True, speech_lines=LINES, max_clips=5)
+    job = finish(worker, job_id)
+    assert job.state == "partial", job.errors
+    drafts = worker.queue.results(job_id)["selection"].data["candidates"]
+    assert [draft["title"] for draft in drafts] == [" ".join(LATE_PAYOFF.split()[:12]), FILLER]
+
+
+def test_timed_out_review_is_retried_after_a_scan_that_cannot_be_used(scan_job):
+    timeouts = []
+
+    def respond(contents, manifest):
+        request = payload(contents)
+        kind = kind_of(request)
+        if kind == "repair" or kind == "discovery" and request["focus"][0] == manifest["batches"][-1]["focus"][0]:
+            return "{}"
+        if kind == "fidelity" and not timeouts:
+            timeouts.append(kind)
+            raise TimeoutError("offline")
+        return scripted_reviews(contents, manifest)
+
+    worker, job_id, _ = scan_job(respond, style_review=True, speech_lines=LINES, max_clips=3)
+    assert worker.run_once()
+    assert worker.queue.repository.get_job(job_id).stages[2].state == "waiting_retry"
+    worker.queue.clock.advance(40)
+    job = finish(worker, job_id)
+    assert job.state == "partial", job.errors
+    data = worker.queue.results(job_id)["selection"].data
+    assert data["style_review"]["ranked"] and "selection_method" not in data
+    assert data["discovery"]["missing_focus"]
+
+
+def test_style_quota_failure_makes_no_clips_and_retains_source(scan_job, monkeypatch):
     monkeypatch.setenv("CLIPR_PROVIDER_RETRY_ATTEMPTS", "1")
     get_settings.cache_clear()
 
@@ -630,12 +724,13 @@ def test_style_quota_failure_delivers_unranked_drafts_and_retains_source(scan_jo
 
     worker, job_id, calls = scan_job(rate_limited, style_review=True, speech_lines=LINES)
     job = finish(worker, job_id)
-    assert job.state == "partial", job.errors
-    data = worker.queue.results(job_id)["selection"].data
-    assert data["selection_warning"]["code"] == "provider_rate_limited" and len(calls) == 1
-    assert data["selection_method"] == "transcript_draft" and data["candidates"]
-    assert not any(cut.get("recommendation") for cut in data["candidates"])
-    assert worker.queue.results(job_id)["render"].data["clips"][0]["selection_method"] == "transcript_draft"
+    assert job.state == "failed" and not job.artifact_ids and len(calls) == 1
+    assert job.errors[0].code == "provider_retry_limit"
+    assert "usage limit. There were no picks" in job.errors[0].message
+    results = worker.queue.results(job_id)
+    assert not results["selection"].data["candidates"]
+    # The page offers "Retry from saved video" while the source is available.
+    assert worker.queue.repository.get_asset(results["import"].data["source_asset_id"]).availability == "available"
 
 
 def test_style_model_requests_leave_time_for_rendering():

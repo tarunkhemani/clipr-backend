@@ -193,6 +193,7 @@ def resolve_choices(raw, request, dialogue, options, duration_us, source_hash):
 
 
 def exchange_drafts(dialogue, options, duration_us, source_hash):
+    """Rebuild the excerpts of jobs saved while a usage limit still produced drafts nobody picked."""
     cuts = exchange_cuts(dialogue, options, duration_us, source_hash)
     drafts = []
     for cut in spread(cuts, min(len(cuts), options.max_choices)):
@@ -209,24 +210,11 @@ def select_transcript(context, dialogue, options, duration_us, data):
                               include_payoffs=context.claim.plan.versions.get("clip_prompt") == TRANSCRIPT_PROMPT_VERSION)
     data["one_call"] = request.coverage
     if request.prompt and dialogue.units:
-        try:
-            def validate(raw):
-                return resolve_choices(raw, request, dialogue, options, duration_us, source_hash)[0]
+        def validate(raw):
+            return resolve_choices(raw, request, dialogue, options, duration_us, source_hash)[0]
 
-            key, choices, reused = request_part(context, context.queue.selection_parts(context.claim),
-                data["selection_input_hash"], "one_call", request.prompt, validate, max_tokens=RESPONSE_TOKENS)
-        except MediaError as error:
-            stage = next(stage for stage in context.claim.job.stages if stage.name == "selection")
-            if error.code != "provider_rate_limited" or (
-                    error.retryable and len(stage.attempts) < context.claim.job.retry_policy.max_attempts):
-                raise
-            drafts = exchange_drafts(dialogue, options, duration_us, source_hash)
-            if not drafts:
-                raise
-            data.update(candidates=drafts, selection_method="transcript_draft", coverage_warning={
-                **error.public(), "retryable": False, "message": "The model reached its usage limit. Showing unranked transcript drafts."})
-            request.coverage["status"] = "rate_limited"
-            return StageOutput(data=data)
+        key, choices, reused = request_part(context, context.queue.selection_parts(context.claim),
+            data["selection_input_hash"], "one_call", request.prompt, validate, max_tokens=RESPONSE_TOKENS)
         _, data["candidates"] = resolve_choices(wire(choices), request, dialogue, options, duration_us, source_hash)
         data["transcript_choices"] = choices
         request.coverage.update(status="completed", key=key, reused=reused)

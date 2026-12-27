@@ -223,25 +223,46 @@ class RankedStyleCut(Contract):
     reason: EvidenceText
 
 
-PROPOSALS = TypeAdapter(Annotated[list[StyleProposal], Field(max_length=MAX_SCAN_PROPOSALS)])
+PROPOSAL = TypeAdapter(StyleProposal)
 RANKED_CUTS = TypeAdapter(Annotated[list[RankedStyleCut], Field(max_length=5)])
 
 
-def style_proposals(raw, lines, focus, *, focus_rows=None):
-    """Validate discovery references against the offered [row, section, text] lines."""
+def style_proposals(raw, lines, focus, *, focus_rows=None, rejected=None):
+    """Keep every proposal supported by the offered [row, section, text] lines.
+
+    A proposal with an unusable reference or quote is dropped, and its problem is added to `rejected`.
+    The reply fails only when it is not a list or none of its proposals can be used.
+    """
     offered = {row: (section, text) for row, section, text in lines}
-    proposals = PROPOSALS.validate_python(strict_json(raw))
-    for choice in proposals:
-        refs = (choice.setup, choice.anchor, choice.payoff)
-        if (not choice.setup <= choice.anchor <= choice.payoff
-                or not all(ref in offered for ref in refs)
-                or len({offered[ref][0] for ref in refs}) != 1):
-            raise ModelOutputRuleError("Use offered references in setup <= anchor <= payoff order within one section.")
-        if not focus[0] <= choice.anchor <= focus[1] or (focus_rows is not None and choice.anchor not in focus_rows):
-            raise ModelOutputRuleError("Place the anchor inside the focus rows.")
-        if not choice.quote.strip() or choice.quote not in offered[choice.anchor][1] or not choice.reason.strip():
-            raise ModelOutputRuleError("Copy a short exact quote from the anchor and give a specific reason.")
-    return [choice.model_dump(mode="json") for choice in proposals]
+    items = strict_json(raw)
+    if not isinstance(items, list):
+        raise ModelOutputRuleError("Return one JSON array of proposals.")
+    accepted, problems = [], []
+    for item in items:
+        try:
+            accepted.append(_supported_proposal(item, offered, focus, focus_rows))
+        except ValueError as error:
+            problems.append(error)
+    if problems and not accepted:
+        raise problems[0]
+    if rejected is not None:
+        rejected.extend(str(error) if isinstance(error, ModelOutputRuleError) else "The proposal has missing or invalid fields."
+                        for error in problems)
+    return accepted[:MAX_SCAN_PROPOSALS]
+
+
+def _supported_proposal(item, offered, focus, focus_rows):
+    choice = PROPOSAL.validate_python(item)
+    refs = (choice.setup, choice.anchor, choice.payoff)
+    if (not choice.setup <= choice.anchor <= choice.payoff
+            or not all(ref in offered for ref in refs)
+            or len({offered[ref][0] for ref in refs}) != 1):
+        raise ModelOutputRuleError("Use offered references in setup <= anchor <= payoff order within one section.")
+    if not focus[0] <= choice.anchor <= focus[1] or (focus_rows is not None and choice.anchor not in focus_rows):
+        raise ModelOutputRuleError("Place the anchor inside the focus rows.")
+    if not choice.quote.strip() or choice.quote not in offered[choice.anchor][1] or not choice.reason.strip():
+        raise ModelOutputRuleError("Copy a short exact quote from the anchor and give a specific reason.")
+    return choice.model_dump(mode="json")
 
 
 def ranked_style_cuts(raw, transcript_by_id, limit):

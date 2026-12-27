@@ -266,7 +266,9 @@ def test_agentrouter_responses_uses_isolated_gateway_and_completed_turn(monkeypa
 @pytest.mark.parametrize(("diagnostic", "code"), [
     ("401 Unauthorized", "provider_authentication"), ("insufficient_user_quota", "provider_quota_exhausted"),
     ("model_not_found", "provider_model_unavailable"), ("429 Too Many Requests", "provider_rate_limited"),
-    ("error sending request", "provider_connection"), ("Budget pool quota has been exhausted", "provider_quota_exhausted"),
+    ("error sending request", "provider_connection"),
+    ("stream disconnected before completion: error decoding response body", "provider_connection"),
+    ("stream closed before response.completed", "provider_connection"), ("Budget pool quota has been exhausted", "provider_quota_exhausted"),
     ("Connection failed: error sending request, content-blocked", "provider_content_blocked"),
     ("other failure", "provider_request_failed"), ("timeout", "provider_timeout"),
 ])

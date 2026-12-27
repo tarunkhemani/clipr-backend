@@ -198,7 +198,8 @@ def generate(repo, client, clock, monkeypatch, folder, index=0, outage=False):
         job = finish(worker, job_id)
     assert len(speech.calls) == 1 and speech.audio_bytes
     if outage:
-        assert calls == ["discovery"] and job.state == "failed", (calls, job.errors)
+        # A dropped connection is asked again once before the job gives up.
+        assert calls == ["discovery"] * 2 and job.state == "failed", (calls, job.errors)
         assert job.errors[0].code == "provider_retry_limit"
         assert "The connection to AgentRouter failed." in job.errors[0].message
         return job

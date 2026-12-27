@@ -1,4 +1,8 @@
-"""Source-timed draft clips when editorial ranking is unavailable."""
+"""Source-timed draft clips when editorial ranking is unavailable.
+
+New jobs pass cuts the model proposed. An empty `finalists` list recreates the excerpts chosen by
+length and position in jobs saved before December 27, 2026, so those projects can still be checked and rendered.
+"""
 from app.domain.dialogue_discovery import contiguous_cut
 
 

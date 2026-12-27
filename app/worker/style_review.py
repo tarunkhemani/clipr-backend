@@ -354,8 +354,10 @@ def review_style(context, dialogue, duration_us, data, prompts, limits, request,
     if ranked:
         return StageOutput(data=data)
     if not report["complete"]:
-        failure = scan_error or next((failure for failure in failures if failure.retryable), None)
-        failure = failure or (failures[0] if failures else warning)
+        # Saved replies make a retry cheap. A scan that failed for good must not
+        # stop another attempt at a review that only timed out.
+        problems = [*([scan_error] if scan_error else []), *failures]
+        failure = next((problem for problem in problems if problem.retryable), problems[0] if problems else warning)
         return StageOutput(data=data, errors=[ErrorDetail(**failure.public())])
     data["no_candidates_reason"] = "no_matching_style_cuts" if survivors else "no_faithful_style_cuts"
     return StageOutput(data=data, no_candidates=True)

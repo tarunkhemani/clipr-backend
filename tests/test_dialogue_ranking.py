@@ -412,11 +412,15 @@ def test_single_pass_uses_captured_preferences_and_delivers_a_clip(repo, wired, 
     worker = Worker(repo)
     plan = worker.queue.plan_for(saved["id"])
     assert plan.parameters["single_pass_clips"] and plan.parameters["dialogue_options"]["max_choices"] == 1
-    assert finish(worker, saved["id"]).state == ("partial" if limited else "completed")
-    clips = client.get(f"/status/{saved['id']}").json()["clips"]
-    assert len(calls) == len(clips) == 1
+    assert finish(worker, saved["id"]).state == ("failed" if limited else "completed")
+    status = client.get(f"/status/{saved['id']}").json()
+    clips = status["clips"]
     assert "language" in plan.parameters and plan.parameters["language"] is speech.calls[0].language is None
-    assert clips[0]["selection_method"] == ("transcript_draft" if limited else "model_shortlist")
+    assert len(calls) == 1
+    if limited:  # A usage limit leaves nothing the model picked, so no clip is made up in its place.
+        assert not clips and status["error_detail"]["code"] == "provider_rate_limited" and status["source_asset_id"]
+        return
+    assert len(clips) == 1 and clips[0]["selection_method"] == "model_shortlist"
     assert client.get(clips[0]["download_url"]).status_code == 200
     review = client.get(f"/api/v1/jobs/{saved['id']}/clip-review",
         params={"revision": saved["revision"], "output_asset_id": clips[0]["asset_id"]})
@@ -718,10 +722,16 @@ def test_url_only_saved_draft_can_abstain_and_keep_the_input(repo, wired, monkey
 
 
 @pytest.mark.parametrize("retryable", [False, True], ids=["account-quota", "transient-limit"])
-def test_rate_limited_selection_delivers_unranked_download_after_retries(repo, wired, monkeypatch, retryable):
+@pytest.mark.parametrize("found", [True, False], ids=["after-scan", "before-scan"])
+def test_rate_limited_selection_delivers_only_cuts_the_model_proposed(repo, wired, monkeypatch, retryable, found):
     client, _, speech = wired
     speech.body = wire(long_payload(SOURCE)).encode()
-    def limited(*args, **kwargs):
+    monkeypatch.setattr("app.providers.text_generation.get_genai_client", ranked_model([], audience=AUDIENCE))
+    generate = selection.generate_text
+
+    def limited(contents, **kwargs):
+        if found and contents.startswith(selection.AUDIENCE_DISCOVERY):
+            return generate(contents, **kwargs)
         raise MediaError("provider_rate_limited", "Rate limited.", stage="model", retryable=retryable)
     monkeypatch.setattr(selection, "generate_text", limited)
     job_id = saved_job(client, min_duration_seconds=2, max_duration_seconds=8, max_clips=2)["id"]
@@ -730,10 +740,12 @@ def test_rate_limited_selection_delivers_unranked_download_after_retries(repo, w
     for _ in range(5 if retryable else 3):  # Import, transcribe, then selection attempts.
         assert worker.run_once()
         worker.queue.clock.advance(5)
-    assert finish(worker, job_id).state == "partial"
+    assert finish(worker, job_id).state == ("partial" if found else "failed")
     status = client.get(f"/status/{job_id}").json()
-    assert status["error_detail"]["code"] == "provider_rate_limited"
-    assert not status["can_retry"] and len(status["clips"]) == 2
+    # A job that fails after its automatic retries names the limit and keeps the cause in its message.
+    exhausted = retryable and not found
+    assert status["error_detail"]["code"] == ("provider_retry_limit" if exhausted else "provider_rate_limited")
+    assert not status["can_retry"] and bool(status["clips"]) == found
     for clip in status["clips"]:
         assert clip["selection_method"] == "transcript_draft" and "recommendation" not in clip
         assert 2 <= clip["duration"] <= 8 and client.get(clip["download_url"]).status_code == 200

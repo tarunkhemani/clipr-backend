@@ -14,7 +14,6 @@ from app.domain.export import ExportSpec
 from app.domain.proxy import ProxyGeometry, ProxySpec
 from app.domain.shots import ShotMap
 from app.domain.timeline import CropKeyframe, Interval
-from app.media.errors import MediaError
 from app.media.export import render_source
 from app.media.probe import binary, validate_media
 from app.media.process import run_process
@@ -92,7 +91,7 @@ def simple_differences(path, proxy, frame_map):
     return cuts
 
 
-@pytest.mark.parametrize("method", ["transcript_draft", "model_shortlist", "model_transcript"])
+@pytest.mark.parametrize("method", ["model_shortlist", "model_transcript"])
 def test_transcript_clips_render_the_opted_in_layout_after_restart(repo, original, monkeypatch, method):
     import main
 
@@ -108,8 +107,6 @@ def test_transcript_clips_render_the_opted_in_layout_after_restart(repo, origina
     monkeypatch.setattr("app.media.subject_tracking.haar_boxes", subjects)
 
     def choose(contents, **kwargs):
-        if method == "transcript_draft":
-            raise MediaError("provider_rate_limited", "Account quota reached.", stage="model")
         choice = {"title": "Reading room", "why_viral": "The room opened.", "viral_score": 8, "content_type": "fact"}
         if method == "model_transcript":
             choice.update(setup="L1", anchor="L1", payoff="L1")
@@ -126,7 +123,7 @@ def test_transcript_clips_render_the_opted_in_layout_after_restart(repo, origina
         get_settings.cache_clear()
         worker = Worker(repo)
         finished = finish(worker, job["id"])
-        assert finished.state == ("partial" if method == "transcript_draft" else "completed"), finished.errors
+        assert finished.state == "completed", finished.errors
         clip, = client.get(f"/status/{finished.id}").json()["clips"]
         assert clip["selection_method"] == method
         evidence, = worker.queue.results(finished.id)["render"].data["shot_analysis"]["clips"]

@@ -243,26 +243,26 @@ def select_clips(context, source, path):
             stage = next(s for s in context.claim.job.stages if s.name == "selection")
             if ("clip_style_review" in plan.versions and result.errors and not result.data["candidates"]
                     and (not result.errors[0].retryable or len(stage.attempts) >= context.claim.job.retry_policy.max_attempts)):
-                from app.worker.style_delivery import reviewed_drafts
-                from app.worker.transcript_drafts import transcript_drafts
+                from app.worker.style_delivery import PICKED_DRAFTS_VERSION, picked_drafts
                 failure = result.errors[0]
-                reasons = {
+                drafts = (picked_drafts(result.data, dialogue, options, source.metadata.duration_us, plan.versions)
+                          if "style_review" in result.data else [])
+                reason = {
                     "provider_rate_limited": "The model reached its usage limit.",
-                    "invalid_model_output": "The model could not return a valid style review.",
-                    "provider_timeout": failure.message,
-                    "style_review_incomplete": "Review was incomplete and no cut was ranked for this style.",
-                }
-                if failure.code not in reasons:
-                    return result
-                if failure.code == "style_review_incomplete":
-                    drafts = reviewed_drafts(result.data, dialogue, options, source.metadata.duration_us, plan.versions)
-                else:
-                    drafts = transcript_drafts(dialogue, options, source.metadata.duration_us, [])
+                    "invalid_model_output": "The model returned an answer Clipr could not use.",
+                }.get(failure.code, failure.message)
                 if drafts:
-                    warning = failure.model_copy(update={"retryable": False, "message":
-                        reasons[failure.code] + " These transcript drafts are unranked and may not match your style."})
-                    result.data.update(candidates=drafts, selection_method="transcript_draft", selection_warning=warning.model_dump(mode="json"))
+                    checked = all(draft["draft_review"] == "checked" for draft in drafts)
+                    notice = (" These clips passed the transcript checks but were not ranked." if checked else
+                              " These clips are the AI's own picks and their review did not finish.")
+                    warning = failure.model_copy(update={"retryable": False,
+                        "message": reason + notice + " Watch each one before you share it."})
+                    result.data.update(candidates=drafts, selection_method="transcript_draft",
+                                       draft_policy=PICKED_DRAFTS_VERSION, selection_warning=warning.model_dump(mode="json"))
                     result.errors = []
+                else:
+                    result.errors = [failure.model_copy(update={"message": reason + " There were no picks to make clips from."}),
+                                     *result.errors[1:]]
             return result
         error = MediaError("clip_style_unavailable", "The style selector is not available for processing.", stage="selection")
         return StageOutput(data=data, errors=[ErrorDetail(**error.public())])
@@ -273,25 +273,13 @@ def select_clips(context, source, path):
         from app.worker.whole_transcript import select_transcript
         return select_transcript(context, dialogue, options, source.metadata.duration_us, data)
     single_pass = plan.parameters.get("single_pass_clips", False)
-    try:
-        data["candidates"] = find_viral_clips(caption_segments(analysis.transcript), duration, str(path),
-            dialogue=dialogue, options=options, audio_evidence=audio_evidence,
-            **({"audience": plan.parameters["clip_audience"]} if single_pass else {}),
-            **({"passage_shortlist": True} if plan.versions["clip_prompt"] in PASSAGE_PROMPTS else {}),
-            **({"numbered_passages": True} if plan.versions["clip_prompt"] == PASSAGE_PROMPT_VERSION else {}),
-            **({"review_coverage": data.setdefault("passage_review", {})} if phrase_review else {}))
-    except MediaError as error:
-        stage = next(s for s in context.claim.job.stages if s.name == "selection")
-        if (not single_pass or error.code != "provider_rate_limited" or
-                (error.retryable and len(stage.attempts) < context.claim.job.retry_policy.max_attempts)):
-            raise
-        from app.worker.transcript_drafts import transcript_drafts
-        drafts = transcript_drafts(dialogue, options, source.metadata.duration_us, [])
-        if not drafts:
-            raise
-        data.update(candidates=drafts, selection_method="transcript_draft", finalists=[], coverage_warning={
-            **error.public(), "retryable": False, "message": "The model reached its usage limit. Showing unranked transcript drafts."})
-    if single_pass and "selection_method" not in data:
+    data["candidates"] = find_viral_clips(caption_segments(analysis.transcript), duration, str(path),
+        dialogue=dialogue, options=options, audio_evidence=audio_evidence,
+        **({"audience": plan.parameters["clip_audience"]} if single_pass else {}),
+        **({"passage_shortlist": True} if plan.versions["clip_prompt"] in PASSAGE_PROMPTS else {}),
+        **({"numbered_passages": True} if plan.versions["clip_prompt"] == PASSAGE_PROMPT_VERSION else {}),
+        **({"review_coverage": data.setdefault("passage_review", {})} if phrase_review else {}))
+    if single_pass:
         for candidate in data["candidates"]:
             candidate.update(selection_method="model_shortlist", hook=candidate["units"][0]["text"])
         if data.get("passage_review", {}).get("unverified_choices"):
@@ -385,6 +373,7 @@ def clip_results(context, processed, *, shot_analysis=None):
                     "why_viral": clip.get("why_viral", ""), "viral_score": clip.get("viral_score", 0),
                     "duration": clip["duration"], "download_url": f"/download/clip/{context.claim.job.id}/{clip['clip_number']}",
                     **({"selection_method": clip["selection_method"]} if "selection_method" in clip else {}),
+                    **({"draft_review": clip["draft_review"]} if "draft_review" in clip else {}),
                     **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})}
                 asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"], card, shot_analysis,
                                          saved_recipe=clip.get("saved_recipe"))
@@ -511,8 +500,12 @@ def style_render_candidates(context, selection, source, analysis):
         raise MediaError("invalid_clip_selection", "The saved selection does not match the captured source and preferences.", stage="render")
     duration_us = source.metadata.duration_us
     if selection.get("selection_method") == "transcript_draft":
-        if selection["selection_warning"]["code"] == "style_review_incomplete":
-            from app.worker.style_delivery import reviewed_drafts
+        from app.worker.style_delivery import PICKED_DRAFTS_VERSION, picked_drafts, reviewed_drafts
+        if policy := selection.get("draft_policy"):
+            if policy != PICKED_DRAFTS_VERSION:
+                raise MediaError("invalid_clip_selection", "The worker cannot check drafts saved by a different version.", stage="render")
+            candidates = picked_drafts(selection, dialogue, options, duration_us, plan.versions)
+        elif selection["selection_warning"]["code"] == "style_review_incomplete":
             candidates = reviewed_drafts(selection, dialogue, options, duration_us, plan.versions)
         else:
             candidates = transcript_drafts(dialogue, options, duration_us, [])
