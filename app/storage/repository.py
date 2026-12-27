@@ -310,7 +310,7 @@ class Repository:
                 if (child is None or child.chunk_analysis_ids or child.source_asset_id != source.id or child.request != record.request
                         or child.provider != record.provider or child.model != record.model
                         or child.source_interval.start_us < record.source_interval.start_us or child.source_interval.end_us > record.source_interval.end_us
-                        or (previous and (child.source_interval.start_us <= previous.start_us or child.source_interval.end_us <= previous.end_us))):
+                        or (previous and (child.source_interval.start_us, child.source_interval.end_us) <= (previous.start_us, previous.end_us))):
                     raise StoreError("invalid_transcription", "Combined analysis requires ordered chunks from the same source and request.")
                 previous = child.source_interval
                 connection.execute(t.speech_analysis_chunks.insert().values(analysis_id=record.id, chunk_id=child_id, position=position))

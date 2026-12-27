@@ -362,6 +362,7 @@ class JobService:
                 versions = previous_versions
             if versions.get("clip_selector") == previous_versions.get("clip_selector") == SELECTOR_VERSION:
                 versions["clip_prompt"] = previous_versions["clip_prompt"]
+                versions["dialogue_boundaries"] = previous_versions["dialogue_boundaries"]
                 if "clip_phrase_review" not in previous_versions:
                     versions.pop("clip_phrase_review", None)
         published = None

@@ -1,4 +1,7 @@
-"""Strict verbose-JSON normalization. Never sort, clamp, or fabricate word timing."""
+"""Verbose-JSON normalization. Whole phrases are never timed word by word.
+
+`word_timing` repairs the few bad entries of a word track whose other entries are good.
+"""
 from decimal import Decimal, ROUND_HALF_UP
 import json
 from uuid import UUID, uuid5
@@ -9,8 +12,9 @@ from app.domain.base import Id
 from app.domain.speech import Language, text_key
 from app.domain.timeline import Interval, Transcript, Word
 from app.media.errors import MediaError
+from app.providers.word_timing import repair_words
 
-NORMALIZER_VERSION = "speech-normalizer-v10"
+NORMALIZER_VERSION = "speech-normalizer-v11"
 
 # Whisper reports English language names, whereas the shared contract uses codes.
 LANGUAGES = dict(pair.split(":") for pair in (
@@ -166,6 +170,16 @@ def normalize_response(body: bytes, *, analysis_id: Id, source_asset_id: Id, raw
         full_text = text_key(result.text)
         if segments and text_key(" ".join(s.text for s in segments)) != full_text:
             raise fail("transcription_coverage", "The timed segments disagree with the provider's complete text.")
+        repaired = repair_words(words, result.text, duration_us) if words else None
+        if repaired and (repaired.adjusted or repaired.estimated or repaired.omitted
+                         or text_key(" ".join(word.text for word in repaired.words)) != full_text):
+            # The word track carries the wording here, so the phrase track and its faults no longer matter.
+            warnings.append("Some word times were repaired from the words on either side.")
+            return Transcript(id=uuid5(UUID(analysis_id), "transcript").hex, asset_id=source_asset_id,
+                language=language, timing_granularity="word", text=" ".join(word.text for word in repaired.words),
+                words=[Word(id=uuid5(UUID(analysis_id), f"word:{index}").hex, text=word.text, confidence=word.confidence,
+                            source=Interval(start_us=source_start_us + word.start_us, end_us=source_start_us + word.end_us))
+                       for index, word in enumerate(repaired.words)], raw_asr_asset_id=raw_asset_id), warnings
         breaks = []
         if timing_conflicts is not None:
             segments, breaks = isolate_uncertain_segments(segments, duration_us)

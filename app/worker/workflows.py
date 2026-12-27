@@ -5,7 +5,7 @@ from uuid import UUID, uuid5
 
 from app.domain.dialogue import (
     DialogueOptions, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPTS, PASSAGE_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION,
-    dialogue_boundaries,
+    dialogue_boundaries, planned_boundaries,
 )
 from app.domain.dialogue_discovery import RANK_VERSION, REVIEW_VERSIONS, SOURCE_SCAN_VERSIONS
 from app.domain.narration import NarrationRequest
@@ -191,7 +191,7 @@ def select_clips(context, source, path):
 
     options = DialogueOptions.model_validate(plan.parameters["dialogue_options"])
     phrase_review = "clip_phrase_review" in plan.versions
-    dialogue = dialogue_boundaries(analysis, phrase_edges=phrase_review)
+    dialogue = planned_boundaries(analysis, plan.versions)
     ranking_settings = clip_ranking_settings(plan)
     if prior_id := plan.parameters.get("retained_selection_job_id"):
         prior = context.repository.get_job(prior_id)
@@ -491,7 +491,7 @@ def style_render_candidates(context, selection, source, analysis):
         raise MediaError("invalid_clip_selection", "The saved transcript does not belong to the captured source.", stage="render")
     options = DialogueOptions.model_validate(plan.parameters["dialogue_options"])
     settings = clip_ranking_settings(plan)
-    dialogue = dialogue_boundaries(analysis, phrase_edges="clip_phrase_review" in plan.versions)
+    dialogue = planned_boundaries(analysis, plan.versions)
     binding, _, selection_hash = selection_identity(plan, source, analysis, dialogue, options, settings,
         passage_input_hash=selection.get("passage_review", {}).get("input_hash") if "clip_passages" in plan.versions else None)
     selection_hash = evidence_selection_hash(selection_hash, plan.versions, selection.get("clip_evidence"))
@@ -671,7 +671,7 @@ def _execute(context):
             from app.worker.transcript_drafts import transcript_drafts
             analysis = clip_speech(context)
             if (analysis.source_asset_id != source_record.id or candidates != transcript_drafts(
-                    dialogue_boundaries(analysis, phrase_edges="clip_phrase_review" in plan.versions),
+                    planned_boundaries(analysis, plan.versions),
                     DialogueOptions.model_validate(parameters["dialogue_options"]),
                     source_record.metadata.duration_us, selection["finalists"])):
                 raise MediaError("invalid_clip_selection", "Draft excerpts no longer match the captured transcript.", stage="render")

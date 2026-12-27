@@ -15,6 +15,9 @@ class SpeechLimits:
     max_response_bytes: int = 8 * 1024 * 1024
     overlap_us: int = 5_000_000
     max_chunks: int = 128
+    # Short second requests for speech the first reading missed. This Groq plan allows ten requests a minute.
+    max_retries: int = 20
+    retry_pause_seconds: float = 6.5
 
 
 @dataclass(frozen=True)

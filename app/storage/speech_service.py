@@ -1,5 +1,6 @@
 """Immutable raw-response and normalized transcript publication; durable jobs follow in P05."""
 from pathlib import Path
+import time
 
 from app.domain.base import new_id, utc_now
 from app.domain.hashing import digest
@@ -11,6 +12,7 @@ from app.media.probe import binary, probe_media
 from app.media.process import run_process
 from app.media.speech_audio import AUDIO_VERSION, measured_audio_origin, prepare_audio
 from app.media.speech_chunks import CHUNK_VERSION, MERGE_VERSION, complement, coverage_for, merge_chunks, plan_chunks, tail_repair_window
+from app.media.speech_retry import MIN_HOLE_US, MIN_REQUESTS_LEFT, RETRY_VERSION, fill_stretches, missing_stretches, plan_retries
 from app.providers.groq_speech import GroqTranscriptionProvider
 from app.providers.speech import AudioInput
 from app.providers.usage import request_with_retry
@@ -19,7 +21,7 @@ from app.providers.speech_normalization import NORMALIZER_VERSION, normalize_res
 from app.storage.asset_service import AssetService, RAW_SPEECH_VALIDATOR_VERSION, sha256_file
 from app.storage.proxy_service import ProxyService
 from app.storage.repository import StoreError
-from app.storage.resource_service import bounded_operation, capacity
+from app.storage.resource_service import bounded_operation, capacity, check_execution, current_execution
 
 
 def coverage_error(chunks):
@@ -92,9 +94,12 @@ class SpeechService:
         except MediaError as error:
             return self._failed(source, request, interval, digest(context), error)
         if len(windows) == 1:
-            return self._chunk(source, path, request, proxy, windows[0], context)
+            only = self._chunk(source, path, request, proxy, windows[0], context)
+            if only.outcome != "speech" or only.transcript.timing_granularity != "word":
+                return only
         input_hash = digest({"context": context, "windows": [w.model_dump() for w in windows],
-                             "chunker": CHUNK_VERSION, "merger": MERGE_VERSION,
+                             "chunker": CHUNK_VERSION, "merger": MERGE_VERSION, "retry": RETRY_VERSION,
+                             "max_retries": provider.limits.max_retries,
                              "repair_overlap_us": provider.limits.overlap_us, "max_chunks": provider.limits.max_chunks})
         cached = self.repository.find_speech_analysis(input_hash)
         if cached:
@@ -117,6 +122,13 @@ class SpeechService:
         except MediaError as error:
             # Every completed chunk is already durable even if merging fails.
             return self._failed(source, request, interval, input_hash, error, chunks=chunks)
+        transcript, conflicts, retried = self._recover(source, path, request, proxy, context, interval, chunks, transcript,
+                                                      conflicts, analysis_id)
+        if len(windows) == 1 and not retried:
+            return chunks[0]
+        chunks = sorted([*chunks, *retried], key=lambda c: (c.source_interval.start_us, c.source_interval.end_us))
+        if retried:
+            warnings.append("Some speech missing from the first reading was recovered by transcribing those seconds again.")
         coverage = coverage_for(interval, chunks, conflicts)
         warnings = list(dict.fromkeys([w for c in chunks for w in c.warnings] + warnings))
         error = None
@@ -134,6 +146,39 @@ class SpeechService:
             request=request, outcome=outcome, transcript=transcript, error=error, warnings=warnings, created_at=utc_now(),
             chunk_analysis_ids=[c.id for c in chunks], coverage=coverage)
         return self.repository.register_speech_analysis(record, [])
+
+    def _recover(self, source, path, request, proxy, context, interval, chunks, transcript, conflicts, analysis_id):
+        """Transcribe audible seconds without words once more. Never lose the first reading over it."""
+        if transcript is None or transcript.timing_granularity != "word" or any(c.outcome == "failed" for c in chunks):
+            return transcript, conflicts, []
+        execution, limits = current_execution(), self.provider.limits
+        if not limits.max_retries or execution and (
+                execution.service.remaining_provider_requests(execution.record.id) < MIN_REQUESTS_LEFT + limits.max_retries):
+            return transcript, conflicts, []
+        edges = [interval.start_us, *(t for w in transcript.words for t in (w.source.start_us, w.source.end_us)), interval.end_us]
+        energy = ()
+        if any(b - a >= MIN_HOLE_US for a, b in zip(edges[::2], edges[1::2])):
+            from audio_analyzer import measure_source_energy
+            energy = measure_source_energy(path, self.store).windows
+        retried = []
+        for window in plan_retries(missing_stretches(transcript, conflicts, interval, energy), interval, limits.max_retries):
+            length = window.interval.end_us - window.interval.start_us
+            if (len(chunks) + len(retried) >= limits.max_chunks or length > limits.max_duration_us
+                    or any(c.source_interval == window.interval for c in chunks)):
+                continue
+            resume = time.monotonic() + limits.retry_pause_seconds
+            while (left := resume - time.monotonic()) > 0:
+                check_execution()
+                time.sleep(min(.5, left))
+            reading = self._chunk(source, path, request, proxy, window.interval, context)
+            if reading.outcome == "failed" and automatic(reading.error):
+                break  # The provider is busy. The first reading stands.
+            transcript, filled = fill_stretches(transcript, reading.transcript, window.stretches, analysis_id=analysis_id)
+            if filled:
+                retried.append(reading)
+                conflicts = [c for c in conflicts if not any(s.disputed and s.interval.start_us <= c.start_us
+                                                             and c.end_us <= s.interval.end_us for s in filled)]
+        return transcript, conflicts, retried
 
     def _failed(self, source, request, interval, input_hash, error, *, chunks=()):
         record = SpeechAnalysis(id=new_id(), source_asset_id=source.id, proxy_id=request.proxy_id,

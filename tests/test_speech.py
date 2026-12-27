@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from app.core.settings import get_settings, initialize_storage
 from app.domain.base import new_id
 from app.domain.records import ProjectCreate
-from app.domain.speech import SpeechAnalysis, TranscriptionRequest
+from app.domain.speech import SpeechAnalysis, TranscriptionRequest, text_key
 from app.domain.timeline import EditSnapshot, Interval
 from app.media.errors import MediaError
 from app.providers.groq_speech import GroqTranscriptionProvider
@@ -200,12 +200,12 @@ def test_reversed_segment_with_conflicting_words_leaves_an_explicit_source_gap()
     assert [i.start_us for i in transcript.segments] == [2_975_100_000, 2_975_700_000]
     assert not transcript.words and any("reversed" in warning for warning in warnings)
 
-    # An independently complete, ordered word track can time the whole text.
+    # An ordered word track can time the whole text, whatever the phrase track says.
     payload["words"][3].update(start=.62, end=.65)
     gaps = []
     transcript, _ = normalized(payload, timing_conflicts=gaps)
     assert not gaps and not transcript.segments and transcript.timing_granularity == "word"
-    assert transcript.text == payload["text"] and len(transcript.words) == 5
+    assert text_key(transcript.text) == text_key(payload["text"]) and len(transcript.words) == 5
 
 
 @pytest.mark.parametrize("start,end", [(.55, .05), (.95, .45), (.55, .55), (1.1, .45)])
@@ -299,12 +299,13 @@ def test_silence_and_language_mismatch_are_explicit():
     assert normalized(payload)[0].language == "hi"
 
 
-def test_monotonic_overlap_is_preserved_with_warning():
+def test_an_early_onset_moves_to_the_end_of_the_previous_word():
     payload = response()
     payload["words"][0]["end"] = 0.8
     transcript, warnings = normalized(payload)
-    assert transcript.words[0].source.end_us == 800_000
-    assert any("overlapping" in warning for warning in warnings)
+    assert [(w.source.start_us, w.source.end_us) for w in transcript.words] == [(120_000, 800_000), (800_000, 920_000)]
+    assert transcript.words[0].confidence == 0.9
+    assert any("repaired" in warning for warning in warnings)
 
 
 @pytest.fixture
@@ -346,7 +347,7 @@ def imported(repo, path):
 
 class FakeProvider:
     provider, model, version = "offline", "fixture", "fixture-v1"
-    limits = SpeechLimits()
+    limits = SpeechLimits(max_retries=0)  # One fixed reply, whatever is asked.
 
     def __init__(self, payload=None, error=None):
         self.body = json.dumps(payload if payload is not None else response()).encode()

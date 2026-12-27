@@ -9,7 +9,8 @@ from app.domain.timeline import Interval
 from pydantic import Field, model_validator
 
 
-BOUNDARY_VERSION = "dialogue-boundaries-v1"
+LEGACY_BOUNDARY_VERSION = "dialogue-boundaries-v1"
+BOUNDARY_VERSION = "dialogue-boundaries-v2"
 SELECTOR_VERSION = "dialogue-selector-v1"
 PROMPT_VERSION = "dialogue-selection-prompt-v1"
 LEGACY_PASSAGE_PROMPT_VERSION = "dialogue-shortlist-passages-v2"
@@ -19,6 +20,9 @@ TRANSCRIPT_SELECTOR_VERSION = "dialogue-whole-transcript-v1"
 LEGACY_TRANSCRIPT_PROMPT_VERSION = "dialogue-whole-transcript-prompts-v1"
 TRANSCRIPT_PROMPT_VERSION = "dialogue-whole-transcript-prompts-v2"
 PAUSE_US = 700_000
+# Speech without punctuation still needs lines a cut can start or end on. The longer a line runs,
+# the shorter the pause that ends it.
+LINE_BREAKS = ((4_000_000, 250_000), (8_000_000, 60_000), (14_000_000, 0))
 SENTENCE_END = ".?!…。！？؟"
 CLOSING_MARKS = "\"'”’»)]}」』 "
 COMMON_ABBREVIATIONS = {"dr.", "mr.", "mrs.", "ms.", "prof.", "e.g.", "i.e."}
@@ -106,7 +110,18 @@ def punctuated_words(transcript):
     return word_texts, transcript.text
 
 
-def dialogue_boundaries(analysis: SpeechAnalysis, *, phrase_edges=False) -> DialogueBoundaries:
+def breaks_line(length_us, pause_us):
+    return any(length_us >= length and pause_us >= pause for length, pause in LINE_BREAKS)
+
+
+def planned_boundaries(analysis: SpeechAnalysis, versions) -> DialogueBoundaries:
+    """Divide the transcript the way the job's captured versions did."""
+    phrases = "clip_phrase_review" in versions
+    return dialogue_boundaries(analysis, phrase_edges=phrases,
+        word_lines=phrases and versions.get("dialogue_boundaries") != LEGACY_BOUNDARY_VERSION)
+
+
+def dialogue_boundaries(analysis: SpeechAnalysis, *, phrase_edges=False, word_lines=False) -> DialogueBoundaries:
     transcript = analysis.transcript
     coverage = analysis.coverage or SpeechCoverage(covered_intervals=[analysis.source_interval])
     timing = transcript.timing_granularity
@@ -154,6 +169,8 @@ def dialogue_boundaries(analysis: SpeechAnalysis, *, phrase_edges=False) -> Dial
                 boundaries.append("timed_phrase")
             if ends_sentence(previous.text):
                 boundaries.append("punctuation")
+            elif word_lines and timing == "word" and separation < PAUSE_US and breaks_line(group_end - group_start, separation):
+                boundaries.append("line_length")
             if separation >= PAUSE_US:
                 boundaries.append("pause")
             if previous.speaker_id is not None and item.speaker_id is not None and previous.speaker_id != item.speaker_id:

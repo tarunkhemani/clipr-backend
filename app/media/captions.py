@@ -10,6 +10,8 @@ from app.domain.timeline import CaptionStyle, Interval, Transcript
 from app.media.errors import MediaError
 
 CAPTION_VERSION = "captions-v1"
+# The renderer works in steps of 10 ms, so a cut through a word can leave a piece too short to draw.
+SHORTEST_PIECE_US = 20_000
 
 
 def seconds_us(value) -> int:
@@ -91,6 +93,8 @@ def track_from_entries(entries: list[dict], duration_us: int, *, style=None,
             if granularity not in {"word", "segment"}:
                 raise ValueError("Unknown caption timing granularity")
             precise = granularity == "word"
+            if precise and right - left < SHORTEST_PIECE_US <= end - start:
+                continue
             if precise:
                 if len(text.split()) != 1:
                     raise ValueError("A timed word cannot contain a phrase")
@@ -125,10 +129,8 @@ def track_from_transcript(transcript: Transcript, duration_us: int, **options) -
 
 
 def fit_clip_phrases(track, width=1080, height=1920):
-    """Fit unsplit provider phrases while retaining their measured intervals."""
+    """Shrink the type until every cue fits, keeping its measured intervals."""
     from app.media.ass_captions import layout_group
-    if all(group.words for group in track.groups):
-        return track
     styles = [track.style, *(track.style.model_copy(update={"size": size, "max_lines": 4, "chars_per_line": 100})
                              for size in (64, 54, 46, 38, 32))]
     for style in styles:

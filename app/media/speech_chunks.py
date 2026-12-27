@@ -1,15 +1,24 @@
 """Bounded source windows, occurrence-aware merging and explicit coverage gaps."""
+from difflib import SequenceMatcher
 from uuid import UUID, uuid5
 
 from app.domain.speech import CoverageGap, SpeechCoverage
-from app.domain.timeline import Interval, Transcript
+from app.domain.timeline import Interval, Transcript, Word
 from app.media.errors import MediaError
 from app.media.speech_audio import WAV_HEADER_BUDGET
 from app.providers.speech_normalization import text_key
+from app.providers.word_timing import SHORTEST_WORD_US, share_time
 
 CHUNK_VERSION = "speech-chunks-v1"
-MERGE_VERSION = "speech-occurrence-merge-v2"
+MERGE_VERSION = "speech-occurrence-merge-v3"
 MAX_BOUNDARY_PAIRS = 250_000
+# Two readings of one seam must share this many words, each within a second, before one can replace the other.
+MIN_SEAM_ANCHORS = 2
+SEAM_TOLERANCE_US = 1_000_000
+# Neighbouring words from two readings that only touch are not a disagreement.
+TOUCHING_US = 200_000
+# One chunk without word times does not cost a long video all of its own.
+MAX_ESTIMATED_SHARE = 0.2
 
 
 def plan_chunks(duration_us, limits):
@@ -143,12 +152,76 @@ def _join(left, right):
     return combined, conflicts
 
 
+def _separate(items, first, last):
+    """Give words that touch across a seam a clean edge."""
+    for index in range(max(1, first), min(last, len(items))):
+        (a, a_text, a_word, a_edge), (b, b_text, b_word, b_edge) = items[index - 1], items[index]
+        if b.start_us >= a.end_us:
+            continue
+        if b.start_us - a.start_us >= SHORTEST_WORD_US:
+            a = Interval(start_us=a.start_us, end_us=b.start_us)
+        elif b.end_us - a.end_us >= SHORTEST_WORD_US:
+            b = Interval(start_us=a.end_us, end_us=b.end_us)
+        items[index - 1] = (a, a_text, a_word.model_copy(update={"source": a}), a_edge)
+        items[index] = (b, b_text, b_word.model_copy(update={"source": b}), b_edge)
+    return items
+
+
+def _join_seam(left, right):
+    """Read a seam once: the left chunk up to a word both chunks heard, then the right chunk.
+
+    Returns None when the readings share too little to show where they line up.
+    """
+    if any(item[2] is None for item in (*left[-1:], *right[:1])):
+        return None
+    floor, ceiling = right[0][0].start_us, max(item[0].end_us for item in left[-200:])
+    first = next((i for i, item in enumerate(left) if item[0].end_us > floor), len(left))
+    a, b = left[first:], [item for item in right if item[0].start_us < ceiling]
+    if len(a) * len(b) > MAX_BOUNDARY_PAIRS:
+        return None
+    blocks = SequenceMatcher(None, [text_key(item[1]) for item in a], [text_key(item[1]) for item in b],
+                             autojunk=False).get_matching_blocks()
+
+    def middle(item):
+        return (item[0].start_us + item[0].end_us) // 2
+
+    anchors = [(block.a + k, block.b + k) for block in blocks for k in range(block.size)
+               if text_key(a[block.a + k][1]) and abs(middle(a[block.a + k]) - middle(b[block.b + k])) <= SEAM_TOLERANCE_US]
+    if len(anchors) < MIN_SEAM_ANCHORS:
+        return None
+    i, j = min(anchors, key=lambda pair: abs(2 * middle(a[pair[0]]) - floor - ceiling))
+    kept = max(a[i], b[j], key=lambda item: item[3])  # The reading farther from its own chunk edge.
+    joined = [*left[:first + i], kept, *right[j + 1:]]
+    if any(y[0].start_us < x[0].start_us for x, y in zip(joined[max(0, first + i - 1):], joined[first + i:first + i + 2])):
+        return None
+    return _separate(joined, first + i, first + i + 2)
+
+
+def _estimated_words(chunk):
+    """Divide each measured phrase between its words, by length."""
+    transcript, words = chunk.transcript, []
+    for span, text in zip(transcript.segments, transcript.segment_texts):
+        for word in share_time([t for t in text.split() if text_key(t)], span.start_us, span.end_us):
+            if word.end_us - word.start_us < SHORTEST_WORD_US:
+                return None
+            words.append(Word(id=uuid5(UUID(chunk.id), f"estimated:{len(words)}").hex, text=word.text,
+                              source=Interval(start_us=word.start_us, end_us=word.end_us)))
+    return words
+
+
 def merge_chunks(chunks, *, analysis_id, source_asset_id):
     transcripts = [c.transcript for c in chunks if c.transcript]
     if not transcripts:
         return None, [], []
     word_timing = all(t.timing_granularity == "word" for t in transcripts)
-    warnings, conflicts, items = [], [], []
+    warnings, conflicts, items, estimates = [], [], [], {}
+    coarse = [c for c in chunks if c.transcript and c.transcript.timing_granularity != "word"]
+    if coarse and (sum(len(c.transcript.text.split()) for c in coarse)
+                   <= MAX_ESTIMATED_SHARE * sum(len(t.text.split()) for t in transcripts)):
+        estimates = {c.id: _estimated_words(c) for c in coarse}
+        word_timing = all(estimates.values())
+        if word_timing:
+            warnings.append("Part of the transcript has only phrase timing. Its word times are estimated within each phrase.")
     languages = {t.language for t in transcripts}
     if len(languages) > 1:
         warnings.append("Chunks report multiple languages; original language labels remain on each chunk.")
@@ -158,13 +231,18 @@ def merge_chunks(chunks, *, analysis_id, source_asset_id):
         transcript = chunk.transcript
         if transcript is None:
             continue
-        if transcript.timing_granularity == "word":
-            next_items = [(w.source, w.text, w if word_timing else None) for w in transcript.words]
+        if transcript.timing_granularity == "word" or word_timing:
+            next_items = [(w.source, w.text, w if word_timing else None) for w in estimates.get(chunk.id) or transcript.words]
         else:
             next_items = [(i, text, None) for i, text in zip(transcript.segments, transcript.segment_texts)]
         next_items = [(*item, min(item[0].start_us - chunk.source_interval.start_us,
                                  chunk.source_interval.end_us - item[0].end_us)) for item in next_items]
-        items, gaps = _join(items, next_items)
+        joined, gaps = _join(items, next_items)
+        if gaps and (seam := _join_seam(items, next_items)):
+            joined, gaps = seam, []
+        elif gaps and word_timing and sum(gap.end_us - gap.start_us for gap in gaps) <= TOUCHING_US:
+            joined, gaps = _separate(joined, 1, len(joined)), []
+        items = joined
         conflicts.extend(gaps)
     if conflicts:
         warnings.append("Chunk boundary readings disagree or have ambiguous timing. Both readings are retained; review the marked gaps.")
