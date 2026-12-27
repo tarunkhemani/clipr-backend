@@ -132,6 +132,7 @@ def capture_batch(connection, job):
         .where(t.assets.c.id.in_(asset_ids), ~sa.exists().where(journal.c.asset_id == t.assets.c.id,
             journal.c.state.in_(("deleting", "expired")))))}
     instruction = PublishingInstruction.model_validate(intent)
+    captions = instruction.instagram.consent.metadata if instruction.instagram else None
     deadline = time_us(job.updated_at + STAGING_HOLD) if authorized_accounts(instruction) else None
     files, holds, seen_assets, seen_numbers, protected_checksums = [], [], set(), set(), set()
     cards = result["data"].get("clips")
@@ -142,6 +143,7 @@ def capture_batch(connection, job):
         number, asset_id = card.get("clip_number"), card.get("asset_id")
         asset = assets.get(asset_id) if isinstance(asset_id, str) else None
         if (asset is None or not valid_clip_number(number) or asset_id in seen_assets or number in seen_numbers
+                or (isinstance(captions, tuple) and number > len(captions))
                 or asset.metadata.kind != "video" or asset.media_type != "video/mp4" or asset.provenance.origin != "derived"):
             holds.append(PublishingHold(reason="invalid_final_clip", clip_number=number if valid_clip_number(number) else None))
             continue
@@ -316,7 +318,7 @@ class PublishingQueue:
             elif instruction.instagram or consent:
                 connection.execute(t.publishing_metadata.insert(), [
                     dict(delivery_id=item.id, approved_us=instruction.instagram.approved_us if instruction.instagram else now_us,
-                         record=(instruction.instagram.consent.metadata if instruction.instagram
+                         record=(instruction.instagram.consent.for_clip(item.clip.clip_number) if instruction.instagram
                                  else consent.for_platform(item.account.platform)).model_dump(mode="json"))
                     for item in planned])
             connection.execute(t.publishing_reservations.insert(), [dict(delivery_id=delivery.id, platform=delivery.account.platform,

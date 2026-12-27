@@ -27,8 +27,14 @@ class InstagramConsent(Contract):
     rights_confirmed: StrictBool
     confirmed: StrictBool
     interval_minutes: int = Field(strict=True, ge=60, le=60)
-    metadata: ApprovedReelCaption
+    metadata: ApprovedReelCaption | Annotated[tuple[ApprovedReelCaption, ...], Field(min_length=1, max_length=5)]
     download_confirmed: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+
+    def for_clip(self, number: int) -> ApprovedReelCaption:
+        # Render failures leave gaps. Never shift captions to the next successful Reel.
+        if isinstance(self.metadata, tuple):
+            return self.metadata[number - 1]
+        return self.metadata
 
     @model_validator(mode="after")
     def explicit_consent(self):

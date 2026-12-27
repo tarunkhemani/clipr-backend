@@ -216,9 +216,12 @@ class PublishingIntake:
                 if video_id != video_key(request.source_url):
                     raise StoreError("publishing_link_changed", "Confirm the link in the saved draft.", 409)
                 try:
-                    draft.effective_options()
+                    options = draft.effective_options()
                 except ValidationError as error:
                     raise StoreError("invalid_clip_preferences", "Choose a minimum clip length at or below the maximum.") from error
+                captions = request.consent.metadata
+                if isinstance(captions, tuple) and len(captions) != options.max_choices:
+                    raise StoreError("caption_count_mismatch", "Approve one Reel caption for each requested clip.")
                 binding = declared_original(connection, owner_id, video_id)
                 saved = AcceptedInstagramLink(approval=request, draft=draft.model_copy(update={"url": request.source_url}),
                     original=original_identity(binding) if binding else None)

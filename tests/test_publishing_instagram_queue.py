@@ -110,6 +110,58 @@ def test_rejects_invalid_instagram_instruction(repo, owner, changes, expected):
     assert not rows(repo, t.publishing_intake) and not rows(repo, t.publishing_intents)
 
 
+@pytest.mark.parametrize("count, failed", [(4, None), (5, None), (5, 2)])
+def test_numbered_captions_survive_retry_and_partial_render(repo, owner, count, failed):
+    identity, client = owner
+    project, revision = save_link(client, URL, "numbered", count=count)
+    declare(client, register_upload(repo, b"original"), URL)
+    body = request_for(revision)
+    captions = [request_for(revision, caption=text)["consent"]["metadata"]
+                for text in (*CAPTIONS, "Third", "", "Fifth")[:count]]
+    body["consent"]["metadata"] = captions
+    receipt = enqueue(client, project, body)
+    assert receipt["consent"]["metadata"] == captions
+    assert enqueue(client, project, body) == receipt
+    changed = deepcopy(body)
+    changed["consent"]["metadata"][1]["reel_caption"] += " edit"
+    assert client.post(f"{PREFIX}/projects/{project}/queue", json=changed).status_code == 409
+
+    worker = Worker(repo)
+    worker.queue.clock = identity.clock
+    claim = claim_render(worker.queue, worker.intake.promote_next())
+    numbers = [n for n in range(1, count + 1) if n != failed]
+    for n in numbers:
+        register_clip(worker.queue, claim, n, f"render {n}".encode())
+    if failed:
+        register_clip(worker.queue, claim, count + 1, b"outside approval")
+    complete_render(worker.queue, claim, failed_number=failed)
+    restarted = Worker(repo)
+    restarted.publishing.clock = identity.clock
+    assert restarted.publishing.expand_next()
+    entry, = client.get(PREFIX + "/overview").json()
+    assert entry["receipt"]["consent"]["metadata"] == captions
+    assert [item["clip_number"] for item in entry["reels"]] == numbers
+    for item in entry["reels"]:
+        approved = PublishingMetadata(repo).approved(item["id"])
+        assert approved.model_dump() == item["metadata"] == captions[item["clip_number"] - 1]
+
+
+@pytest.mark.parametrize("size", [0, 3, 4, 5, 6])
+def test_reject_incomplete_or_invalid_caption_list(repo, owner, size):
+    _, client = owner
+    project, revision = save_link(client, URL, "invalid list", count=4)
+    body = request_for(revision)
+    captions = [dict(body["consent"]["metadata"]) for _ in range(size)]
+    if size == 4:
+        captions[-1]["reel_caption"] = " "
+    body["consent"]["metadata"] = captions
+    response = client.post(f"{PREFIX}/projects/{project}/queue", json=body)
+    assert response.status_code == 422
+    if size in (3, 5):
+        assert response.json()["error"]["code"] == "caption_count_mismatch"
+    assert not rows(repo, t.publishing_intake)
+
+
 def test_owner_only_and_ordinary_creation(repo, owner):
     identity, client = owner
     project, revision = save_link(client, URL, "owner")

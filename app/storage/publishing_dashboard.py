@@ -90,7 +90,8 @@ def _item(db, binding, row, now):
     link = None
     if row.state == "published" and row.post_id:
         link = row.permalink if row.platform == "instagram" else f"https://www.youtube.com/shorts/{row.post_id}"
-    consent = binding.consent.metadata if isinstance(binding, InstagramBinding) else binding.consent.for_platform(row.platform)
+    consent = (binding.consent.for_clip(row.clip_number) if isinstance(binding, InstagramBinding)
+               else binding.consent.for_platform(row.platform))
     metadata = row.record or consent.model_dump(mode="json")
     version = digest([row.delivery_id, row.state, row.scheduled_us, row.record, row.operation_id, row.error_code])
     return dict(id=row.delivery_id, version=version, asset_id=row.asset_id, clip_number=row.clip_number,

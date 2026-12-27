@@ -59,6 +59,47 @@ class StalledReels(Reels):
         return super().media_publish(token, account, creation_id=creation_id)
 
 
+def test_numbered_captions_reach_matching_instagram_uploads(repo, owner, mp4s):
+    identity, client = owner
+    clock = identity.clock
+    worker = Worker(repo)
+    worker.queue.clock = clock
+    declare(client, register_upload(repo, mp4s[-1]), URL)
+    project, revision = save_link(client, URL, "numbered")
+    captions = [*CAPTIONS, "Third", "", "Last one #Final"]
+    body = request_for(revision)
+    body["consent"]["metadata"] = [request_for(revision, caption=caption)["consent"]["metadata"]
+                                   for caption in captions]
+    enqueue(client, project, body)
+    claim = claim_render(worker.queue, worker.intake.promote_next())
+    for number, payload in enumerate(mp4s[:5], 1):
+        register_clip(worker.queue, claim, number, payload)
+    complete_render(worker.queue, claim)
+    store = PrivateStore(clock)
+    simulator = Reels(store, clock)
+    adapter = InstagramAdapter(repo, store, simulator, sign_get=simulator.sign, clock=clock, instagram_owner="owner")
+    provider = ConnectedProvider(identity.service(repo), "owner", adapter)
+    publisher = Publisher(repo, store, {INSTAGRAM: provider}, max_bytes=1_000_000, clock=clock, instagram_owner="owner")
+    publisher.dispatch.set_paused(False)
+    for _ in captions:
+        assert publisher.prepare_next()
+    for number in range(5):
+        due = from_us(slots(repo, INSTAGRAM)[number].scheduled_us)
+        clock.now = max(clock.now, due - 15 * MINUTE)
+        assert publisher.deliver_next(INSTAGRAM)
+        clock.now += MINUTE
+        assert publisher.deliver_next(INSTAGRAM)
+        clock.now = max(clock.now, due)
+        assert publisher.deliver_next(INSTAGRAM)
+        if number == 0:  # The simulator drops the first publish receipt.
+            clock.now += MINUTE
+            assert publisher.deliver_next(INSTAGRAM)
+    assert [text for text, _ in simulator.requests] == captions
+    assert [data for _, data in simulator.posts.values()] == mp4s[:5]
+    assert [item.state for item in slots(repo, INSTAGRAM)] == ["published"] * 5
+    assert simulator.publishes == [simulator.publishes[0] + i * HOUR for i in range(5)]
+
+
 def test_two_links_reels_after_midnight_stall_and_restart(repo, offline, mp4s, tmp_path):
     clock = offline.clock
     first_due = datetime(2026, 12, 27, 23, 30, tzinfo=IST)
