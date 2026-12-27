@@ -76,9 +76,11 @@ def record_job(connection, sequence, job_id):
     binding = instruction.instagram if "approval" in row.request else instruction.simulation
     if binding is None or binding.owner_id != row.owner_id:
         raise StoreError("idempotency_conflict", "This key already belongs to another submission.", 409)
-    if instruction.instagram and (instruction.instagram.sequence != sequence
-            or instruction.instagram.original.model_dump(mode="json") != row.request["original"]):
-        raise PromotionChanged()
+    if instruction.instagram:
+        link = AcceptedInstagramLink.model_validate(row.request)
+        if (binding.sequence != sequence or binding.original != link.original
+                or binding.consent != link.approval.consent):
+            raise PromotionChanged()
     connection.execute(queue.update().where(queue.c.sequence == sequence)
                        .values(state="promoted", job_id=job_id, reason=None, next_check_us=None))
 
@@ -220,7 +222,7 @@ class PublishingIntake:
                 binding = declared_original(connection, owner_id, video_id)
                 saved = AcceptedInstagramLink(approval=request, draft=draft.model_copy(update={"url": request.source_url}),
                     original=original_identity(binding) if binding else None)
-                if binding is None:
+                if binding is None and not request.consent.download_confirmed:
                     state, reason = "needs_original", "publishing_original_required"
             pending = connection.scalar(sa.select(sa.func.count()).select_from(queue).where(
                 queue.c.state.in_((*WAITING, "needs_original"))))

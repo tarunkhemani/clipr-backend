@@ -7,6 +7,7 @@ import pytest
 
 from app.api.publishing import PREFIX
 from app.domain.publishing_delivery import MAX_FAILURES
+from app.domain.records import Provenance
 from app.publisher import instagram_graph, instagram_runtime
 from app.publisher.instagram import ProviderRefusal, RateLimited
 from app.storage import tables as t
@@ -17,7 +18,7 @@ from test_publisher import slots
 from test_publishing_access import IdentityFixture, connect, owner_client
 from test_publishing_instagram import assert_redacted, mp4
 from test_publishing_instagram_queue import CAPTIONS, declare, enqueue, register_upload, request_for, save_link
-from test_publishing_queue import URL, claim_render, complete_render, register_clip, repo, rows
+from test_publishing_queue import URL, claim_render, complete_render, media_fixture, register_clip, repo, rows
 from test_publishing_staging import PrivateStore
 
 ACCOUNT = "12345678"
@@ -65,7 +66,7 @@ class FakeGraph:
 
 
 @pytest.fixture
-def scene(repo, mp4, monkeypatch):
+def scene(repo, mp4, monkeypatch, request):
     identity = IdentityFixture()
     identity.ids["instagram"] = ACCOUNT
     clock = identity.clock
@@ -78,11 +79,22 @@ def scene(repo, mp4, monkeypatch):
     with owner_client(repo, identity, instagram_queue=True) as client:
         connect(client, "instagram")
         project, revision = save_link(client, URL, "PUB15 generated media", count=2)
-        original = register_upload(repo, media)
-        declare(client, original, URL)
-        enqueue(client, project, request_for(revision, account=ACCOUNT))
+        source_kind = getattr(request, "param", "upload")
+        approval = request_for(revision, account=ACCOUNT)
+        source = None
+        if source_kind == "upload":
+            original = register_upload(repo, media)
+            declare(client, original, URL)
+        else:
+            approval["consent"]["download_confirmed"] = True
+            provenance = Provenance(origin="provider", provider=source_kind, source_identity=URL)
+            source, path = media_fixture(repo, media, provenance=provenance)
+            repo.register_asset(source, path)
+            original = source.id
+        assert enqueue(client, project, approval)["state"] == "waiting"
         job = worker.intake.promote_next()
-        claim = claim_render(worker.queue, job)
+        assert worker.queue.plan_for(job).parameters.get("publishing_direct_import", False) == (source is not None)
+        claim = claim_render(worker.queue, job, source=source)
         register_clip(worker.queue, claim, 1, media)
         # A different MP4 checksum prevents account-level deduplication of the second result.
         register_clip(worker.queue, claim, 2, media + b"\x00\x00\x00\x08free")
@@ -98,6 +110,7 @@ def scene(repo, mp4, monkeypatch):
         yield publisher, clock, graph, client, original
 
 
+@pytest.mark.parametrize("scene", ["upload", "youtube"], indirect=True)
 def test_real_queue_is_dormant_then_confirms_exact_reel(repo, scene, caplog):
     build, clock, graph, client, _ = scene
     dormant = build()
@@ -126,6 +139,16 @@ def test_real_queue_is_dormant_then_confirms_exact_reel(repo, scene, caplog):
     item = client.get(PREFIX + "/overview").json()[0]["reels"][0]
     assert item["link"] == LINK and item["published_at"] and item["metadata"]["reel_caption"] == CAPTIONS[0]
     assert_redacted(repo, caplog)
+
+
+@pytest.mark.parametrize("scene", ["wikimedia_commons"], indirect=True)
+def test_unapproved_import_provenance_cannot_publish(repo, scene):
+    build, _, graph, client, _ = scene
+    publisher = build(sending_enabled=True)
+    assert publisher.prepare_next()
+    assert not publisher.deliver_next("instagram") and not graph.creates
+    assert not rows(repo, t.publishing_deliveries)
+    assert client.get(PREFIX + "/overview").json()[0]["reels"] == []
 
 
 @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])

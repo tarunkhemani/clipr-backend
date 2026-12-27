@@ -261,7 +261,7 @@ class AssetService:
         return self.repository.register_asset(record, path, alias=(kind, legacy_id, item))
 
     @bounded_operation("youtube_import", resource="import", busy_code="imports_busy")
-    def import_youtube(self, youtube_url):
+    def import_youtube(self, youtube_url, *, allow_fallback=True):
         from app.core.settings import get_settings
         from app.media.youtube import canonical_youtube_url, download_commons_copy, downloaded_video, source_validation
         from app.providers.retry import ProviderError
@@ -275,7 +275,7 @@ class AssetService:
                 self._save_replay_fixture(attempt, asset, info.get("synthetic_replay"))
                 return asset
         except ProviderError as error:
-            if error.code != "provider_verification_required":
+            if not allow_fallback or error.code != "provider_verification_required":
                 raise
             settings = get_settings()
             limits = ImportLimits.configured(youtube=True)

@@ -625,7 +625,10 @@ def _execute(context):
             if any(a.state == "stale" for a in attempts):
                 source = assets.interrupted_youtube_source(job.id, parameters["url"])
             if source is None:
-                source = assets.import_youtube(parameters["url"])
+                if parameters.get("publishing_direct_import"):
+                    source = assets.import_youtube(parameters["url"], allow_fallback=False)
+                else:
+                    source = assets.import_youtube(parameters["url"])
         return StageOutput(artifact_ids=[source.id], data={"source_asset_id": source.id})
     if stage == "transcription":
         if parameters.get("manual_source"):

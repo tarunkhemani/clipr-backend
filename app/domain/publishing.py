@@ -28,6 +28,7 @@ class InstagramConsent(Contract):
     confirmed: StrictBool
     interval_minutes: int = Field(strict=True, ge=60, le=60)
     metadata: ApprovedReelCaption
+    download_confirmed: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def explicit_consent(self):
@@ -93,8 +94,14 @@ class InstagramBinding(Contract):
     sequence: PositiveInt
     approved_us: TimeUs
     video_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{11}$")]
-    original: OriginalIdentity
+    original: OriginalIdentity | None
     consent: InstagramConsent
+
+    @model_validator(mode="after")
+    def source_approval(self):
+        if self.original is None and not self.consent.download_confirmed:
+            raise ValueError("Confirm authorized retrieval or attach the original")
+        return self
 
 
 class PublishingInstruction(Contract):

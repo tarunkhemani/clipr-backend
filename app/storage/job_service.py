@@ -104,7 +104,8 @@ class JobService:
         video_id = video_key(approval.source_url)
         with self.repository.engine.connect() as connection:
             original = declared_original(connection, self.publishing_owner, video_id)
-        if original is None or link.original != original_identity(original):
+        # An explicitly approved direct import is bound to this job's validated checkpoint.
+        if link.original is not None and (original is None or link.original != original_identity(original)):
             raise StoreError("publishing_original_required", "Attach an authorized original before publishing.", 409)
         consent = approval.consent
         account = PublishingAccount(platform="instagram", account_id=consent.account.account_id)
@@ -113,11 +114,14 @@ class JobService:
             interval_minutes=consent.interval_minutes, instagram=InstagramBinding(owner_id=self.publishing_owner,
                 sequence=sequence, approved_us=approved_us, video_id=video_id, original=link.original, consent=consent))
         parameters = link.draft.model_dump(exclude={"kind", "file_mode", "url"})
-        parameters["source_asset_id"] = original.asset_id
+        if link.original:
+            parameters["source_asset_id"] = original.asset_id
+        else:
+            parameters["url"] = approval.source_url
         return self.submit_creation("clip_extraction", parameters, client_id=approval.client_id,
             idempotency_key=approval.idempotency_key, project_id=project_id, expected_revision=approval.expected_revision,
-            saved_request_hash=request_hash, automatic_file=True, intake_sequence=sequence,
-            publishing_intent=(approval, instruction, original))
+            saved_request_hash=request_hash, automatic_file=link.original is not None, intake_sequence=sequence,
+            publishing_intent=(approval, instruction, original if link.original else None))
 
     def submit_saved_creation(self, project_id, request, *, intake_sequence=None):
         from app.storage.draft_service import DraftService
@@ -433,6 +437,8 @@ class JobService:
                 if publishing_intent and any(a.platform == "instagram" for a in authorized_accounts(publishing_intent[1])):
                     from app.media.versions import REEL_EXPORT
                     plan_parameters["publishing_export"] = REEL_EXPORT
+                if instagram and instagram.original is None:
+                    plan_parameters["publishing_direct_import"] = True
                 if not project_id:
                     project = self.repository.create_project(ProjectCreate(name=name, kind=kind), connection=connection)
                 if instagram:
@@ -454,7 +460,8 @@ class JobService:
                     request_hash=request_hash, scope=scope, estimate=estimate, connection=connection, admission_checked=True)
                 if publishing_intent:
                     creation, instruction, binding = publishing_intent
-                    verify_original(connection, binding, source)
+                    if binding is not None:
+                        verify_original(connection, binding, source)
                     save_intent(connection, job.id, creation, instruction)
                 if intake_sequence is not None:
                     record_job(connection, intake_sequence, job.id)

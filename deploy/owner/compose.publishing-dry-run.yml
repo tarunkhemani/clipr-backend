@@ -6,6 +6,7 @@ services:
     environment:
       CLIPR_DATA_DIR: /data
       CLIPR_INSTAGRAM_QUEUE_ENABLED: "true"
+      CLIPR_PUBLISHER_SEND_ENABLED: "false"
     ports: !override ["127.0.0.1:18000:8000"]
     volumes: !override ["/var/lib/freeclip/publishing-dry-run:/data"]
   worker:

@@ -29,6 +29,10 @@ services:
     env_file:
       - /etc/freeclip/workspace.env
       - /etc/freeclip/owner-session.env
+      - path: /etc/freeclip/publisher-api.env
+        required: false
+    environment:
+      CLIPR_PUBLISHER_SEND_ENABLED: ${FREECLIP_PUBLISHER_SEND_ENABLED:-false}
     command: [python, -B, -m, uvicorn, "main:app", --host, 0.0.0.0, --port, "8000", --no-access-log]
     ports: ["127.0.0.1:8000:8000"]
     volumes: ["/var/lib/freeclip/media:/data"]

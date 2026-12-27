@@ -50,14 +50,32 @@ def authorized_accounts(instruction):
     return tuple(destination.account for destination in instruction.destinations if destination.authorized)
 
 
+def instagram_source_approved(connection, job_id, binding):
+    if binding.original is not None:
+        original = declared_original(connection, binding.owner_id, binding.video_id)
+        return original is not None and original_identity(original) == binding.original
+    queue = t.job_queue
+    imported = connection.scalar(sa.select(queue.c.results["import"]).where(queue.c.job_id == job_id))
+    if not imported or imported["errors"]:
+        return False
+    asset_ids = imported["artifact_ids"]
+    if len(asset_ids) != 1 or imported["data"].get("source_asset_id") != asset_ids[0]:
+        return False
+    assets = t.assets
+    provenance = assets.c.record["provenance"]
+    return bool(connection.scalar(sa.select(assets.c.id).where(assets.c.id == asset_ids[0],
+        provenance["origin"].as_string() == "provider", provenance["provider"].as_string() == "youtube",
+        provenance["source_identity"].as_string() == f"https://www.youtube.com/watch?v={binding.video_id}")))
+
+
 def authorization_error(connection, operation, *, instagram_owner=None):
     """Recheck the saved intent both when arming a claim and immediately before provider writes."""
     intents, batches, deliveries = t.publishing_intents, t.publishing_batches, t.publishing_deliveries
-    intent = connection.scalar(sa.select(intents.c.instruction).select_from(intents.join(batches)
-        .join(deliveries, deliveries.c.batch_id == batches.c.id)).where(deliveries.c.id == operation.delivery_id))
+    intent = connection.execute(sa.select(intents.c.instruction, intents.c.job_id).select_from(intents.join(batches)
+        .join(deliveries, deliveries.c.batch_id == batches.c.id)).where(deliveries.c.id == operation.delivery_id)).one_or_none()
     if not intent:
         return "destination_not_authorized"
-    instruction = PublishingInstruction.model_validate(intent)
+    instruction = PublishingInstruction.model_validate(intent.instruction)
     if operation.account not in authorized_accounts(instruction):
         return "destination_not_authorized"
     if instagram_owner is not None or instruction.instagram:
@@ -68,8 +86,7 @@ def authorization_error(connection, operation, *, instagram_owner=None):
             return "batch_paused"
         if not connected(connection, binding.owner_id, operation.account):
             return "account_unavailable"
-        original = declared_original(connection, binding.owner_id, binding.video_id)
-        if original is None or original_identity(original) != binding.original:
+        if not instagram_source_approved(connection, intent.job_id, binding):
             return "source_ineligible"
         metadata = t.publishing_metadata.c
         if not connection.scalar(sa.select(metadata.delivery_id).where(metadata.delivery_id == operation.delivery_id,
@@ -259,10 +276,9 @@ class PublishingQueue:
             binding = instruction.instagram
             if self.repository.database.instagram_queue_controls_ready:
                 control = instagram_control(connection, binding.sequence)
-            original = declared_original(connection, binding.owner_id, binding.video_id)
             if control == "cancelled":
                 instruction = instruction.model_copy(update={"enabled": False})
-            elif original is None or original_identity(original) != binding.original:
+            elif not instagram_source_approved(connection, batch["job_id"], binding):
                 instruction = instruction.model_copy(update={"source_eligible": False})
             elif not connected(connection, binding.owner_id, binding.consent.account):
                 instruction = instruction.model_copy(update={"destinations": tuple(
