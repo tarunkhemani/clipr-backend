@@ -18,6 +18,9 @@ from app.storage.resource_service import time_us
 from app.storage.retention_service import from_us
 
 STAGED_RETENTION = timedelta(hours=24)
+STAGED_MAX_AGE = timedelta(hours=48)
+RECOVERY_MARGIN = timedelta(hours=4)
+DEFAULT_STAGING_BYTES = 2 * 1024**3
 COPY_LEASE = timedelta(minutes=5)
 RETRY_DELAY = timedelta(minutes=1)
 TRANSFER_LEASE = timedelta(minutes=15)
@@ -81,6 +84,30 @@ def _has_consumer(file):
         deliveries.c.state.not_in(TERMINAL_DELIVERIES)))
 
 
+def reserved_bytes(connection, now_us):
+    """Count each selected file once, including pending copies and outstanding deletions."""
+    return connection.scalar(sa.select(sa.func.coalesce(sa.func.sum(files.c.size_bytes), 0))
+        .select_from(files.outerjoin(media, _same_file(files, media)))
+        .where(sa.or_(media.c.state.in_(("copying", "ready", "deleting")),
+            sa.and_(sa.or_(media.c.id.is_(None), media.c.state == "waiting"),
+                files.c.protected_until_us > now_us, _has_consumer(files)))))
+
+
+def protection_limit(ready_us):
+    return ready_us + int(STAGED_MAX_AGE.total_seconds() * 1_000_000)
+
+
+def slot_deadline(scheduled_us):
+    return scheduled_us + int(RECOVERY_MARGIN.total_seconds() * 1_000_000)
+
+
+def _last_slot(batch_id, asset_id):
+    reservations = t.publishing_reservations
+    return sa.select(sa.func.max(reservations.c.scheduled_us)).select_from(reservations.join(deliveries)).where(
+        deliveries.c.batch_id == batch_id, deliveries.c.asset_id == asset_id,
+        deliveries.c.state.not_in(TERMINAL_DELIVERIES))
+
+
 class PublishingStaging:
     def __init__(self, repository, store: PrivateObjectStore, *, max_bytes: int, clock=utc_now):
         if max_bytes <= 0:
@@ -124,8 +151,11 @@ class PublishingStaging:
                 if error is not None:
                     self._stop(connection, work, error, may_have_object=True)
                 else:
+                    due = connection.scalar(_last_slot(work["batch_id"], work["asset_id"]))
+                    limit = protection_limit(work["ready_us"])
+                    deadline = min(limit, max(time_us(self.clock() + STAGED_RETENTION), slot_deadline(due) if due else 0))
                     connection.execute(media.update().where(media.c.id == object_id).values(state="ready",
-                        claim_id=None, error_code=None, retain_until_us=time_us(self.clock() + STAGED_RETENTION)))
+                        claim_id=None, error_code=None, retain_until_us=deadline))
                     self._release_hold(connection, work)
                     connection.execute(deliveries.update().where(deliveries.c.batch_id == work["batch_id"],
                         deliveries.c.asset_id == work["asset_id"], deliveries.c.state == "preparing").values(state="queued"))
@@ -136,7 +166,7 @@ class PublishingStaging:
         now_us = time_us(now)
         batches = t.publishing_batches
         has_consumer = _has_consumer(files)
-        row = connection.execute(sa.select(files, media.c.id.label("object_id"), media.c.state,
+        row = connection.execute(sa.select(files, batches.c.ready_us, media.c.id.label("object_id"), media.c.state,
             has_consumer.label("has_consumer")).select_from(files.join(batches).outerjoin(media, _same_file(files, media)))
             .where(sa.or_(sa.and_(media.c.id.is_(None), has_consumer),
                 sa.and_(media.c.state.in_(("waiting", "copying")), media.c.process_after_us <= now_us)))
@@ -272,6 +302,12 @@ class PublishingStaging:
         with self._transaction() as connection:
             now_us = time_us(self.clock())
             connection.execute(transfers.delete().where(transfers.c.expires_us <= now_us))
+            # A copy staged by the previous publisher can still carry its old 24-hour deadline.
+            batches = t.publishing_batches
+            limit = protection_limit(sa.select(batches.c.ready_us).where(batches.c.id == media.c.batch_id).scalar_subquery())
+            deadline = slot_deadline(_last_slot(media.c.batch_id, media.c.asset_id).scalar_subquery())
+            connection.execute(media.update().where(media.c.state == "ready", media.c.retain_until_us > now_us,
+                media.c.retain_until_us < deadline, deadline <= limit).values(retain_until_us=deadline))
             active_transfer = sa.exists(sa.select(transfers.c.id).where(transfers.c.media_id == media.c.id))
             has_consumer = _has_consumer(media)
             retiring = connection.execute(sa.select(media, has_consumer.label("has_consumer"))

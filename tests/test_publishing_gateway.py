@@ -19,6 +19,7 @@ import uvicorn
 from app.api.owner_session import COOKIE, GATEWAY_HEADER, install_owner_sessions
 from app.api.publishing import PREFIX, install_publishing
 from app.api.v1 import install_errors
+from app.core.settings import get_settings
 from app.publisher import instagram_login
 from test_publishing_access import IdentityFixture
 from test_publishing_instagram_login import MetaFixture
@@ -39,8 +40,8 @@ def wait_for(check):
         sleep(0.05)
 
 
-@pytest.mark.parametrize("platform", ["youtube", "instagram"])
-def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform):
+@pytest.mark.parametrize("platform, queue_enabled", [("youtube", False), ("instagram", False), ("instagram", True)])
+def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform, queue_enabled):
     caddy = os.environ.get("CLIPR_TEST_CADDY")
     if not caddy:
         pytest.skip("Set CLIPR_TEST_CADDY to exercise the HTTPS gateway")
@@ -66,7 +67,9 @@ def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform):
         monkeypatch.setenv("CLIPR_META_INSTAGRAM_ACCOUNT_ID", provider.account_id)
         monkeypatch.setenv("CLIPR_META_APP_SECRET", provider.secret)
         monkeypatch.setenv("CLIPR_PUBLISHING_CREDENTIAL_KEY", Fernet.generate_key().decode("ascii"))
+        monkeypatch.setenv("CLIPR_INSTAGRAM_QUEUE_ENABLED", str(queue_enabled).lower())
         monkeypatch.setattr(instagram_login, "graph_get", provider)
+        get_settings.cache_clear()
         app = runpy.run_path(str(backend / "main.py"))["app"]
         account_id = provider.account_id
     else:
@@ -117,11 +120,13 @@ def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform):
         trust = ssl.create_default_context(cafile=str(ca))
         client = cleanup.enter_context(httpx.Client(base_url=origin, verify=trust, trust_env=False))
         route = PREFIX + "/session"
+        queue = PREFIX + "/queue"
         setup = PREFIX + "/instagram/setup"
         authorization = PREFIX + "/instagram/authorization"
         assert client.post(route, headers={"Origin": origin, GATEWAY_HEADER: token}).status_code == 401
         assert client.get(setup, headers={GATEWAY_HEADER: token}).status_code == 401
         assert client.post(authorization, headers={"Origin": origin}).status_code == 401
+        assert client.get(queue, headers={GATEWAY_HEADER: token}).status_code == 401
         client.auth = ("owner", password)
         page = client.get(setup)
         if platform == "instagram":
@@ -136,6 +141,8 @@ def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform):
                                 origin, password, setup], check=True, timeout=30)
         else:
             assert page.status_code == 404
+        if queue_enabled:
+            assert client.get(queue).status_code == 403
         assert client.post(route, headers={"Origin": "https://elsewhere.invalid"}).status_code == 403
         assert client.post(route, headers={"Origin": origin, GATEWAY_HEADER: "forged"}).status_code == 204
         assert client.cookies.get(COOKIE)
@@ -165,7 +172,35 @@ def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform):
         assert client.get(query["redirect_uri"][0], params=params).status_code == 403
         if platform == "instagram":
             assert client.post(PREFIX + "/youtube/connect", headers={"Origin": origin}).status_code == 403
-            assert client.post(PREFIX + "/originals", headers={"Origin": origin}).status_code == 404
+            if queue_enabled:
+                project = client.post("/api/v1/projects", json={"kind": "clips", "name": "Gateway clip"}).json()
+                project_path = f"/api/v1/projects/{project['id']}"
+                source = "https://youtu.be/AbCdEfGhI_1"
+                draft = client.put(project_path + "/draft", headers={"Origin": origin}, json=dict(
+                    expected_revision=1, save_id="b" * 32, name=project["name"], draft=dict(kind="clips", url=source)))
+                endpoint = PREFIX + f"/projects/{project['id']}/queue"
+                body = dict(expected_revision=draft.json()["draft_revision"], source_url=source, idempotency_key="gateway",
+                    consent=dict(account=dict(platform="instagram", account_id=account_id), rights_confirmed=True,
+                        confirmed=True, interval_minutes=60,
+                        metadata=dict(visibility="public", reel_caption="HTTPS fixture", without_caption=False)))
+                assert client.post(endpoint, headers={"Origin": "https://elsewhere.invalid"}, json=body).status_code == 403
+                saved = client.post(endpoint, headers={"Origin": origin}, json=body)
+                assert saved.status_code == 202 and saved.headers["cache-control"] == "no-store"
+                assert saved.json()["state"] == "needs_original"
+                assert client.get(queue).json() == [saved.json()]
+                assert client.get(queue + f"/{saved.json()['sequence']}").json() == saved.json()
+                recovery = endpoint + "/recover"
+                key = {"client_id": "local", "idempotency_key": "gateway"}
+                assert client.post(recovery, headers={"Origin": "https://elsewhere.invalid"}, json=key).status_code == 403
+                assert client.post(recovery, headers={"Origin": origin}, json=key).json() == saved.json()
+                overview = PREFIX + "/overview"
+                assert client.get(overview).json()[0]["receipt"] == saved.json()
+                reels = queue + f"/{saved.json()['sequence']}/reels"
+                assert client.post(reels, headers={"Origin": origin}, json={"action": "pause"}).status_code == 204
+                assert client.get(overview).json()[0]["reel_state"] == "paused"
+            else:
+                assert client.post(PREFIX + "/originals", headers={"Origin": origin}).status_code == 404
+                assert client.get(queue).status_code == 404
             assert client.get(PREFIX + "/jobs/anything").status_code == 404
             assert not hasattr(app.state, "publishing_access")
             disconnected = client.delete(PREFIX + "/instagram/connection", headers={"Origin": origin})

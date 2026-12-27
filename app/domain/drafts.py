@@ -2,10 +2,10 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import ConfigDict, Field
+from pydantic import AwareDatetime, ConfigDict, Field
 
 from app.domain.base import ClientId, Contract, Id, PositiveInt, Text, Versioned
-from app.domain.publishing import PublishingRequest
+from app.domain.publishing import InstagramConsent, OriginalIdentity, PublishingRequest
 from app.domain.records import Project
 
 Voice = Literal["christopher", "guy", "ryan", "jenny", "aria", "sonia"]
@@ -93,3 +93,29 @@ class ProjectCreationRequest(Versioned):
         description="Find clips automatically in the uploaded video attached to this clip draft.")
     publishing: PublishingRequest | None = Field(default=None, exclude_if=unset,
         description="Opt in for this submission with specific destination account IDs.")
+
+
+class InstagramQueueRequest(Versioned):
+    expected_revision: PositiveInt
+    client_id: ClientId = "local"
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    source_url: str = Field(min_length=1, max_length=2048)
+    consent: InstagramConsent
+
+
+class AcceptedInstagramLink(Contract):
+    approval: InstagramQueueRequest
+    draft: ClipDraft
+    original: OriginalIdentity | None = None
+
+
+class InstagramQueueReceipt(Versioned):
+    sequence: PositiveInt
+    project_id: Id
+    revision: PositiveInt
+    video_id: str
+    consent: InstagramConsent
+    accepted_at: AwareDatetime
+    state: Literal["waiting", "waiting_storage", "waiting_capacity", "needs_original", "promoted", "cancelled", "failed"]
+    job_id: Id | None
+    reason: str | None

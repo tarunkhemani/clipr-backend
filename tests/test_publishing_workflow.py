@@ -1,4 +1,5 @@
-"""PUB09. Exercise the real Clips worker and both publishing adapters on disposable media."""
+"""Exercise the Clips worker and simulated publishing on disposable media."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -7,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 from cryptography.fernet import Fernet
@@ -16,6 +18,7 @@ from app.api import publishing, v1
 from app.api.publishing import PREFIX
 from app.core.settings import get_settings
 from app.domain.base import new_id
+from app.domain.drafts import ProjectCreationRequest
 from app.domain.hashing import digest
 from app.media.probe import binary, validate_media
 from app.media.process import run_process
@@ -33,7 +36,7 @@ from app.storage.publishing_staging import ObjectReceipt
 from app.storage.repository import Repository
 from app.storage.retention_service import RetentionService
 from app.worker.runtime import Worker
-from app.worker.workflows import creation_status
+from app.worker.workflows import creation_status, execute
 from test_dialogue_discovery import long_payload
 from test_publishing_access import IdentityFixture, OTHER, SHARE, connect, owner_client
 from test_publishing_dashboard import action
@@ -123,7 +126,7 @@ def scripted_response(kind, request):
             for i in (*ORDER, 5) if LINES[i] in choices]
 
 
-def submit(client, index, data, count):
+def saved_link(client, index, count, *, destinations=ACCOUNTS):
     project = client.post("/api/v1/projects", json=dict(name=f"Coast {index + 1}", kind="clips")).json()
     path = f"/api/v1/projects/{project['id']}"
     draft = client.put(path + "/draft", json=dict(expected_revision=1, save_id=new_id(), name=project["name"],
@@ -135,15 +138,26 @@ def submit(client, index, data, count):
             contains_synthetic_media=True, text=dict(title=TITLE, description="Offline fixture", language="en",
                                                      reel_caption=CAPTION)))
     body = dict(expected_revision=draft.json()["draft_revision"], idempotency_key=f"coast-{index}",
-        publishing=dict(enabled=True, destinations=[a.model_dump() for a in ACCOUNTS], simulation=consent))
-    missing = client.post(path + "/creations", json=body)
-    assert missing.status_code == 409 and missing.json()["error"]["code"] == "publishing_original_required"
+        publishing=dict(enabled=True, destinations=[a.model_dump() for a in destinations], simulation=consent))
+    return project["id"], body
+
+
+def attach(client, index, data):
     upload = client.post("/api/v1/assets/clip-source", files={"file": ("original.mp4", data, "video/mp4")})
     assert upload.status_code == 201, upload.text
     source = upload.json()["id"]
     attached = client.post(PREFIX + "/originals", json=dict(url=OTHER if index else SHARE, asset_id=source,
                                                             rights_confirmed=True))
     assert attached.status_code == 200, attached.text
+    return source
+
+
+def submit(client, index, data, count):
+    project_id, body = saved_link(client, index, count)
+    path = f"/api/v1/projects/{project_id}"
+    missing = client.post(path + "/creations", json=body)
+    assert missing.status_code == 409 and missing.json()["error"]["code"] == "publishing_original_required"
+    source = attach(client, index, data)
     accepted = client.post(path + "/creations", json=body)
     assert accepted.status_code == 202, accepted.text
     job_id = accepted.json()["id"]
@@ -151,10 +165,7 @@ def submit(client, index, data, count):
     return job_id, source
 
 
-def generate(repo, client, clock, monkeypatch, folder, index=0, outage=False):
-    texts = LINES[5:] if index else LINES[:5]
-    recording = original(folder, index, len(texts))
-    job_id, source = submit(client, index, recording, len(texts))
+def install_scripted_selection(patch, texts, *, outage=False):
     speech = FakeProvider(long_payload([(7*i + 1, 7*i + 6, text) for i, text in enumerate(texts)]))
     calls = []
 
@@ -168,14 +179,22 @@ def generate(repo, client, clock, monkeypatch, folder, index=0, outage=False):
         event = dict(type="item.completed", item=dict(type="agent_message", text=answer))
         return SimpleNamespace(returncode=0, stdout=json.dumps(event) + '\n{"type":"turn.completed"}', stderr="")
 
+    patch.setattr("app.storage.speech_service.GroqTranscriptionProvider", lambda: speech)
+    patch.setattr("app.providers.codex_text.run_supervised", cli)
+    return speech, calls
+
+
+def generate(repo, client, clock, monkeypatch, folder, index=0, outage=False):
+    texts = LINES[5:] if index else LINES[:5]
+    recording = original(folder, index, len(texts))
+    job_id, source = submit(client, index, recording, len(texts))
     worker = Worker(repo)
     worker.queue.clock = clock
     plan = worker.queue.plan_for(job_id)
     assert plan.parameters["publishing_export"] == REEL_EXPORT
     assert plan.parameters["source_asset_id"] == source and "url" not in plan.parameters
     with monkeypatch.context() as patch:
-        patch.setattr("app.storage.speech_service.GroqTranscriptionProvider", lambda: speech)
-        patch.setattr("app.providers.codex_text.run_supervised", cli)
+        speech, calls = install_scripted_selection(patch, texts, outage=outage)
         job = finish(worker, job_id)
     assert len(speech.calls) == 1 and speech.audio_bytes
     if outage:
@@ -392,14 +411,16 @@ def test_hourly_publishing_workflow(repo, offline, tmp_path, monkeypatch):
             assert paused["id"] == reel["id"] and paused["published_at"] is None and len(instagram.requests) == 5
             clock.now += 2 * MINUTE
             resumed_at = clock.now.isoformat()
-            assert action(client, controls, paused, "resume").status_code == 200
+            resumed = action(client, controls, paused, "resume")
+            assert resumed.status_code == 200
+            assert resumed.json()["deliveries"][1]["scheduled_at"] == resumed_at
             instagram.reject_sha256 = second["clips"][0]["sha256"]
             restarted.run_once()
             clock.now += MINUTE
             restarted.run_once()
 
             deliveries = [item for batch in (first, second) for item in dashboard(client, batch)]
-            final = verify_deliveries(deliveries, planned, (first, second), youtube, instagram, reel["id"])
+            final = verify_deliveries(deliveries, planned, (first, second), youtube, instagram, reel["id"], resumed_at)
             attempts = rows(recovered_repo, t.publishing_attempts, t.publishing_attempts.c.started_us)
             recovery = [row["record"] for row in attempts if row["delivery_id"] == lost["id"]
                         and row["record"]["action"] in {"send", "check"}]
@@ -416,7 +437,116 @@ def test_hourly_publishing_workflow(repo, offline, tmp_path, monkeypatch):
         encoding="utf8")
 
 
-def verify_deliveries(deliveries, planned, batches, youtube, instagram, failed_id):
+def test_intake_runs_next_link_with_publisher_stopped(repo, offline, tmp_path, monkeypatch):
+    gib = 1024 ** 3
+    settings = replace(get_settings(), youtube_max_bytes=6 * gib, job_max_bytes=13 * gib,
+                       local_max_storage_bytes=20 * gib)
+    clock = offline.clock
+
+    def owner_jobs(repository, **kwargs):
+        jobs = JobService(repository, settings=settings, **kwargs)
+        jobs.queue.clock = clock
+        return jobs
+
+    monkeypatch.setattr(v1, "JobService", owner_jobs)
+    monkeypatch.setattr("app.storage.admission_service.shutil", SimpleNamespace(
+        disk_usage=lambda _: SimpleNamespace(free=32 * gib)))
+    reels = ACCOUNTS[1:]
+    first_video, second_video = original(tmp_path, 0, 2), original(tmp_path, 1, 1)
+    worker = Worker(repo, settings=settings)
+    worker.queue.clock = clock
+    intake = worker.intake
+    first_texts, second_texts = LINES[:2], LINES[5:]
+
+    with owner_client(repo, offline, simulation=True) as client:
+        attach(client, 0, first_video)
+        attach(client, 1, second_video)
+        a_project, a_body = saved_link(client, 0, 2, destinations=reels)
+        b_project, b_body = saved_link(client, 1, 1, destinations=reels)
+        c_project, c_body = saved_link(client, 1, 1, destinations=reels)
+        a = intake.enqueue("owner", a_project, ProjectCreationRequest.model_validate(a_body))
+        b_request = ProjectCreationRequest.model_validate(b_body)
+
+        def render_and_submit(claim_context):
+            if claim_context.claim.stage == "render":
+                clock.now += timedelta(seconds=1)
+                running = repo.get_job(claim_context.claim.job.id)
+                assert running.state == "running"
+                assert worker.queue.usage(running.id).admission.estimate.storage_bytes == 13 * gib
+                rejected = client.post(f"/api/v1/projects/{b_project}/creations", json=b_body)
+                assert rejected.status_code == 429 and rejected.json()["error"]["code"] == "job_storage_limit"
+                barrier = Barrier(2)
+
+                def concurrent_submit():
+                    barrier.wait(timeout=5)
+                    return intake.enqueue("owner", b_project, b_request)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    copies = [pool.submit(concurrent_submit) for _ in range(2)]
+                    b, duplicate = [future.result(timeout=10) for future in copies]
+                # Discard the first reply and retry with the original creation key.
+                assert b == duplicate == intake.enqueue("owner", b_project, b_request)
+                c = intake.enqueue("owner", c_project, ProjectCreationRequest.model_validate(c_body))
+                assert a.sequence < b.sequence < c.sequence
+                assert b.state == c.state == "waiting" and b.job_id is c.job_id is None
+                assert intake.promote_next() is None
+                assert len(rows(repo, t.jobs)) == len(rows(repo, t.job_admissions)) == 1
+                assert [row["job_id"] for row in rows(repo, t.executions) if row["job_id"]] == [running.id]
+                clock.now += timedelta(seconds=1)
+            return execute(claim_context)
+
+        worker.handler = render_and_submit
+        with monkeypatch.context() as patch:
+            _, calls = install_scripted_selection(patch, first_texts)
+            assert worker.run_once()
+            a_id = intake.get("owner", a.sequence).job_id
+            first = finish(worker, a_id)
+        assert calls == ["discovery", "viewer", "fidelity", "rank"]
+        assert first.state == "completed" and len(first.artifact_ids) >= 2
+        assert len(rows(repo, t.publishing_batches)) == 1
+        _, b_row, c_row = rows(repo, t.publishing_intake, t.publishing_intake.c.sequence)
+
+    with closing(Database(repo.store.root)) as reopened:
+        reopened.upgrade()
+        restarted = Worker(Repository(reopened), settings=settings)
+        restarted.queue.clock = clock
+        clock.now += MINUTE
+        with monkeypatch.context() as patch:
+            _, calls = install_scripted_selection(patch, second_texts)
+            assert restarted.run_once()
+            b = restarted.intake.get("owner", b_row.sequence)
+            assert b.state == "promoted" and restarted.worker_id != worker.worker_id
+            second = finish(restarted, b.job_id)
+        assert calls == ["discovery", "viewer", "fidelity", "rank"]
+        assert second.state == "completed"
+        first_finished = first.stages[-1].attempts[-1].finished_at
+        second_started = second.stages[0].attempts[0].started_at
+        assert b.accepted_at < first_finished < second_started < NOON + HOUR
+        assert restarted.queue.usage(second.id).execution.started_at == second_started
+        assert restarted.intake.get("owner", c_row.sequence).state == "waiting"
+        assert restarted.intake.cancel("owner", c_row.sequence).state == "cancelled"
+        assert not restarted.run_once()
+        deliveries = rows(restarted.queue.repository, t.publishing_deliveries)
+        assert len(deliveries) == 3
+        assert not rows(restarted.queue.repository, t.publishing_attempts)
+        assert not rows(restarted.queue.repository, t.publishing_media)
+        reservations = rows(restarted.queue.repository, t.publishing_reservations, t.publishing_reservations.c.scheduled_us)
+        assert len(reservations) == 3
+        assert all(row["platform"] == "instagram" and row["published_us"] is None for row in reservations)
+
+    (tmp_path / "intake.json").write_text(json.dumps(dict(
+        simulated=True, publisher_started=False, capacity=dict(reservation_gib=13, media_budget_gib=20,
+            direct_submission_error="job_storage_limit"),
+        first=dict(job_id=first.id, sequence=a.sequence, accepted=a.accepted_at.isoformat(),
+                   started=first.stages[0].attempts[0].started_at.isoformat(), finished=first_finished.isoformat()),
+        second=dict(job_id=second.id, sequence=b.sequence, accepted=b.accepted_at.isoformat(),
+                    started=second_started.isoformat(), finished=second.stages[-1].attempts[-1].finished_at.isoformat()),
+        third=dict(sequence=c_row.sequence, state="cancelled"), duplicate_receipts=1,
+        reel_reservations_us=[row["scheduled_us"] for row in reservations], publishing_attempts=0,
+        worker_restarted=True), indent=2) + "\n", encoding="utf8")
+
+
+def verify_deliveries(deliveries, planned, batches, youtube, instagram, failed_id, resumed_at):
     clips = {clip["asset_id"]: clip for batch in batches for clip in batch["clips"]}
     assert len(deliveries) == len({item["id"] for item in deliveries}) == len(planned) == 12
     assert len(youtube.videos) == len(instagram.fetches) == 6 and len(instagram.posts) == 5
@@ -424,7 +554,8 @@ def verify_deliveries(deliveries, planned, batches, youtube, instagram, failed_i
     results = []
     for item in deliveries:
         expected = planned[item["id"]]
-        assert datetime.fromisoformat(item["scheduled_at"]) == datetime.fromisoformat(expected)
+        scheduled = resumed_at if item["id"] == failed_id else expected
+        assert datetime.fromisoformat(item["scheduled_at"]) == datetime.fromisoformat(scheduled)
         assert not item["actions"]
         post_id = None
         clip = clips[item["asset_id"]]

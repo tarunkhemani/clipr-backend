@@ -52,16 +52,27 @@ def _prepared(platform, delivery_id):
     return sa.exists().where(uploads.delivery_id == delivery_id, uploads.ready.is_(True))
 
 
-def _due(platform, now, prepare):
+def _blocked(slot):
+    earlier, prior = reservations.alias(), deliveries.alias()
+    return sa.exists(sa.select(earlier.c.delivery_id).join(prior, prior.c.id == earlier.c.delivery_id)
+        .where(earlier.c.platform == slot.c.platform, earlier.c.account_id == slot.c.account_id,
+               earlier.c.scheduled_us < slot.c.scheduled_us, prior.c.state.not_in(TERMINAL_DELIVERIES)))
+
+
+def _due(platform, now, prepare, instagram_owner, sending_enabled):
     now_us = time_us(now)
     r, d, x, f = reservations, deliveries, dispatch, t.publishing_files
-    earlier, prior = r.alias(), d.alias()
+    batches, intents = t.publishing_batches, t.publishing_intents
+    instagram = sa.select(intents.c.instruction).select_from(batches.join(intents)).where(
+        batches.c.id == d.c.batch_id).correlate(d).scalar_subquery()
+    if instagram_owner is None:
+        eligible = sa.func.json_type(instagram, "$.instagram").is_distinct_from("object")
+    else:
+        eligible = sa.and_(r.c.platform == "instagram",
+            sa.func.json_extract(instagram, "$.instagram.owner_id") == instagram_owner)
     # Only the oldest unresolved slot on each account may progress, even while
     # that slot is preparing, leased, paused, or waiting for a status check.
-    blocked = sa.exists(sa.select(earlier.c.delivery_id).join(prior, prior.c.id == earlier.c.delivery_id)
-        .where(earlier.c.platform == r.c.platform, earlier.c.account_id == r.c.account_id,
-               earlier.c.scheduled_us < r.c.scheduled_us, prior.c.state.not_in(TERMINAL_DELIVERIES)))
-    enabled = sa.exists().where(control.c.id == 1, control.c.paused.is_(False))
+    enabled = sa.exists().where(control.c.id == 1, control.c.paused.is_(False)) if sending_enabled else sa.false()
     due = r.c.scheduled_us <= now_us
     preparing = sa.false()
     if prepare:
@@ -78,7 +89,7 @@ def _due(platform, now, prepare):
                d.c.state.in_(("queued", "retrying", "sending", "processing")),
                sa.or_(x.c.operation_id.is_not(None), enabled),
                sa.or_(x.c.lease_expires_us.is_(None), x.c.lease_expires_us <= now_us),
-               sa.or_(x.c.next_attempt_us.is_(None), x.c.next_attempt_us <= now_us), ~blocked)
+               sa.or_(x.c.next_attempt_us.is_(None), x.c.next_attempt_us <= now_us), ~_blocked(r), eligible)
         .order_by(r.c.scheduled_us, r.c.delivery_id).limit(1))
 
 
@@ -93,8 +104,9 @@ def _close_attempt(connection, claim_id, now_us, **fields):
 
 
 class PublishingDispatch:
-    def __init__(self, repository, *, clock=utc_now):
+    def __init__(self, repository, *, clock=utc_now, instagram_owner=None, sending_enabled=True):
         self.engine, self.clock = repository.engine, clock
+        self.instagram_owner, self.sending_enabled = instagram_owner, sending_enabled
 
     @contextmanager
     def _transaction(self):
@@ -109,12 +121,12 @@ class PublishingDispatch:
 
     def claim(self, platform, worker_id, *, prepare=False):
         with self.engine.connect() as connection:
-            if connection.scalar(_due(platform, self.clock(), prepare)) is None:
+            if connection.scalar(_due(platform, self.clock(), prepare, self.instagram_owner, self.sending_enabled)) is None:
                 return None
         with self._transaction() as connection:
             now = self.clock()
             now_us = time_us(now)
-            row = connection.execute(_due(platform, now, prepare)).one_or_none()
+            row = connection.execute(_due(platform, now, prepare, self.instagram_owner, self.sending_enabled)).one_or_none()
             if row is None:
                 return None
             account = PublishingAccount(platform=platform, account_id=row.account_id)
@@ -132,6 +144,8 @@ class PublishingDispatch:
             if not checking and not row.preparing:
                 revised = move_pending_slots(connection, account, now)
                 if not revised or revised[0].id != row.delivery_id or revised[0].scheduled_at > now:
+                    return None
+                if connection.scalar(sa.select(deliveries.c.state).where(deliveries.c.id == row.delivery_id)) == "needs_review":
                     return None
 
             if row.claim_id:
@@ -175,11 +189,22 @@ class PublishingDispatch:
                 return True
             if row.operation_id or row.state not in {"queued", "retrying"}:
                 raise ClaimLost()
-            if connection.scalar(sa.select(control.c.paused).where(control.c.id == 1)) is not False:
+            if not self.sending_enabled or connection.scalar(sa.select(control.c.paused).where(control.c.id == 1)) is not False:
                 _close_attempt(connection, claim.id, time_us(now), outcome="global_pause")
                 connection.execute(dispatch.update().where(dispatch.c.claim_id == claim.id)
                     .values(claim_id=None, worker_id=None, lease_expires_us=None))
                 return False
+            if not claim.preparing:
+                revised = move_pending_slots(connection, operation.account, now)
+                if connection.scalar(sa.select(deliveries.c.state).where(deliveries.c.id == operation.delivery_id)) == "needs_review":
+                    return False
+                due = connection.scalar(sa.select(reservations.c.delivery_id).where(
+                    reservations.c.delivery_id == operation.delivery_id, ~_blocked(reservations)))
+                if not due or not revised or revised[0].id != operation.delivery_id or revised[0].scheduled_at > now:
+                    _close_attempt(connection, claim.id, time_us(now), outcome="slot_deferred")
+                    connection.execute(dispatch.update().where(dispatch.c.claim_id == claim.id)
+                        .values(claim_id=None, worker_id=None, lease_expires_us=None))
+                    return False
             leases, media = t.publishing_transfers, t.publishing_media
             if transfer is None or not connection.scalar(sa.select(leases.c.id).join(media).where(
                     leases.c.id == transfer.id, leases.c.delivery_id == operation.delivery_id,
@@ -188,9 +213,9 @@ class PublishingDispatch:
                 self._save(connection, claim, now, Decision("needs_review", "staged_media_unavailable",
                                                            keep_operation=False))
                 return False
-            reason = authorization_error(connection, operation)
+            reason = authorization_error(connection, operation, instagram_owner=self.instagram_owner)
             if reason:
-                target = "paused" if reason == "account_unavailable" else "needs_review"
+                target = "paused" if reason in {"account_unavailable", "batch_paused"} else "needs_review"
                 self._save(connection, claim, now, Decision(target, reason, keep_operation=False))
                 return False
             if claim.preparing:
@@ -260,9 +285,9 @@ class PublishingDispatch:
             connection.execute(reservations.update().where(reservations.c.delivery_id == operation.delivery_id)
                 .values(published_us=time_us(reply.published_at)))
         if published or decision.state == "failed" or (decision.state == "retrying" and not claim.preparing):
-            move_pending_slots(connection, operation.account, decision.next_attempt or now)
+            move_pending_slots(connection, operation.account, now, earliest=decision.next_attempt)
 
-    def change(self, delivery_id, action, *, transaction=None):
+    def change(self, delivery_id, action, *, transaction=None, reschedule=True):
         """Operator controls never turn an unresolved operation into a fresh send."""
         with self._transaction() if transaction is None else nullcontext(transaction) as connection:
             state = connection.scalar(sa.select(deliveries.c.state).where(deliveries.c.id == delivery_id))
@@ -293,3 +318,7 @@ class PublishingDispatch:
                 claim_id=None, worker_id=None, lease_expires_us=None, error_code=None,
                 retries=0 if action == "reconcile" else row.retries, polls=0 if action == "reconcile" else row.polls))
             connection.execute(deliveries.update().where(deliveries.c.id == delivery_id).values(state=target))
+            if action == "resume" and reschedule and not row.operation_id:
+                account = connection.execute(sa.select(reservations.c.platform, reservations.c.account_id)
+                    .where(reservations.c.delivery_id == delivery_id)).one()
+                move_pending_slots(connection, PublishingAccount(**account._mapping), self.clock())

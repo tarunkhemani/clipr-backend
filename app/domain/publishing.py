@@ -6,9 +6,9 @@ from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
-from app.domain.base import Contract, Digest, Id, PositiveInt, unique
+from app.domain.base import Contract, Digest, Id, PositiveInt, TimeUs, unique
 from app.domain.hashing import digest
-from app.domain.publishing_metadata import ApprovedMetadata
+from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption
 
 
 class PublishingAccount(Contract):
@@ -16,6 +16,24 @@ class PublishingAccount(Contract):
 
     platform: Literal["youtube", "instagram"]
     account_id: Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^\S+$")]
+
+
+class InstagramAccount(PublishingAccount):
+    platform: Literal["instagram"]
+
+
+class InstagramConsent(Contract):
+    account: InstagramAccount
+    rights_confirmed: StrictBool
+    confirmed: StrictBool
+    interval_minutes: int = Field(strict=True, ge=60, le=60)
+    metadata: ApprovedReelCaption
+
+    @model_validator(mode="after")
+    def explicit_consent(self):
+        if not self.rights_confirmed or not self.confirmed:
+            raise ValueError("Confirm publishing rights and this batch")
+        return self
 
 
 class SimulationConsent(Contract):
@@ -64,8 +82,24 @@ class SimulationBinding(Contract):
     consent: SimulationConsent
 
 
+class OriginalIdentity(Contract):
+    asset_id: Id
+    sha256: Digest
+    authorized_us: TimeUs
+
+
+class InstagramBinding(Contract):
+    owner_id: str
+    sequence: PositiveInt
+    approved_us: TimeUs
+    video_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{11}$")]
+    original: OriginalIdentity
+    consent: InstagramConsent
+
+
 class PublishingInstruction(Contract):
     simulation: SimulationBinding | None = Field(default=None, exclude_if=lambda value: value is None)
+    instagram: InstagramBinding | None = Field(default=None, exclude_if=lambda value: value is None)
     enabled: StrictBool = False
     source_eligible: StrictBool = False
     review_first: StrictBool = False
@@ -76,6 +110,12 @@ class PublishingInstruction(Contract):
     @model_validator(mode="after")
     def distinct_destinations(self):
         unique((destination.account for destination in self.destinations), "publishing destinations")
+        if self.instagram and (self.simulation or self.review_first or self.start_at is not None
+                or self.interval_minutes != self.instagram.consent.interval_minutes
+                or len(self.destinations) != 1 or not self.destinations[0].authorized
+                or self.destinations[0].account.platform != "instagram"
+                or self.destinations[0].account.account_id != self.instagram.consent.account.account_id):
+            raise ValueError("The Instagram instruction must match the approved account and interval")
         return self
 
 
@@ -110,6 +150,7 @@ class PublishingHold(Contract):
         "publishing_disabled", "job_not_publishable", "no_final_clips", "source_ineligible",
         "batch_needs_review", "no_destinations", "destination_not_authorized", "render_failed",
         "draft_needs_review", "already_reserved", "duplicate_file", "invalid_final_clip", "staging_hold_expired",
+        "staging_storage_full", "staging_file_too_large", "staging_window_exceeded",
     ]
     clip_number: PositiveInt | None = None
     account: PublishingAccount | None = None
@@ -211,6 +252,7 @@ def reschedule_account(
     *,
     clock: Callable[[], datetime],
     occupied: frozenset[datetime] = frozenset(),
+    fixed: frozenset[str] = frozenset(),
     requested: tuple[str, datetime] | None = None,
 ) -> tuple[PlannedDelivery, ...]:
     """Space one account's pending deliveries after downtime or a late publication."""
@@ -228,7 +270,7 @@ def reschedule_account(
     rescheduled = []
     before_target = requested is not None
     for delivery in sorted(pending, key=lambda item: item.scheduled_at.astimezone(timezone.utc)):
-        if before_target and delivery.id != requested[0]:
+        if delivery.id in fixed or (before_target and delivery.id != requested[0]):
             previous = AccountReservation(delivery=delivery)
             continue
         before_target = False

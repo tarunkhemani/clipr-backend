@@ -268,9 +268,10 @@ def test_completion_commit_and_restart_replay_preserve_slots_and_new_partial_out
         assert complete_render(worker.queue, next_claim).state == "completed"
         assert worker.publishing.expand_next() == next_claim.attempt_id
         values = rows(recovered, t.publishing_reservations, t.publishing_reservations.c.delivery_id)
-        assert [row for row in values if row["sha256"] == first.sha256] == before
+        assert [row for row in values if row["sha256"] == first.sha256] == [
+            {**row, "scheduled_us": time_us(clock())} for row in before]
         added = [row for row in values if row["sha256"] == second.sha256]
-        assert len(added) == 2 and all(row["scheduled_us"] == time_us(NOON_IST + timedelta(hours=1)) for row in added)
+        assert len(added) == 2 and all(row["scheduled_us"] == time_us(clock() + timedelta(hours=1)) for row in added)
         assert len(rows(recovered, t.publishing_intents)) == 1
         assert len(rows(recovered, t.publishing_batches)) == 2
         assert rows(recovered, t.clip_output_windows)[0]["expires_us"] == time_us(NOON_IST + timedelta(minutes=20))
@@ -456,7 +457,7 @@ def test_upgrade_copy_and_rollback_preserve_legacy_and_publishing_records(repo, 
             assert not sa.inspect(connection).has_table("publishing_dispatch")
         copy.upgrade()
         with copy.engine.begin() as connection:
-            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0019"
+            assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0021"
             assert connection.scalar(sa.select(t.publishing_control.c.paused)) is False
             connection.execute(t.publishing_control.update().values(paused=True))
             operation_id = new_id()

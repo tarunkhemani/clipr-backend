@@ -77,7 +77,7 @@ owner_access = install_owner_sessions(app, instagram_enabled=instagram is not No
 if instagram is not None:
     if owner_access is None:
         raise ValueError("Instagram connection requires an authenticated HTTPS owner gateway")
-    install_publishing(app, None, owner_access, connections_only=True)
+    install_publishing(app, None, owner_access, connections_only=True, instagram_queue=settings.instagram_queue_enabled)
 app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
                    allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 

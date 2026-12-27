@@ -5,6 +5,7 @@ description = "Local Clipr API and media processing services"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "alembic==1.17.2",
+  "boto3==1.45.8",
   "cryptography==50.0.2",
   "edge-tts==7.2.8",
   "fastapi==0.136.1",

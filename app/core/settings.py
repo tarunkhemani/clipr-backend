@@ -60,6 +60,7 @@ class Settings:
     retention_enabled: bool = True
     clip_output_retention_mode: str = "off"
     expire_youtube_sources: bool = False
+    instagram_queue_enabled: bool = False
     retention_grace_seconds: int = 24 * 60 * 60
     retention_interval_seconds: int = 60
     retention_batch_size: int = 50
@@ -214,6 +215,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         style_clips=boolean("CLIPR_STYLE_CLIPS", False),
         style_clip_context_tokens=bounded("CLIPR_STYLE_CLIP_CONTEXT_TOKENS", Settings.style_clip_context_tokens, 16 * 1024, 2_000_000),
         style_token_profile=style_token_profile,
+        instagram_queue_enabled=boolean("CLIPR_INSTAGRAM_QUEUE_ENABLED", False),
         clip_evidence_annotations=boolean("CLIPR_CLIP_EVIDENCE_ANNOTATIONS", False),
         clip_evidence_youtube_replay=boolean("CLIPR_CLIP_EVIDENCE_YOUTUBE_REPLAY", False),
         clip_evidence_youtube_comments=boolean("CLIPR_CLIP_EVIDENCE_YOUTUBE_COMMENTS", False),

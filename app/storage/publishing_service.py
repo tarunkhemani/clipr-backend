@@ -2,6 +2,7 @@
 from datetime import timedelta
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.sqlite import insert
 
 from app.domain.base import utc_now
 from app.domain.publishing import (AccountReservation, FinalClip, FinishedClips, PlannedDelivery,
@@ -9,6 +10,9 @@ from app.domain.publishing import (AccountReservation, FinalClip, FinishedClips,
                                    reschedule_account)
 from app.domain.records import Asset
 from app.storage import tables as t
+from app.storage.publishing_originals import declared_original, original_identity
+from app.storage.publishing_staging import (DEFAULT_STAGING_BYTES, TERMINAL_DELIVERIES, protection_limit,
+                                            reserved_bytes, slot_deadline)
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
 from app.storage.retention_service import from_us
@@ -24,12 +28,19 @@ def connected(connection, owner, account):
         a.platform == account.platform, a.account_id == account.account_id)) is not None
 
 
+def instagram_control(connection, sequence):
+    controls = t.instagram_queue_controls
+    return connection.scalar(sa.select(controls.c.state).where(controls.c.sequence == sequence))
+
+
 def save_intent(connection, job_id, request, instruction):
-    if instruction.simulation:
+    binding = instruction.instagram or instruction.simulation
+    if binding:
         for account in authorized_accounts(instruction):
-            if not connected(connection, instruction.simulation.owner_id, account):
+            if not connected(connection, binding.owner_id, account):
                 raise StoreError("account_changed", "The connected account changed. Refresh and confirm again.", 409)
-    connection.execute(t.publishing_intents.insert().values(job_id=job_id, source_job_id=request.source_job_id,
+    connection.execute(t.publishing_intents.insert().values(job_id=job_id,
+        source_job_id=None if instruction.instagram else request.source_job_id,
         request=request.model_dump(mode="json"), instruction=instruction.model_dump(mode="json")))
 
 
@@ -39,7 +50,7 @@ def authorized_accounts(instruction):
     return tuple(destination.account for destination in instruction.destinations if destination.authorized)
 
 
-def authorization_error(connection, operation):
+def authorization_error(connection, operation, *, instagram_owner=None):
     """Recheck the saved intent both when arming a claim and immediately before provider writes."""
     intents, batches, deliveries = t.publishing_intents, t.publishing_batches, t.publishing_deliveries
     intent = connection.scalar(sa.select(intents.c.instruction).select_from(intents.join(batches)
@@ -49,6 +60,22 @@ def authorization_error(connection, operation):
     instruction = PublishingInstruction.model_validate(intent)
     if operation.account not in authorized_accounts(instruction):
         return "destination_not_authorized"
+    if instagram_owner is not None or instruction.instagram:
+        binding = instruction.instagram
+        if binding is None or binding.owner_id != instagram_owner:
+            return "instagram_sending_disabled"
+        if instagram_control(connection, binding.sequence) in {"paused", "cancelled"}:
+            return "batch_paused"
+        if not connected(connection, binding.owner_id, operation.account):
+            return "account_unavailable"
+        original = declared_original(connection, binding.owner_id, binding.video_id)
+        if original is None or original_identity(original) != binding.original:
+            return "source_ineligible"
+        metadata = t.publishing_metadata.c
+        if not connection.scalar(sa.select(metadata.delivery_id).where(metadata.delivery_id == operation.delivery_id,
+                metadata.approved_us >= binding.approved_us)):
+            return "metadata_required"
+        return None
     binding = instruction.simulation
     if binding:
         originals = t.publishing_originals.c
@@ -144,30 +171,64 @@ def _reservation(row):
         published_at=from_us(row.published_us))
 
 
-def move_pending_slots(connection, account, earliest, *, requested=None):
+def move_pending_slots(connection, account, now, *, earliest=None, requested=None):
     """Move only this account's backlog, inside the same writer as claim/confirmation."""
     r, d, f = t.publishing_reservations, t.publishing_deliveries, t.publishing_files
+    b, m, x = t.publishing_batches, t.publishing_media, t.publishing_dispatch
     target = sa.and_(r.c.platform == account.platform, r.c.account_id == account.account_id)
     last = sa.select(sa.func.max(r.c.published_us)).where(target).scalar_subquery()
-    rows = connection.execute(sa.select(r, d.c.state, f.c.asset_id, f.c.clip_number)
+    rows = connection.execute(sa.select(r, d.c.state, f.c.asset_id, f.c.clip_number, b.c.ready_us,
+        m.c.id.label("media_id"), m.c.state.label("media_state"), m.c.retain_until_us,
+        x.c.operation_id, x.c.error_code, x.c.claim_id)
         .join(d, d.c.id == r.c.delivery_id)
         .join(f, sa.and_(f.c.batch_id == d.c.batch_id, f.c.asset_id == d.c.asset_id))
+        .join(b, b.c.id == d.c.batch_id)
+        .outerjoin(m, sa.and_(m.c.batch_id == d.c.batch_id, m.c.asset_id == d.c.asset_id))
+        .outerjoin(x, x.c.delivery_id == d.c.id)
         .where(target, sa.or_(r.c.published_us.is_(None), r.c.published_us == last))).all()
     occupied = frozenset(from_us(row.scheduled_us) for row in rows if row.state in {"cancelled", "failed"})
     active = [_reservation(row) for row in rows if row.state not in {"cancelled", "failed"}]
-    revised = reschedule_account(account, active, clock=lambda: earliest, occupied=occupied, requested=requested)
-    old = {row.delivery_id: row.scheduled_us for row in rows}
+    # A late provider receipt must still be checked against the slot that armed its operation.
+    fixed = frozenset(row.delivery_id for row in rows if row.published_us is None
+        and (row.operation_id or row.state in {"sending", "processing"} or row.error_code == "missing_operation"))
+    revised = reschedule_account(account, active, clock=lambda: earliest or now, occupied=occupied,
+                                 requested=requested, fixed=fixed)
+    old = {row.delivery_id: row for row in rows}
+    now_us = time_us(now)
     # Moving backwards through the queue vacates later unique slots first.
     for delivery in reversed(revised):
         due = time_us(delivery.scheduled_at)
-        if due != old[delivery.id]:
+        row = old[delivery.id]
+        deadline = slot_deadline(due)
+        error = None
+        if deadline > protection_limit(row.ready_us):
+            error = "staging_window_exceeded"
+        elif row.media_state in {"deleting", "deleted"} or (row.media_state == "ready" and not (
+                row.retain_until_us and row.retain_until_us > now_us)):
+            error = "staged_media_expired"
+        if error and requested:
+            raise StoreError("publishing_window", "The private copy cannot cover this schedule and its recovery window.", 409)
+        if error and row.state != "needs_review":
+            if row.claim_id:
+                attempts = t.publishing_attempts
+                record = connection.scalar(sa.select(attempts.c.record).where(attempts.c.id == row.claim_id))
+                connection.execute(attempts.update().where(attempts.c.id == row.claim_id).values(
+                    finished_us=now_us, record={**record, "outcome": "needs_review", "error_code": error}))
+            connection.execute(insert(x).values(delivery_id=delivery.id, error_code=error)
+                .on_conflict_do_update(index_elements=[x.c.delivery_id], set_=dict(
+                    error_code=error, claim_id=None, worker_id=None, lease_expires_us=None)))
+            connection.execute(d.update().where(d.c.id == delivery.id).values(state="needs_review"))
+        elif not error and row.media_state == "ready" and row.retain_until_us < deadline:
+            connection.execute(m.update().where(m.c.id == row.media_id).values(retain_until_us=deadline))
+        if due != row.scheduled_us:
             connection.execute(r.update().where(r.c.delivery_id == delivery.id).values(scheduled_us=due))
     return revised
 
 
 class PublishingQueue:
-    def __init__(self, repository, *, clock=utc_now):
+    def __init__(self, repository, *, max_bytes=DEFAULT_STAGING_BYTES, clock=utc_now):
         self.repository, self.clock = repository, clock
+        self.max_bytes = max_bytes
 
     def expand_next(self):
         """Reserve one pending batch, serializing concurrent expanders across processes."""
@@ -193,6 +254,19 @@ class PublishingQueue:
         files = t.publishing_files
         batch_id = batch["id"]
         instruction = PublishingInstruction.model_validate(batch["instruction"])
+        control = None
+        if instruction.instagram:
+            binding = instruction.instagram
+            if self.repository.database.instagram_queue_controls_ready:
+                control = instagram_control(connection, binding.sequence)
+            original = declared_original(connection, binding.owner_id, binding.video_id)
+            if control == "cancelled":
+                instruction = instruction.model_copy(update={"enabled": False})
+            elif original is None or original_identity(original) != binding.original:
+                instruction = instruction.model_copy(update={"source_eligible": False})
+            elif not connected(connection, binding.owner_id, binding.consent.account):
+                instruction = instruction.model_copy(update={"destinations": tuple(
+                    destination.model_copy(update={"authorized": False}) for destination in instruction.destinations)})
         accounts = authorized_accounts(instruction)
         rows = connection.execute(sa.select(files).where(files.c.batch_id == batch_id).order_by(files.c.position)).all()
         protected_checksums = {row.sha256 for row in rows if row.protected_until_us and row.protected_until_us > now_us}
@@ -203,29 +277,62 @@ class PublishingQueue:
                 continue
             clips.append(FinalClip(asset_id=row.asset_id, clip_number=row.clip_number, sha256=row.sha256, is_draft=row.is_draft))
         outputs = FinishedClips(state=batch["result_state"], clips=tuple(clips), failed_clip_numbers=batch["failed_clip_numbers"])
+        if clips and self.repository.database.publishing_dispatch_ready:
+            for account in accounts:
+                move_pending_slots(connection, account, now)
         plan = plan_publication(instruction, outputs, _reservations(connection, accounts, clips,
             instruction.interval_minutes, now_us), clock=lambda: now)
-        selected = {delivery.clip.asset_id for delivery in plan.deliveries}
-        if plan.deliveries:
+        planned = plan.deliveries
+        if planned and self.repository.database.publishing_media_ready:
+            planned, limits = self._admit(connection, batch, rows, planned, now_us)
+            holds.extend(limits)
+        selected = {delivery.clip.asset_id for delivery in planned}
+        if planned:
             # Review reserves the same slots and staged bytes but cannot be claimed.
             consent = instruction.simulation.consent if instruction.simulation else None
             review = consent and consent.review_first
             connection.execute(t.publishing_deliveries.insert(), [dict(id=delivery.id, batch_id=batch_id,
-                asset_id=delivery.clip.asset_id, state="needs_review" if review else "preparing") for delivery in plan.deliveries])
+                asset_id=delivery.clip.asset_id, state="needs_review" if review else "paused" if control == "paused"
+                else "preparing") for delivery in planned])
             if review:
                 connection.execute(t.publishing_dispatch.insert(), [
-                    dict(delivery_id=item.id, error_code="metadata_required") for item in plan.deliveries])
-            elif consent:
+                    dict(delivery_id=item.id, error_code="metadata_required") for item in planned])
+            elif instruction.instagram or consent:
                 connection.execute(t.publishing_metadata.insert(), [
-                    dict(delivery_id=item.id, approved_us=now_us,
-                         record=consent.for_platform(item.account.platform).model_dump(mode="json"))
-                    for item in plan.deliveries])
+                    dict(delivery_id=item.id, approved_us=instruction.instagram.approved_us if instruction.instagram else now_us,
+                         record=(instruction.instagram.consent.metadata if instruction.instagram
+                                 else consent.for_platform(item.account.platform)).model_dump(mode="json"))
+                    for item in planned])
             connection.execute(t.publishing_reservations.insert(), [dict(delivery_id=delivery.id, platform=delivery.account.platform,
                 account_id=delivery.account.account_id, sha256=delivery.clip.sha256, scheduled_us=time_us(delivery.scheduled_at),
-                interval_minutes=delivery.interval_minutes) for delivery in plan.deliveries])
+                interval_minutes=delivery.interval_minutes) for delivery in planned])
         connection.execute(files.update().where(files.c.batch_id == batch_id, files.c.asset_id.not_in(selected),
             files.c.protected_until_us.is_not(None)).values(protected_until_us=None))
         batches = t.publishing_batches
         connection.execute(batches.update().where(batches.c.id == batch_id).values(expanded_us=now_us,
             holds=[hold.model_dump(mode="json") for hold in (*holds, *plan.holds)]))
         return batch_id
+
+    def _admit(self, connection, batch, files, planned, now_us):
+        remaining = self.max_bytes - reserved_bytes(connection, now_us)
+        limit = protection_limit(batch["ready_us"])
+        sizes = {row.asset_id: row.size_bytes for row in files}
+        accepted, holds, reserved = [], [], set()
+        for delivery in planned:
+            asset_id = delivery.clip.asset_id
+            size = sizes[asset_id]
+            reason = None
+            if slot_deadline(time_us(delivery.scheduled_at)) > limit:
+                reason = "staging_window_exceeded"
+            elif size > self.max_bytes:
+                reason = "staging_file_too_large"
+            elif asset_id not in reserved and size > remaining:
+                reason = "staging_storage_full"
+            if reason:
+                holds.append(PublishingHold(reason=reason, clip_number=delivery.clip.clip_number, account=delivery.account))
+                continue
+            if asset_id not in reserved:
+                remaining -= size
+                reserved.add(asset_id)
+            accepted.append(delivery)
+        return accepted, holds

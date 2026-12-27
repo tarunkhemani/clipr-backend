@@ -1,5 +1,4 @@
 """Owner view of simulated deliveries. A control and its preconditions share a writer."""
-from datetime import timedelta
 from typing import Literal
 
 import sqlalchemy as sa
@@ -7,13 +6,13 @@ from pydantic import AwareDatetime, StrictBool
 
 from app.domain.base import Contract, Digest, utc_now
 from app.domain.hashing import digest
-from app.domain.publishing import PublishingAccount, PublishingInstruction
+from app.domain.publishing import InstagramBinding, PublishingAccount, PublishingInstruction
 from app.domain.publishing_metadata import ApprovedMetadata
 from app.storage import tables as t
 from app.storage.publishing_dispatch import PublishingDispatch
 from app.storage.publishing_metadata import approved_record
 from app.storage.publishing_service import connected, move_pending_slots
-from app.storage.publishing_staging import TERMINAL_DELIVERIES
+from app.storage.publishing_staging import RECOVERY_MARGIN, TERMINAL_DELIVERIES
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
 from app.storage.retention_service import from_us
@@ -85,10 +84,14 @@ def _item(db, binding, row, now):
             reason = "staged_media_expired"
         elif row.media_error:
             reason = row.media_error
+        elif not reason and not row.operation_id and row.media_state == "ready" and (
+                row.retain_until_us < time_us(max(now, from_us(row.scheduled_us)) + RECOVERY_MARGIN)):
+            reason = "staging_deadline_near"
     link = None
     if row.state == "published" and row.post_id:
         link = row.permalink if row.platform == "instagram" else f"https://www.youtube.com/shorts/{row.post_id}"
-    metadata = row.record or binding.consent.for_platform(row.platform).model_dump(mode="json")
+    consent = binding.consent.metadata if isinstance(binding, InstagramBinding) else binding.consent.for_platform(row.platform)
+    metadata = row.record or consent.model_dump(mode="json")
     version = digest([row.delivery_id, row.state, row.scheduled_us, row.record, row.operation_id, row.error_code])
     return dict(id=row.delivery_id, version=version, asset_id=row.asset_id, clip_number=row.clip_number,
         platform=row.platform, account_id=row.account_id, state=row.state, reason=reason,
@@ -131,18 +134,11 @@ class PublishingDashboard:
                 self._edit(db, row, change, now)
             elif change.action == "reschedule":
                 date = change.scheduled_at
-                if not date or date <= now or date >= (item["retain_until"] or now + timedelta(days=1)):
-                    raise StoreError("publishing_window", "Choose a future time before the file expires.", 409)
+                if not date or date <= now:
+                    raise StoreError("publishing_window", "Choose a future time for this delivery.", 409)
                 revised = move_pending_slots(db, _account(row), now, requested=(delivery_id, date))
                 if not revised or revised[0].scheduled_at != date:
                     raise StoreError("slot_conflict", "Leave the required gap after the previous post.", 409)
-                for slot in revised:
-                    media, d = t.publishing_media, t.publishing_deliveries
-                    deadline = db.scalar(sa.select(media.c.retain_until_us).select_from(d.join(media,
-                        sa.and_(d.c.batch_id == media.c.batch_id, d.c.asset_id == media.c.asset_id)))
-                        .where(d.c.id == slot.id))
-                    if deadline and time_us(slot.scheduled_at) >= deadline:
-                        raise StoreError("publishing_window", "This would push a later post past its file expiry.", 409)
             else:
                 PublishingDispatch(self.repository, clock=self.clock).change(delivery_id, change.action, transaction=db)
         return self.status(job_id)

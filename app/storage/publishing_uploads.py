@@ -10,8 +10,9 @@ from app.storage.resource_service import time_us
 
 
 class PreparationJournal:
-    def __init__(self, repository, platform, clock):
+    def __init__(self, repository, platform, clock, *, instagram_owner=None):
         self.engine, self.platform, self.clock = repository.engine, platform, clock
+        self.instagram_owner = instagram_owner
 
     def _current(self, db, operation, *, sending=False):
         x, d, r = t.publishing_dispatch, t.publishing_deliveries, t.publishing_reservations
@@ -34,7 +35,7 @@ class PreparationJournal:
             db.exec_driver_sql("BEGIN")
             self._current(db, operation, sending=sending)
             return (db.scalar(sa.select(c.c.paused).where(c.c.id == 1)) is False and
-                    authorization_error(db, operation) is None and
+                    authorization_error(db, operation, instagram_owner=self.instagram_owner) is None and
                     db.scalar(sa.select(a.c.account_id).where(a.c.platform == self.platform)) == operation.account.account_id)
 
 

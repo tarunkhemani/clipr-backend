@@ -1,0 +1,29 @@
+name: freeclip-publishing-dry-run
+services:
+  api:
+    env_file: !override
+      - /etc/freeclip/publishing-dry-run-api.env
+    environment:
+      CLIPR_DATA_DIR: /data
+      CLIPR_INSTAGRAM_QUEUE_ENABLED: "true"
+    ports: !override ["127.0.0.1:18000:8000"]
+    volumes: !override ["/var/lib/freeclip/publishing-dry-run:/data"]
+  worker:
+    env_file: !override [/etc/freeclip/publishing-dry-run-worker.env]
+    environment:
+      CLIPR_DATA_DIR: /data
+      CLIPR_COOKIE_FILE: ""
+      CLIPR_CLIP_EVIDENCE_YOUTUBE_COMMENTS: "false"
+      CLIPR_CLIP_EVIDENCE_YOUTUBE_REPLAY: "false"
+    volumes: !override ["/var/lib/freeclip/publishing-dry-run:/data"]
+  publisher-live:
+    profiles: [inactive-live]
+    env_file: !override []
+    environment:
+      CLIPR_PUBLISHER_SEND_ENABLED: "false"
+    volumes: !override ["/var/lib/freeclip/publishing-dry-run:/data"]
+  gateway:
+    volumes: !override
+      - /etc/freeclip/publishing-dry-run-gateway:/etc/caddy:ro
+      - ${SITE_DIR:?Set SITE_DIR}:/srv/site:ro
+      - /var/lib/freeclip/publishing-dry-run-caddy:/data

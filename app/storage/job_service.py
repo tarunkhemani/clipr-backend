@@ -11,17 +11,18 @@ from app.domain.drafts import ClipPreferences, DEFAULT_CLIP_AUDIENCE, ProjectCre
 from app.domain.hashing import digest
 from app.domain.narration import VOICES
 from app.domain.preview import PreviewRequest
-from app.domain.publishing import PublishingDestination, PublishingInstruction, SimulationBinding
+from app.domain.publishing import InstagramBinding, PublishingAccount, PublishingDestination, PublishingInstruction, SimulationBinding
 from app.domain.records import JobRequest, ProjectCreate
 from app.domain.timeline import EditSnapshot, ProjectSettings, ScriptWord
 from app.media.youtube import canonical_youtube_url
 from app.storage.asset_service import AssetService, sha256_file
 from app.storage.preview_service import PreviewService
-from app.storage.publishing_originals import conflict, original_for, verify_original
+from app.storage.publishing_originals import conflict, declared_original, original_for, original_identity, verify_original, video_key
 from app.storage.publishing_service import authorized_accounts, save_intent
+from app.storage.publishing_staging import RECOVERY_MARGIN, STAGED_MAX_AGE
 from app.storage.repository import StoreError
 from app.worker.contracts import WorkPlan
-from app.worker.queue import JobQueue
+from app.worker.queue import JobQueue, time_us
 from app.worker.versions import STYLE_SELECTOR_VERSION, workflow_versions
 from pydantic import TypeAdapter, ValidationError
 
@@ -35,6 +36,10 @@ def submission_identity(client_id="local", key=None):
     if not isinstance(key, str) or not 1 <= len(key) <= 128 or not key.strip() or any(ord(c) < 32 or ord(c) == 127 for c in key):
         raise StoreError("invalid_submission_key", "Use a nonempty submission key of at most 128 characters without control characters.")
     return client_id, key
+
+
+def saved_creation_hash(project_id, request):
+    return digest({"project_id": project_id, "request": request.model_dump(mode="json")})
 
 
 class JobService:
@@ -94,11 +99,31 @@ class JobService:
             raise StoreError("submission_missing", "This submission has not been accepted. Retry the same input with the same key.", 404)
         return job
 
-    def submit_saved_creation(self, project_id, request):
+    def submit_instagram_link(self, project_id, link, *, sequence, approved_us, request_hash):
+        approval = link.approval
+        video_id = video_key(approval.source_url)
+        with self.repository.engine.connect() as connection:
+            original = declared_original(connection, self.publishing_owner, video_id)
+        if original is None or link.original != original_identity(original):
+            raise StoreError("publishing_original_required", "Attach an authorized original before publishing.", 409)
+        consent = approval.consent
+        account = PublishingAccount(platform="instagram", account_id=consent.account.account_id)
+        instruction = PublishingInstruction(enabled=True, source_eligible=True,
+            destinations=(PublishingDestination(account=account, authorized=True),),
+            interval_minutes=consent.interval_minutes, instagram=InstagramBinding(owner_id=self.publishing_owner,
+                sequence=sequence, approved_us=approved_us, video_id=video_id, original=link.original, consent=consent))
+        parameters = link.draft.model_dump(exclude={"kind", "file_mode", "url"})
+        parameters["source_asset_id"] = original.asset_id
+        return self.submit_creation("clip_extraction", parameters, client_id=approval.client_id,
+            idempotency_key=approval.idempotency_key, project_id=project_id, expected_revision=approval.expected_revision,
+            saved_request_hash=request_hash, automatic_file=True, intake_sequence=sequence,
+            publishing_intent=(approval, instruction, original))
+
+    def submit_saved_creation(self, project_id, request, *, intake_sequence=None):
         from app.storage.draft_service import DraftService
         request = ProjectCreationRequest.model_validate(request.model_dump(mode="json"))
         client_id, key = submission_identity(request.client_id, request.idempotency_key)
-        request_hash = digest({"project_id": project_id, "request": request.model_dump(mode="json")})
+        request_hash = saved_creation_hash(project_id, request)
         # Recover an accepted job even after edits or a missing source file.
         prior = self.queue.find_submission(client_id, project_id, key, request_hash=request_hash)
         if prior:
@@ -198,8 +223,10 @@ class JobService:
                 now = self.queue.clock()
                 first = consent.start_at or now
                 gap = timedelta(minutes=consent.interval_minutes)
-                if first < now or first >= now + timedelta(days=1) - gap * ((draft.max_clips or 5) - 1):
-                    raise StoreError("publishing_window", "Choose future slots within the 24-hour media window.", 409)
+                last = max(first, now) + gap * ((draft.max_clips or 5) - 1)
+                if ((intake_sequence is None and first < now)
+                        or last + RECOVERY_MARGIN > now + STAGED_MAX_AGE):
+                    raise StoreError("publishing_window", "Choose future slots within the private copy’s recovery window.", 409)
                 simulation = SimulationBinding(owner_id=self.publishing_owner, original_id=binding.asset_id, consent=consent)
                 accounts = request.publishing.destinations
             instruction = PublishingInstruction(enabled=True, source_eligible=True, simulation=simulation,
@@ -211,12 +238,13 @@ class JobService:
         return self.submit_creation(workflow, parameters, client_id=client_id, idempotency_key=key,
             project_id=project_id, expected_revision=request.expected_revision, saved_request_hash=request_hash,
             automatic_file=automatic_file, retained_source=retained_source, retained_analysis=retained_analysis,
-            retained_selection_job_id=retained_selection_job_id, publishing_intent=publishing_intent)
+            retained_selection_job_id=retained_selection_job_id, publishing_intent=publishing_intent,
+            intake_sequence=intake_sequence)
 
     def submit_creation(self, workflow, parameters, *, client_id="local", idempotency_key=None, upload=None,
                         project_id=None, expected_revision=None, saved_request_hash=None, retained_source=None, retained_analysis=None,
                         retained_selection_job_id=None, arcade_split=False, check_visitor_limit=None, automatic_file=False,
-                        publishing_intent=None):
+                        publishing_intent=None, intake_sequence=None):
         # These adapters preserve the existing three creation forms. Their
         # generated decisions remain checkpoints until the project editor lands.
         parameters = dict(parameters)
@@ -224,6 +252,7 @@ class JobService:
         if (project_id is None) != (expected_revision is None):
             raise StoreError("revision_required", "A saved-project submission requires its expected revision.")
         scope = project_id or "creation"
+        instagram = publishing_intent and publishing_intent[1].instagram
         assets = AssetService(self.repository)
         retry_plan = self.queue.plan_for(retained_selection_job_id) if retained_selection_job_id else None
         style_render_retry = retry_plan and retry_plan.versions.get("clip_selector") == STYLE_SELECTOR_VERSION
@@ -337,17 +366,21 @@ class JobService:
                 prior = self.queue.find_submission(client_id, scope, key, request_hash=request_hash, connection=connection)
                 if prior:
                     return prior
+                if intake_sequence is not None:
+                    from app.storage.publishing_intake import record_job, require_turn
+                    require_turn(connection, intake_sequence, time_us(self.queue.clock()))
                 if check_visitor_limit is not None:
                     check_visitor_limit(connection, client_id, self.queue.clock())
                 previous = None
                 if project_id:
                     project = self.repository._project(connection, project_id)
-                    if project.current_revision != expected_revision:
+                    if not instagram and project.current_revision != expected_revision:
                         raise StoreError("revision_conflict", "Newer edits exist. Review the saved draft before starting processing.", 409,
                             current_revision=project.current_revision)
                     if project.kind != kind:
                         raise StoreError("draft_kind_mismatch", "This creation tool belongs to another project type.")
-                    previous = self.repository._revision(connection, project_id).snapshot
+                    if not instagram:
+                        previous = self.repository._revision(connection, project_id).snapshot
                 self.queue.admission.check(connection, estimate, self.queue.clock(), additional_input_bytes=source.size_bytes if prepared else 0)
                 plan_parameters = dict(parameters)
                 if workflow == "clip_extraction" and not style_render_retry:
@@ -402,23 +435,29 @@ class JobService:
                     plan_parameters["publishing_export"] = REEL_EXPORT
                 if not project_id:
                     project = self.repository.create_project(ProjectCreate(name=name, kind=kind), connection=connection)
-                script_text = parameters.get("script", "").split()
-                script = previous.script if previous and [w.text for w in previous.script] == script_text else [
-                    ScriptWord(id=new_id(), text=word) for word in script_text]
-                settings = previous.settings.model_copy(update={"voice": parameters.get("voice", "christopher")}) if previous else ProjectSettings(
-                    voice=parameters.get("voice", "christopher"))
-                snapshot = EditSnapshot(asset_ids=list(dict.fromkeys([*(previous.asset_ids if previous else []),
-                    *([source.id] if source else [])])), script=script, settings=settings)
-                if workflow == "clip_extraction" and previous is not None:
-                    snapshot = previous.model_copy(update={"asset_ids": snapshot.asset_ids})
-                revision = self.repository.save(project.id, project.current_revision, snapshot, connection=connection)
-                request = JobRequest(project_id=project.id, revision=revision.revision, kind=workflow, idempotency_key=key, client_id=client_id)
+                if instagram:
+                    # The saved link can start after the owner moves on to another draft.
+                    revision_number = expected_revision
+                else:
+                    script_text = parameters.get("script", "").split()
+                    script = previous.script if previous and [w.text for w in previous.script] == script_text else [
+                        ScriptWord(id=new_id(), text=word) for word in script_text]
+                    settings = previous.settings.model_copy(update={"voice": parameters.get("voice", "christopher")}) if previous else ProjectSettings(
+                        voice=parameters.get("voice", "christopher"))
+                    snapshot = EditSnapshot(asset_ids=list(dict.fromkeys([*(previous.asset_ids if previous else []),
+                        *([source.id] if source else [])])), script=script, settings=settings)
+                    if workflow == "clip_extraction" and previous is not None:
+                        snapshot = previous.model_copy(update={"asset_ids": snapshot.asset_ids})
+                    revision_number = self.repository.save(project.id, project.current_revision, snapshot, connection=connection).revision
+                request = JobRequest(project_id=project.id, revision=revision_number, kind=workflow, idempotency_key=key, client_id=client_id)
                 job = self.queue.submit(request, WorkPlan(workflow=workflow, parameters=plan_parameters, versions=versions, stages=stages),
                     request_hash=request_hash, scope=scope, estimate=estimate, connection=connection, admission_checked=True)
                 if publishing_intent:
                     creation, instruction, binding = publishing_intent
                     verify_original(connection, binding, source)
                     save_intent(connection, job.id, creation, instruction)
+                if intake_sequence is not None:
+                    record_job(connection, intake_sequence, job.id)
                 return job
         except BaseException:
             if published is not None:

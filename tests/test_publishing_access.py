@@ -83,7 +83,7 @@ class IdentityFixture:
         pytest.fail("Unexpected provider request")
 
 
-def owner_client(repo, provider, *, simulation=False):
+def owner_client(repo, provider, *, simulation=False, instagram_queue=False):
     app = FastAPI()
     app.state.repository = repo
     app.include_router(router)
@@ -92,7 +92,8 @@ def owner_client(repo, provider, *, simulation=False):
                 "visitor": OwnerSession("visitor", "visitor")}
     access = PublishingAccess(origin=ORIGIN, owner_id="owner",
         authenticate=lambda request: sessions.get(request.cookies.get("session")))
-    install_publishing(app, provider.service(repo), access, simulation=simulation)
+    install_publishing(app, provider.service(repo), access, simulation=simulation,
+                       connections_only=instagram_queue, instagram_queue=instagram_queue)
     return TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}, cookies={"session": "first"},
                       follow_redirects=False)
 

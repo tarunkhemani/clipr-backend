@@ -17,6 +17,9 @@ class Database:
         self.retention_ready = False
         self.publishing_ready = False
         self.publishing_media_ready = False
+        self.publishing_dispatch_ready = False
+        self.publishing_intake_ready = False
+        self.instagram_queue_controls_ready = False
         self.store = AssetStore(root)
         self.path = self.store.check(root / "clipr.sqlite3")
         # Also protect SQLite's adjacent write-ahead-log/shared-memory files.
@@ -53,6 +56,9 @@ class Database:
             self.retention_ready = inspector.has_table("retention_objects")
             self.publishing_ready = inspector.has_table("publishing_intents")
             self.publishing_media_ready = inspector.has_table("publishing_transfers")
+            self.publishing_dispatch_ready = inspector.has_table("publishing_dispatch")
+            self.publishing_intake_ready = inspector.has_table("publishing_intake")
+            self.instagram_queue_controls_ready = inspector.has_table("instagram_queue_controls")
 
     def close(self):
         self.engine.dispose()

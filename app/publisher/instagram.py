@@ -1,4 +1,4 @@
-"""Instagram Login publishing workflow with an injected offline service and signer."""
+"""Instagram publishing workflow with a private fetch signer."""
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import re
@@ -6,6 +6,7 @@ from typing import Protocol
 
 from app.domain.base import utc_now
 from app.domain.publishing_delivery import MAX_FAILURES, ProviderReply
+from app.domain.publishing_metadata import ApprovedReelCaption
 from app.publisher.reel_media import valid_reel
 from app.storage.publishing_metadata import PublishingMetadata
 from app.storage.publishing_reels import ReelJournal
@@ -21,10 +22,16 @@ class RateLimited(Exception):
         self.seconds = seconds
 
 
+class ProviderRefusal(Exception):
+    """An explicit provider refusal with no write accepted."""
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+
 @dataclass(frozen=True)
 class Usage:
     posts: int
-    containers: int
+    containers: int | None
     retry_after_seconds: int
     post_limit: int = 100
 
@@ -32,7 +39,7 @@ class Usage:
 @dataclass(frozen=True)
 class Container:
     id: str
-    account_id: str
+    account_id: str | None
     status_code: str
     fetch_expired: bool = False
 
@@ -48,7 +55,7 @@ class Reel:
 
 
 class InstagramService(Protocol):
-    """No HTTP transport. The simulator can prove the exact container-to-media binding."""
+    """Reel operations scoped to the validated connected account."""
     def usage(self, token, account_id) -> Usage: ...
     def create(self, token, account_id, *, media_type, video_url, caption, is_ai_generated) -> str: ...
     def status(self, token, container_id) -> Container: ...
@@ -66,16 +73,16 @@ def _quota(error):
 
 class InstagramAdapter:
     """Use behind ConnectedProvider. Only send may perform a public write."""
-    def __init__(self, repository, store, service: InstagramService, *, sign_get, clock=utc_now):
+    def __init__(self, repository, store, service: InstagramService, *, sign_get, clock=utc_now, instagram_owner=None):
         self.metadata = PublishingMetadata(repository, clock=clock)
-        self.journal = ReelJournal(repository, clock)
+        self.journal = ReelJournal(repository, clock, instagram_owner=instagram_owner)
         self.assets, self.store, self.service = repository.store, store, service
         self.sign_get, self.clock = sign_get, clock
 
     def _limit(self, token, account, *, creating):
         usage = self.service.usage(token, account)
         if (not 0 <= usage.posts < min(100, usage.post_limit)
-                or (creating and not 0 <= usage.containers < 400)):
+                or (creating and usage.containers is not None and not 0 <= usage.containers < 400)):
             raise RateLimited(usage.retry_after_seconds)
 
     def prepare(self, operation, object_id, *, access_token):
@@ -98,6 +105,8 @@ class InstagramAdapter:
             return ProviderReply(outcome="private_ready", provider_operation_id=row.container_id)
         except RateLimited as error:
             return _quota(error)
+        except ProviderRefusal as error:
+            return ProviderReply(outcome=error.outcome)
 
     def _create(self, operation, object_id, token, approval):
         if self.journal.creations(operation.delivery_id) >= MAX_FAILURES:
@@ -111,17 +120,23 @@ class InstagramAdapter:
         deadline = self.journal.begin(operation, object_id)
         if not deadline:
             return ProviderReply(outcome="fetch_window_expired")
-        url = self.sign_get(object_id, expires_at=deadline)
-        if not url.isascii() or not url.startswith("https://") or self.clock() >= deadline:
+        try:
+            url = self.sign_get(object_id, expires_at=deadline)
+        except OSError:
+            self.journal.update(operation, operation.claim_id, retired=True, end_fetch=True)
+            return ProviderReply(outcome="transient", retry_after_seconds=60)
+        if not url or not url.isascii() or not url.startswith("https://") or self.clock() >= deadline:
             self.journal.update(operation, operation.claim_id, retired=True, end_fetch=True)
             return ProviderReply(outcome="fetch_window_expired")
         if not self.journal.permitted(operation):
             self.journal.update(operation, operation.claim_id, retired=True, end_fetch=True)
             return ProviderReply(outcome="account_unavailable")
+        caption, disclosure = ((approval.reel_caption, False) if isinstance(approval, ApprovedReelCaption)
+                               else (approval.text.reel_caption, approval.contains_synthetic_media))
         try:
             container_id = self.service.create(token, account, media_type="REELS", video_url=url,
-                caption=approval.text.reel_caption, is_ai_generated=approval.contains_synthetic_media)
-        except RateLimited:
+                caption=caption, is_ai_generated=disclosure)
+        except (RateLimited, ProviderRefusal):
             self.journal.update(operation, operation.claim_id, retired=True, end_fetch=True)
             raise
         if not _id(container_id):
@@ -137,7 +152,7 @@ class InstagramAdapter:
             if not sending and age > POLL_WINDOW:
                 return ProviderReply(outcome="processing_timeout")
             status = self.service.status(token, row.container_id)
-            if status.id != row.container_id or status.account_id != operation.account.account_id:
+            if status.id != row.container_id or status.account_id not in (None, operation.account.account_id):
                 return ProviderReply(outcome="container_unconfirmed")
             if status.status_code == "FINISHED":
                 return None
@@ -169,6 +184,8 @@ class InstagramAdapter:
                     return problem
         except RateLimited as error:
             return _quota(error)
+        except ProviderRefusal as error:
+            return ProviderReply(outcome=error.outcome)
         except OSError:
             return ProviderReply(outcome="transient", retry_after_seconds=60)
         if not self.journal.permitted(operation, sending=True):
@@ -177,6 +194,8 @@ class InstagramAdapter:
             media_id = self.service.media_publish(access_token, account, creation_id=row.container_id)
         except RateLimited as error:
             return _quota(error)
+        except ProviderRefusal as error:
+            return ProviderReply(outcome=error.outcome)
         except Exception:
             return ProviderReply(outcome="unknown", retry_after_seconds=60)
         if not _id(media_id):
@@ -193,13 +212,17 @@ class InstagramAdapter:
         try:
             if not row.media_id:
                 status = self.service.status(access_token, row.container_id)
-                if status.id != row.container_id or status.account_id != account:
+                if status.id != row.container_id or status.account_id not in (None, account):
                     return ProviderReply(outcome="reel_unconfirmed")
                 if status.status_code != "PUBLISHED":
                     return ProviderReply(outcome="unknown", retry_after_seconds=60)
             media = self.service.resolve(access_token, account, row.container_id, row.media_id)
         except RateLimited as error:
             return ProviderReply(outcome="unknown", retry_after_seconds=max(60, error.seconds))
+        except ProviderRefusal as error:
+            if error.outcome in {"token_expired", "account_unavailable"}:
+                return ProviderReply(outcome=error.outcome)
+            return ProviderReply(outcome="reel_unconfirmed")
         if not media:
             return ProviderReply(outcome="unknown", retry_after_seconds=60)
         if (not _id(media.id) or media.account_id != account or media.container_id != row.container_id

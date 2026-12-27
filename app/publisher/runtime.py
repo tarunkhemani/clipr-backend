@@ -13,13 +13,15 @@ from app.storage.repository import StoreError
 
 
 class Publisher:
-    def __init__(self, repository, store, providers: dict[str, PublishingProvider], *, max_bytes, clock=utc_now):
+    def __init__(self, repository, store, providers: dict[str, PublishingProvider], *, max_bytes, clock=utc_now,
+                 instagram_owner=None, sending_enabled=True):
         self.worker_id = new_id()
         self.providers = providers
         self.clock = clock
-        self.queue = PublishingQueue(repository, clock=clock)
+        self.queue = PublishingQueue(repository, max_bytes=max_bytes, clock=clock)
         self.staging = PublishingStaging(repository, store, max_bytes=max_bytes, clock=clock)
-        self.dispatch = PublishingDispatch(repository, clock=clock)
+        self.dispatch = PublishingDispatch(repository, clock=clock, instagram_owner=instagram_owner,
+                                           sending_enabled=sending_enabled)
 
     def deliver_next(self, platform):
         provider = self.providers[platform]
@@ -91,7 +93,7 @@ class Publisher:
         self.staging.sweep()
         self.staging.sweep_orphans()
 
-    def run(self, stop=None, *, poll_seconds=1):
+    def run(self, stop=None, *, poll_seconds=1, heartbeat=None):
         """A stalled provider cannot occupy another provider's thread or the render worker."""
         stop = stop or threading.Event()
 
@@ -110,6 +112,8 @@ class Publisher:
 
         def maintain():
             nonlocal next_sweep
+            if heartbeat is not None:
+                heartbeat()
             if time.monotonic() >= next_sweep:
                 next_sweep = time.monotonic() + 60
                 self.staging.sweep()

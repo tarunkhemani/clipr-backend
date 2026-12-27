@@ -1,11 +1,14 @@
 """Read the final clip card and freeze an owner's exact per-delivery approval."""
 import sqlalchemy as sa
+from pydantic import TypeAdapter
 
 from app.domain.base import utc_now
-from app.domain.publishing_metadata import ApprovedMetadata, ClipContext
+from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption, ClipContext
 from app.storage import tables as t
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
+
+APPROVAL = TypeAdapter(ApprovedMetadata | ApprovedReelCaption)
 
 
 def approved_record():
@@ -59,4 +62,4 @@ class PublishingMetadata:
         m = t.publishing_metadata
         with self.engine.connect() as db:
             record = db.scalar(sa.select(approved_record()).where(m.c.delivery_id == delivery_id))
-        return ApprovedMetadata.model_validate(record) if record is not None else None
+        return APPROVAL.validate_python(record) if record is not None else None

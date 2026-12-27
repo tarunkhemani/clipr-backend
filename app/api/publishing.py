@@ -1,16 +1,22 @@
 """Opt-in owner routes. Never infer a session from a client ID or a proxy header."""
+from typing import Annotated
 from urllib.parse import parse_qs, urlsplit
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Path, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import Field, StrictBool
 from starlette.datastructures import MutableHeaders
 
-from app.domain.base import Contract, Digest, Id
+from app.api.v1 import repository
+from app.domain.base import ClientId, Contract, Digest, Id
+from app.domain.drafts import InstagramQueueReceipt, InstagramQueueRequest
+from app.storage.instagram_queue_dashboard import InstagramQueueDashboard, InstagramQueueStatus, ReelCaptionChange, ReelQueueChange
 from app.storage.publishing_accounts import OwnerSession, denied
 from app.storage.publishing_dashboard import DeliveryChange, PublishingDashboard
-from app.storage.publishing_originals import attach_original
+from app.storage.publishing_intake import PublishingIntake
+from app.storage.publishing_originals import attach_original, withdraw_original
 from app.storage.repository import StoreError
+from app.worker.queue import JobQueue
 
 PREFIX = "/api/v1/publishing"
 PRIVATE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
@@ -20,6 +26,108 @@ class Original(Contract):
     asset_id: Id
     rights_confirmed: StrictBool
     url: str | None = Field(default=None, max_length=2048)
+
+
+class QueueRecovery(Contract):
+    client_id: ClientId
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+queue_router = APIRouter(prefix=PREFIX, tags=["Instagram queue"])
+QueueNumber = Annotated[int, Path(ge=1, le=2_147_483_647)]
+
+
+def queue_owner(request: Request):
+    return request.app.state.instagram_queue_access.owner(request).owner_id
+
+
+def intake(request: Request):
+    repo = repository(request)
+    if not repo.database.publishing_intake_ready:
+        raise StoreError("storage_unavailable", "Publishing queue storage is unavailable.", 503)
+    return PublishingIntake(JobQueue(repo))
+
+
+@queue_router.post("/projects/{project_id}/queue", status_code=202, response_model=InstagramQueueReceipt)
+def enqueue(project_id: Id, body: InstagramQueueRequest, owner_id: str = Depends(queue_owner),
+            service: PublishingIntake = Depends(intake)):
+    return service.enqueue_instagram(owner_id, project_id, body)
+
+
+@queue_router.post("/projects/{project_id}/queue/recover", response_model=InstagramQueueReceipt)
+def recover(project_id: Id, body: QueueRecovery, owner_id: str = Depends(queue_owner),
+            service: PublishingIntake = Depends(intake)):
+    return service.recover_instagram(owner_id, project_id, body.client_id, body.idempotency_key)
+
+
+def instagram_dashboard(service: PublishingIntake = Depends(intake)):
+    if not service.repository.database.instagram_queue_controls_ready:
+        raise StoreError("storage_unavailable", "Queue controls are unavailable.", 503)
+    return InstagramQueueDashboard(service, clock=service.queue.clock)
+
+
+@queue_router.get("/overview", response_model=list[InstagramQueueStatus])
+def overview(owner_id: str = Depends(queue_owner), dashboard: InstagramQueueDashboard = Depends(instagram_dashboard)):
+    return dashboard.overview(owner_id)
+
+
+@queue_router.get("/overview/before/{before}", response_model=list[InstagramQueueStatus])
+def overview_before(before: QueueNumber, owner_id: str = Depends(queue_owner),
+                    dashboard: InstagramQueueDashboard = Depends(instagram_dashboard)):
+    return dashboard.overview(owner_id, before=before)
+
+
+@queue_router.post("/queue/{sequence}/reels", status_code=204)
+def change_reels(sequence: QueueNumber, body: ReelQueueChange, owner_id: str = Depends(queue_owner),
+                 dashboard: InstagramQueueDashboard = Depends(instagram_dashboard)):
+    dashboard.change(owner_id, sequence, body.action)
+    return Response(status_code=204)
+
+
+@queue_router.post("/queue/{sequence}/reels/{delivery_id}", status_code=204)
+def edit_reel(sequence: QueueNumber, delivery_id: Digest, body: ReelCaptionChange,
+              owner_id: str = Depends(queue_owner), dashboard: InstagramQueueDashboard = Depends(instagram_dashboard)):
+    dashboard.edit(owner_id, sequence, delivery_id, body)
+    return Response(status_code=204)
+
+
+@queue_router.get("/queue", response_model=list[InstagramQueueReceipt])
+def entries(owner_id: str = Depends(queue_owner), service: PublishingIntake = Depends(intake)):
+    return service.list_instagram(owner_id)
+
+
+@queue_router.get("/queue/before/{before}", response_model=list[InstagramQueueReceipt])
+def earlier_entries(before: QueueNumber, owner_id: str = Depends(queue_owner),
+                    service: PublishingIntake = Depends(intake)):
+    return service.list_instagram(owner_id, before=before)
+
+
+@queue_router.get("/queue/{sequence}", response_model=InstagramQueueReceipt)
+def entry(sequence: QueueNumber, owner_id: str = Depends(queue_owner), service: PublishingIntake = Depends(intake)):
+    return service.get(owner_id, sequence, instagram_only=True)
+
+
+@queue_router.post("/queue/{sequence}/original", response_model=InstagramQueueReceipt)
+def attach_to_entry(sequence: QueueNumber, body: Original, owner_id: str = Depends(queue_owner),
+                    service: PublishingIntake = Depends(intake)):
+    return service.attach_instagram(owner_id, sequence, **body.model_dump())
+
+
+@queue_router.delete("/queue/{sequence}", response_model=InstagramQueueReceipt)
+def cancel_entry(sequence: QueueNumber, owner_id: str = Depends(queue_owner), service: PublishingIntake = Depends(intake)):
+    return service.cancel(owner_id, sequence, instagram_only=True)
+
+
+@queue_router.post("/originals")
+def declare(body: Original, owner_id: str = Depends(queue_owner), service: PublishingIntake = Depends(intake)):
+    return attach_original(service.repository, owner_id, **body.model_dump())
+
+
+@queue_router.delete("/originals/{asset_id}", status_code=204)
+def withdraw(asset_id: Id, owner_id: str = Depends(queue_owner), service: PublishingIntake = Depends(intake)):
+    with service.queue.transaction() as connection:
+        withdraw_original(connection, owner_id, asset_id)
+    return Response(status_code=204)
 
 
 class PrivateCallback:
@@ -62,8 +170,13 @@ class PublishingAccess:
         return session
 
 
-def install_publishing(app, service, access, *, simulation=False, connections_only=False):
+def install_publishing(app, service, access, *, simulation=False, connections_only=False, instagram_queue=False):
     """Only install with a server-verified owner session and approved provider clients."""
+    if simulation and instagram_queue:
+        raise ValueError("Install the Instagram queue in a separate workspace from publishing simulation")
+    if instagram_queue:
+        app.state.instagram_queue_access = access
+        app.include_router(queue_router)
     if not connections_only:
         app.state.publishing_access = access
         app.state.publishing_simulation = simulation
@@ -93,10 +206,11 @@ def install_publishing(app, service, access, *, simulation=False, connections_on
         owner = access.owner(request)
         return account_service(request).identities(owner.owner_id)
 
-    if not connections_only:
+    if not connections_only and not instagram_queue:
         @router.post("/originals")
         def attach(body: Original, request: Request):
-            return attach_original(request.app.state.repository, access.owner(request).owner_id, **body.model_dump())
+            owner = access.owner(request)
+            return attach_original(repository(request), owner.owner_id, **body.model_dump())
 
     def redirect_uri(platform):
         return f"{access.origin}{PREFIX}/{platform}/callback"

@@ -4,6 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 import sqlalchemy as sa
 
 from app.domain.base import utc_now
+from app.domain.publishing import OriginalIdentity
 from app.domain.youtube import youtube_video_id
 from app.storage.asset_service import AssetService
 from app.storage.repository import StoreError
@@ -30,27 +31,53 @@ def attach_original(repository, owner_id, asset_id, *, rights_confirmed, url=Non
     if not owner_id or rights_confirmed is not True:
         raise StoreError("publishing_rights_required", "Confirm your authority to publish the original.", 403)
     video_id = video_key(url) if url is not None else None
+    asset = validate_upload(repository, asset_id, video_id)
+    with repository.engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        save_original(connection, owner_id, asset, video_id)
+    return {"asset_id": asset_id, "video_id": video_id}
+
+
+def validate_upload(repository, asset_id, video_id):
     asset, _ = AssetService(repository).resolve(asset_id)
     provenance = asset.provenance
     if (provenance.origin != "upload" or asset.metadata.kind != "video" or provenance.provider
             or provenance.parent_asset_ids or (provenance.source_identity and video_key(provenance.source_identity) != video_id)):
         raise conflict()
-    with repository.engine.begin() as connection:
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
-        match = (originals.c.asset_id == asset_id) | (
-            (originals.c.sha256 == asset.sha256) & (originals.c.owner_id != owner_id))
-        if video_id:
-            match |= originals.c.video_id == video_id
-        existing = connection.execute(sa.select(originals).where(match)).all()
-        if existing:
-            row = existing[0]
-            if len(existing) != 1 or (row.owner_id, row.asset_id, row.video_id, row.sha256) != (
-                    owner_id, asset_id, video_id, asset.sha256):
-                raise conflict()
-        else:
-            connection.execute(originals.insert().values(owner_id=owner_id, asset_id=asset_id,
-                video_id=video_id, sha256=asset.sha256, authorized_us=time_us(utc_now())))
-    return {"asset_id": asset_id, "video_id": video_id}
+    return asset
+
+
+def save_original(connection, owner_id, asset, video_id):
+    match = (originals.c.asset_id == asset.id) | (
+        (originals.c.sha256 == asset.sha256) & (originals.c.owner_id != owner_id))
+    if video_id:
+        match |= originals.c.video_id == video_id
+    existing = connection.execute(sa.select(originals).where(match)).all()
+    if existing:
+        row = existing[0]
+        if len(existing) != 1 or (row.owner_id, row.asset_id, row.video_id, row.sha256) != (
+                owner_id, asset.id, video_id, asset.sha256):
+            raise conflict()
+        return original_identity(row)
+    authorized_us = time_us(utc_now())
+    connection.execute(originals.insert().values(owner_id=owner_id, asset_id=asset.id,
+        video_id=video_id, sha256=asset.sha256, authorized_us=authorized_us))
+    return OriginalIdentity(asset_id=asset.id, sha256=asset.sha256, authorized_us=authorized_us)
+
+
+def original_identity(row):
+    return OriginalIdentity(asset_id=row.asset_id, sha256=row.sha256, authorized_us=row.authorized_us)
+
+
+def declared_original(connection, owner_id, video_id):
+    return connection.execute(sa.select(originals).where(originals.c.owner_id == owner_id,
+        originals.c.video_id == video_id)).one_or_none()
+
+
+def withdraw_original(connection, owner_id, asset_id):
+    if not connection.execute(originals.delete().where(
+            originals.c.owner_id == owner_id, originals.c.asset_id == asset_id)).rowcount:
+        raise StoreError("publishing_original_required", "No original declaration was found.", 404)
 
 
 def original_for(repository, owner_id, draft):

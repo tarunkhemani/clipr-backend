@@ -10,6 +10,16 @@ from app.domain.base import Contract
 Language = Annotated[str, StringConstraints(pattern=r"^[a-z]{2,3}(-[A-Z]{2})?$")]
 
 
+def check_publishing_characters(text):
+    if any(c in "<>" or (c != "\n" and unicodedata.category(c) in {"Cc", "Cs"}) for c in text):
+        raise ValueError("Remove unsupported characters from the publishing text")
+
+
+def check_reel_hashtags(caption):
+    if len(re.findall(r"(?<!\w)#\w+", caption)) > 5:
+        raise ValueError("Choose up to five Reel hashtags")
+
+
 class ClipContext(Contract):
     title: str
     hook: str
@@ -30,10 +40,24 @@ class CaptionText(Contract):
         if not self.title.strip() or "\n" in self.title or len(self.description.encode("utf-8")) > 5000:
             raise ValueError("Check the YouTube title and description length")
         for text in (self.title, self.description, self.reel_caption):
-            if any(c in "<>" or (c != "\n" and unicodedata.category(c) in {"Cc", "Cs"}) for c in text):
-                raise ValueError("Remove unsupported characters from the publishing text")
-        if len(re.findall(r"(?<!\w)#\w+", self.reel_caption)) > 5:
-            raise ValueError("Choose up to five Reel hashtags")
+            check_publishing_characters(text)
+        check_reel_hashtags(self.reel_caption)
+        return self
+
+
+class ApprovedReelCaption(Contract):
+    model_config = ConfigDict(frozen=True, revalidate_instances="always")
+
+    reel_caption: str = Field(max_length=2200)
+    without_caption: StrictBool
+    visibility: Literal["public"]
+
+    @model_validator(mode="after")
+    def explicit_blank(self):
+        if (self.without_caption and self.reel_caption) or (not self.without_caption and not self.reel_caption.strip()):
+            raise ValueError("Enter a Reel caption or explicitly choose to post without one")
+        check_publishing_characters(self.reel_caption)
+        check_reel_hashtags(self.reel_caption)
         return self
 
 

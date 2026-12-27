@@ -14,8 +14,8 @@ FETCH_WINDOW = timedelta(minutes=3)
 
 
 class ReelJournal(PreparationJournal):
-    def __init__(self, repository, clock):
-        super().__init__(repository, "instagram", clock)
+    def __init__(self, repository, clock, *, instagram_owner=None):
+        super().__init__(repository, "instagram", clock, instagram_owner=instagram_owner)
 
     def load(self, delivery_id):
         with self.engine.connect() as db:

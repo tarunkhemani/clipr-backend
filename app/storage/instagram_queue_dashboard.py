@@ -1,0 +1,175 @@
+"""Owner queue status and Reel controls. Reads and writes use consistent snapshots."""
+from datetime import datetime
+from typing import Literal
+
+import sqlalchemy as sa
+from pydantic import StrictBool
+
+from app.domain.base import Contract, Digest, utc_now
+from app.domain.drafts import AcceptedInstagramLink, InstagramQueueReceipt
+from app.domain.publishing import PublishingInstruction
+from app.domain.publishing_metadata import ApprovedReelCaption
+from app.domain.records import Job
+from app.storage import tables as t
+from app.storage.publishing_dashboard import PublishingDashboard, _item, _rows, conflict
+from app.storage.publishing_dispatch import PublishingDispatch
+from app.storage.publishing_intake import WAITING, receipt
+from app.storage.publishing_service import connected, instagram_control, move_pending_slots
+from app.storage.publishing_staging import TERMINAL_DELIVERIES
+from app.storage.repository import StoreError
+
+
+class ReelStatus(Contract):
+    id: Digest
+    version: Digest
+    clip_number: int
+    state: str
+    reason: str | None
+    scheduled_at: datetime
+    published_at: datetime | None
+    retain_until: datetime | None = None
+    next_attempt: datetime | None
+    in_flight: bool
+    preparing: bool
+    link: str | None
+    metadata: ApprovedReelCaption
+    editable: bool
+
+
+class InstagramQueueStatus(Contract):
+    receipt: InstagramQueueReceipt
+    position: int | None
+    processing_state: str
+    stage: str | None
+    processing_reason: str | None
+    subtitles: bool
+    max_clips: int
+    account_connected: bool
+    reel_state: Literal["pending", "paused", "cancelled", "ready", "complete", "needs_review"]
+    reel_actions: list[Literal["pause", "resume", "cancel"]]
+    holds: list[str]
+    reels: list[ReelStatus]
+
+
+class ReelQueueChange(Contract):
+    action: Literal["pause", "resume", "cancel"]
+
+
+class ReelCaptionChange(Contract):
+    version: Digest
+    metadata: ApprovedReelCaption
+    confirmed: StrictBool
+
+
+def _binding(db, row):
+    intents = t.publishing_intents
+    data = db.scalar(sa.select(intents.c.instruction).where(intents.c.job_id == row.job_id)) if row.job_id else None
+    binding = PublishingInstruction.model_validate(data).instagram if data else None
+    if binding and binding.owner_id == row.owner_id and binding.sequence == row.sequence:
+        return binding
+    return None
+
+
+def _reels(db, row, binding, now):
+    return [(record, _item(db, binding, record, now)) for record in db.execute(_rows(row.job_id))] if binding else []
+
+
+def _can_control(pending, reels):
+    return pending or any("cancel" in item["actions"] for _, item in reels)
+
+
+class InstagramQueueDashboard:
+    def __init__(self, intake, *, clock=utc_now):
+        self.intake, self.clock = intake, clock
+
+    def overview(self, owner, *, before=None):
+        with self.intake.repository.engine.connect() as db:
+            db.exec_driver_sql("BEGIN")
+            rows = self.intake.instagram_rows(db, owner, before=before)
+            q = t.publishing_intake.c
+            waiting = db.scalars(sa.select(q.sequence).where(q.state.in_(WAITING)).order_by(q.sequence))
+            positions = {sequence: index for index, sequence in enumerate(waiting, 1)}
+            return [self._status(db, row, positions.get(row.sequence)) for row in rows]
+
+    def _activity(self, db, row):
+        job_data = db.scalar(sa.select(t.jobs.c.record).where(t.jobs.c.id == row.job_id)) if row.job_id else None
+        job = Job.model_validate(job_data) if job_data else None
+        batches = t.publishing_batches.c
+        results = db.execute(sa.select(batches.expanded_us, batches.holds).where(batches.job_id == row.job_id)).all() if job else []
+        pending = (row.state in (*WAITING, "needs_original") or (job and job.state in ("queued", "running"))
+                   or any(batch.expanded_us is None for batch in results))
+        return job, results, bool(pending)
+
+    def _status(self, db, row, position):
+        link = AcceptedInstagramLink.model_validate(row.request)
+        account = connected(db, row.owner_id, link.approval.consent.account)
+        job, batches, pending = self._activity(db, row)
+        control = instagram_control(db, row.sequence)
+        reels = _reels(db, row, _binding(db, row), self.clock())
+        adjustable = _can_control(pending, reels) and control != "cancelled"
+        actions = []
+        if adjustable:
+            if control != "paused":
+                actions.append("pause")
+            elif account:
+                actions.append("resume")
+            actions.append("cancel")
+        pending_reels = any(item["state"] not in TERMINAL_DELIVERIES for _, item in reels)
+        holds = list(dict.fromkeys(hold["reason"] for batch in batches for hold in batch.holds))
+        attention = any(reason in {"staging_storage_full", "staging_file_too_large", "staging_window_exceeded",
+                                   "staging_hold_expired"} for reason in holds) or any(
+            item["state"] == "needs_review" or item["reason"] == "staging_deadline_near" for _, item in reels)
+        state = control or ("ready" if pending_reels else "pending" if pending else "complete")
+        if attention and control != "cancelled":
+            state = "needs_review"
+        stage = next((s.name for s in job.stages if s.state in ("running", "waiting_retry", "pending", "failed")), None) if job else None
+        reason = job.errors[0].code if job and job.errors else row.reason
+        if job and job.outcome == "no_candidates":
+            reason = job.outcome
+        items = []
+        for _, item in reels:
+            payload = {name: item[name] for name in ReelStatus.model_fields if name != "editable"}
+            items.append(ReelStatus(**payload, editable=control != "cancelled" and "edit" in item["actions"]))
+        return InstagramQueueStatus(receipt=receipt(row), position=position, stage=stage,
+            processing_state=("stopping" if job.cancel_requested_at and job.state == "running" else job.state) if job else row.state,
+            processing_reason=reason, subtitles=link.draft.include_captions is not False, max_clips=link.draft.max_clips or 5,
+            account_connected=account, reel_state=state, reel_actions=actions,
+            holds=holds, reels=items)
+
+    def change(self, owner, sequence, action):
+        controls = t.instagram_queue_controls
+        with self.intake.queue.transaction() as db:
+            row = self.intake._owned(db, owner, sequence, instagram_only=True)
+            status = self._status(db, row, None)
+            previous = instagram_control(db, sequence)
+            target = {"pause": "paused", "cancel": "cancelled", "resume": None}[action]
+            if previous == target:
+                return
+            if action not in status.reel_actions:
+                raise StoreError("reel_queue_changed", "Refresh the queue before changing its Reels.", 409)
+            if previous:
+                db.execute(controls.delete().where(controls.c.sequence == sequence))
+            if target:
+                db.execute(controls.insert().values(sequence=sequence, state=target))
+            dispatch = PublishingDispatch(self.intake.repository, clock=self.clock)
+            binding = _binding(db, row)
+            now = self.clock()
+            for _, item in _reels(db, row, binding, now):
+                if action in item["actions"] and not item["in_flight"]:
+                    dispatch.change(item["id"], action, transaction=db, reschedule=False)
+            if action == "resume" and binding:
+                move_pending_slots(db, binding.consent.account, now)
+
+    def edit(self, owner, sequence, delivery_id, change):
+        with self.intake.queue.transaction() as db:
+            row = self.intake._owned(db, owner, sequence, instagram_only=True)
+            binding = _binding(db, row)
+            record = db.execute(_rows(row.job_id).where(t.publishing_deliveries.c.id == delivery_id)).one_or_none() if binding else None
+            if record is None:
+                raise StoreError("delivery_missing", "This delivery is unavailable.", 404)
+            now = self.clock()
+            item = _item(db, binding, record, now)
+            if (item["version"] != change.version or "edit" not in item["actions"] or
+                    instagram_control(db, sequence) == "cancelled"):
+                raise conflict()
+            PublishingDashboard._edit(db, record, change, now)

@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Freeclip private media and scoped publishing credentials
+Parameters:
+  HostRole:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9_+=,.@-]+'
+    Description: Existing Freeclip EC2 instance role name
+Resources:
+  Media:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - Id: TemporaryPublishingMedia
+            Status: Enabled
+            Prefix: publishing/
+            ExpirationInDays: 3
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+      Tags: [{Key: Project, Value: freeclip}]
+  MediaPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Media
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt Media.Arn, !Sub '${Media.Arn}/*']
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+          - Effect: Deny
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${Media.Arn}/publishing/live/*'
+            Condition:
+              StringEquals: {'s3:authType': REST-QUERY-STRING}
+              NumericGreaterThan: {'s3:signatureAge': '900000'}
+          - Effect: Deny
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${Media.Arn}/publishing/dry-run/*'
+            Condition:
+              StringEquals: {'s3:authType': REST-QUERY-STRING}
+  LiveRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${HostRole}'}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PublishingMedia
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Media.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub '${Media.Arn}/publishing/live/*'
+  DryRunRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${HostRole}'}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PublishingMedia
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Media.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub '${Media.Arn}/publishing/dry-run/*'
+  HostPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: AssumeFreeclipPublisher
+      Roles: [!Ref HostRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRole
+            Resource: [!GetAtt LiveRole.Arn, !GetAtt DryRunRole.Arn]
+Outputs:
+  Bucket:
+    Value: !Ref Media
+  BucketOwner:
+    Value: !Ref AWS::AccountId
+  LiveRole:
+    Value: !GetAtt LiveRole.Arn
+  DryRunRole:
+    Value: !GetAtt DryRunRole.Arn

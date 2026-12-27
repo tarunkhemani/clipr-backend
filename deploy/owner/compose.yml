@@ -8,6 +8,21 @@ x-workspace: &workspace
   env_file: /etc/freeclip/workspace.env
   logging:
     options: {max-size: 10m, max-file: "3"}
+x-live-publisher: &live-publisher
+  <<: *workspace
+  env_file: []
+  stop_grace_period: 45s
+  healthcheck:
+    test: [CMD, python, -B, publisher_live.py, --health]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+x-publisher-environment: &publisher-environment
+  CLIPR_DATA_DIR: /data
+  CLIPR_ENV_FILE: ""
+  AWS_CONFIG_FILE: /run/freeclip-aws/config
+  AWS_EC2_METADATA_DISABLED: "true"
+  AWS_REGION: ap-south-1
 services:
   api:
     <<: *workspace
@@ -35,6 +50,32 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     volumes: ["publishing-simulation:/data"]
+  publisher-live:
+    <<: *live-publisher
+    profiles: [publishing]
+    command: [python, -B, publisher_live.py]
+    env_file:
+      - path: /etc/freeclip/publisher.env
+        required: false
+    environment:
+      <<: *publisher-environment
+      CLIPR_PUBLISHER_SEND_ENABLED: ${FREECLIP_PUBLISHER_SEND_ENABLED:-false}
+    volumes:
+      - /var/lib/freeclip/media:/data
+      - /run/freeclip/publisher-live:/run/freeclip-aws:ro
+  publisher-dry-run:
+    <<: *live-publisher
+    profiles: [publishing-dry-run]
+    command: [python, -B, publisher_live.py, --dry-run]
+    env_file:
+      - path: /etc/freeclip/publisher-dry-run.env
+        required: false
+    environment:
+      <<: *publisher-environment
+      CLIPR_PUBLISHER_SEND_ENABLED: "false"
+    volumes:
+      - /var/lib/freeclip/publishing-dry-run:/data
+      - /run/freeclip/publisher-dry-run:/run/freeclip-aws:ro
   gateway:
     image: caddy:2-alpine
     restart: unless-stopped

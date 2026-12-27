@@ -8,7 +8,10 @@ from app.core.observability import log_event, trace_scope
 from app.media.errors import JobCancelled
 from app.media.process import process_scope
 from app.providers.usage import usage_scope
+from app.publisher.simulation import MARKER, SIMULATION_BYTES
 from app.storage.publishing_service import PublishingQueue
+from app.storage.publishing_intake import PublishingIntake
+from app.storage.publishing_staging import DEFAULT_STAGING_BYTES
 from app.storage.resource_service import current_execution, operation
 from app.storage.retention_service import RetentionService
 from app.worker.queue import JobQueue, LeaseLost
@@ -66,7 +69,9 @@ class Worker:
         self.queue = JobQueue(repository, settings=settings)
         self.worker_id = worker_id or new_id()
         self.retention = RetentionService(repository, self.queue.settings, lambda: self.queue.clock())
-        self.publishing = PublishingQueue(repository, clock=lambda: self.queue.clock())
+        publishing_bytes = SIMULATION_BYTES if (repository.store.root / MARKER).is_file() else DEFAULT_STAGING_BYTES
+        self.publishing = PublishingQueue(repository, max_bytes=publishing_bytes, clock=lambda: self.queue.clock())
+        self.intake = PublishingIntake(self.queue)
         self.last_retention = None
         self._cleaner = None
         if handler is None:
@@ -80,6 +85,10 @@ class Worker:
             self.publishing.expand_next()
         except Exception as error:
             log_event("publishing_expansion_failed", worker_id=self.worker_id, outcome="failed", cause=failure_cause(error))
+        try:
+            self.intake.promote_next()
+        except Exception as error:
+            log_event("publishing_intake_failed", worker_id=self.worker_id, outcome="failed", cause=failure_cause(error))
         claim = self.queue.claim(self.worker_id)
         if claim is None:
             now = time.monotonic()
