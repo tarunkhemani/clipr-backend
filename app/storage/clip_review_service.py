@@ -11,7 +11,7 @@ from app.domain.export import ExportSpec
 from app.domain.hashing import digest
 from app.domain.output_transform import NORMAL_RATE, OutputRates
 from app.domain.proxy import round_fraction
-from app.domain.timeline import AudioItem, CaptionStyle, ClipReviewDecision, Interval, ReviewedCut, Sequence
+from app.domain.timeline import AudioItem, CaptionStyle, ClipReviewDecision, Interval, ReviewedCut, Sequence, caption_style_for
 from app.media.captions import captions_for_fit_clip, fit_clip_phrases, reflow_fit_captions, seconds_us, track_from_sequence
 from app.media.arcade_split import loop_identity, picture_spec
 from app.media.clip_edit import caption_cues, retimed_cues, reviewed_shots, saved_shots
@@ -24,6 +24,7 @@ from app.storage.playback_service import PlaybackService, clip_edit_sequence
 from app.storage.repository import StoreError
 from app.storage.resource_service import bounded_operation, capacity
 from app.worker.queue import JobQueue
+from app.worker.versions import planned_caption_look
 
 
 def _manual_sequence_id(job_id, source_id):
@@ -272,6 +273,14 @@ class ClipReviewService:
         gameplay_rate = (request.gameplay_rate or workspace.gameplay_rate) if arcade_loop else NORMAL_RATE
         style = request.caption_style or (base.caption_style if base else CaptionStyle())
         cues = base.captions if base else []
+        look_changed = request.caption_look is not None and request.caption_look != style.look
+        if look_changed:
+            original = recipe.captions.style if recipe and recipe.captions else None
+            # Switching back restores where this clip's captions were first placed.
+            style = original if original and original.look == request.caption_look else caption_style_for(request.caption_look)
+        elif enabled and not cues and request.caption_style is None and style == CaptionStyle():
+            # First captions on this clip. Use the look its job was submitted with.
+            style = caption_style_for(request.caption_look or planned_caption_look(self.queue.plan_for(job_id)))
         try:
             spec = ExportSpec.from_sequence(base).model_copy(update={"duration_us": duration}) if base else ExportSpec(duration_us=duration)
             picture = picture_spec(spec, arcade_loop)
@@ -321,13 +330,13 @@ class ClipReviewService:
                              current_revision=current.revision)
         _, path = self.assets.resolve(asset.id)
         video = probe_media(path, required=("video",)).video
-        if captions and request.caption_style is None and new_cues and style == CaptionStyle():
-            captions = (captions_for_fit_clip(captions, video, picture) if all(item.framing == "fit" for item in items)
+        if captions and request.caption_style is None and (new_cues or look_changed) and style == caption_style_for(style.look):
+            captions = (captions_for_fit_clip(captions, video, picture, canvas_height=spec.height) if all(item.framing == "fit" for item in items)
                         else fit_clip_phrases(captions, picture.width, picture.height))
             sequence = sequence.model_copy(update={"caption_style": captions.style})
         elif (base and base.arcade_loop != arcade_loop and captions and request.caption_style is None
               and all(item.framing == "fit" for item in sequence.items)):
-            captions = reflow_fit_captions(captions, video, picture_spec(spec, base.arcade_loop), picture)
+            captions = reflow_fit_captions(captions, video, picture_spec(spec, base.arcade_loop), picture, canvas_height=spec.height)
             sequence = sequence.model_copy(update={"caption_style": captions.style})
         validate_clip_layout(sequence, spec, video, captions)
         needed = {asset.id}

@@ -254,7 +254,14 @@ class CaptionCue(Contract):
     word_ids: list[Id] = Field(default_factory=list)
 
 
+CaptionLook = Literal["classic", "big-yellow"]
+CLASSIC_LOOK, BIG_LOOK = "classic", "big-yellow"
+
+
 class CaptionStyle(Contract):
+    # Left out of saved data for the classic look, so earlier projects keep their exact bytes and hashes.
+    # The big-yellow look draws with Anton whatever `font` says.
+    look: CaptionLook = Field(default=CLASSIC_LOOK, exclude_if=lambda look: look == CLASSIC_LOOK)
     font: Literal["BebasNeue"] = "BebasNeue"
     size: int = Field(default=72, strict=True, ge=1, le=300)
     color: str = Field(default="#FFFFFF", pattern=r"^#[0-9A-Fa-f]{6}$")
@@ -273,6 +280,14 @@ class CaptionStyle(Contract):
     background_color: str = Field(default="#000000", pattern=r"^#[0-9A-Fa-f]{6}$")
     background_opacity: UnitFloat = 0.65
     padding: int = Field(default=18, strict=True, ge=0, le=100)
+
+
+def caption_style_for(look: CaptionLook) -> CaptionStyle:
+    """The starting style of a look. The big margins keep text off the areas Instagram and YouTube cover."""
+    if look == CLASSIC_LOOK:
+        return CaptionStyle()
+    return CaptionStyle(look=BIG_LOOK, size=124, stroke_width=11, chars_per_line=16, margin_x=192, margin_top=288,
+                        margin_bottom=672, background_opacity=0, padding=0)
 
 
 class AudioItem(Contract):

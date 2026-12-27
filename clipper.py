@@ -82,7 +82,7 @@ def process_all_clips(video_path: str, clips_data: list, segments: list, output_
 
 def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: str, unique_id: str,
                add_captions: bool = True, *, clip_numbers=None, layouts=None, fit_caption_band=True,
-               fill_frame=True, arcade_loop="bundled"):
+               fill_frame=True, arcade_loop="bundled", caption_look="classic"):
     from app.media.export import EXPORT_VALIDATOR_VERSION
     from app.media.render_capture import relocated_render, render_validation
     from app.storage.resource_service import check_execution
@@ -120,13 +120,16 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                 track = None
                 if add_captions:
                     from app.domain.export import ExportSpec
+                    from app.domain.timeline import caption_style_for
                     from app.media.captions import captions_for_fit_clip, fit_clip_phrases, seconds_us, track_from_entries
                     start_us, end_us = seconds_us(start), seconds_us(end)
                     track = track_from_entries(getattr(segments, "caption_entries", segments),
-                                               end_us - start_us, source_start_us=start_us)
-                    canvas = picture_spec(ExportSpec(duration_us=end_us - start_us), arcade_loop)
+                                               end_us - start_us, source_start_us=start_us,
+                                               style=caption_style_for(caption_look))
+                    full = ExportSpec(duration_us=end_us - start_us)
+                    canvas = picture_spec(full, arcade_loop)
                     if (arcade_loop or fit_caption_band) and framing_options.get("framing") == "fit":
-                        track = captions_for_fit_clip(track, metadata.video, canvas)
+                        track = captions_for_fit_clip(track, metadata.video, canvas, canvas_height=full.height)
                     else:
                         track = fit_clip_phrases(track, canvas.width, canvas.height)
                 if add_captions:

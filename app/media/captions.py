@@ -6,7 +6,8 @@ from uuid import NAMESPACE_URL, uuid5
 from pydantic import ValidationError
 
 from app.domain.captions import CaptionGroup, CaptionToken, CaptionTrack
-from app.domain.timeline import CaptionStyle, Interval, Transcript
+from app.domain.timeline import BIG_LOOK, CaptionStyle, Interval, Transcript, caption_style_for
+from app.media.big_captions import beside_picture, group_big_words
 from app.media.errors import MediaError
 
 CAPTION_VERSION = "captions-v1"
@@ -39,6 +40,11 @@ def group_words(words: list[CaptionToken], style: CaptionStyle) -> list[CaptionG
                 word_ids=[w.id for w in pending], words=list(pending)))
             pending.clear()
 
+    if style.look == BIG_LOOK:
+        for group in group_big_words(words, style):
+            pending.extend(group)
+            flush()
+        return groups
     for word in words:
         if pending:
             end = max(w.timeline.end_us for w in pending)
@@ -130,6 +136,8 @@ def track_from_transcript(transcript: Transcript, duration_us: int, **options) -
 
 def fit_clip_phrases(track, width=1080, height=1920):
     """Shrink the type until every cue fits, keeping its measured intervals."""
+    if track.style.look == BIG_LOOK:
+        return track  # Each cue shrinks on its own when it is drawn.
     from app.media.ass_captions import layout_group
     styles = [track.style, *(track.style.model_copy(update={"size": size, "max_lines": 4, "chars_per_line": 100})
                              for size in (64, 54, 46, 38, 32))]
@@ -165,22 +173,26 @@ def captions_below_picture(track, width, height, picture_bottom):
     return fit_clip_phrases(track, width, height)
 
 
-def captions_for_fit_clip(track, video, canvas):
+def captions_for_fit_clip(track, video, canvas, *, canvas_height=None):
+    """`canvas` is the picture area. `canvas_height` includes gameplay below it."""
     from app.media.framing import framing_geometry
     picture = framing_geometry(video, canvas, "fit")
+    if track.style.look == BIG_LOOK:
+        return beside_picture(track, canvas.width, canvas.height, canvas_height or canvas.height,
+                              picture.offset_y, picture.offset_y + picture.scaled_height)
     return captions_below_picture(track, canvas.width, canvas.height, picture.offset_y + picture.scaled_height)
 
 
-def reflow_fit_captions(track, video, previous_canvas, canvas):
+def reflow_fit_captions(track, video, previous_canvas, canvas, *, canvas_height=None):
     # Refit automatically placed captions, retaining any custom typography or position.
-    automatic = track.model_copy(update={"style": CaptionStyle()})
+    automatic = track.model_copy(update={"style": caption_style_for(track.style.look)})
     try:
-        previous = captions_for_fit_clip(automatic, video, previous_canvas)
+        previous = captions_for_fit_clip(automatic, video, previous_canvas, canvas_height=canvas_height)
     except MediaError as error:
         if error.code not in {"caption_layout_overflow", "caption_safe_area_unavailable"}:
             raise
         return track
-    return captions_for_fit_clip(automatic, video, canvas) if previous.style == track.style else track
+    return captions_for_fit_clip(automatic, video, canvas, canvas_height=canvas_height) if previous.style == track.style else track
 
 
 def track_from_sequence(sequence, transcripts, *, include_hidden=False):

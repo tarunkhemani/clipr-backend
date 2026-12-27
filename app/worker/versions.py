@@ -10,6 +10,7 @@ from app.domain.dialogue_discovery import (
     RANK_PROMPT_VERSION, RANK_VERSION, REVIEW_PROMPT_VERSION, REVIEW_VERSION, SCAN_PROMPT_VERSION, SCAN_VERSION,
     STYLE_CUT_VERSION,
 )
+from app.domain.timeline import BIG_LOOK, CLASSIC_LOOK
 from app.domain.shots import SHOT_DETECTOR_VERSION
 from app.media.shot_framing import (
     FACE_COMPOSITION_VERSION, LEGACY_SHOT_COMPOSITION_VERSION, SHOT_CAPTION_CLEARANCE_VERSION, SHOT_COMPOSITION_VERSION,
@@ -17,7 +18,7 @@ from app.media.shot_framing import (
 )
 from app.media.subject_tracking import FACE_REGIONS_VERSION, SHOT_REGIONS_VERSION, TRACKER_VERSION
 from app.media.export import EXPORT_VERSION
-from app.media.versions import render_fingerprints
+from app.media.versions import CAPTION_LOOK_VERSION, render_fingerprints
 from app.storage.scene_asset_service import SCENE_ASSET_VERSION, IMAGE_REQUEST_VERSION, STOCK_REQUEST_VERSION
 from app.providers.narration_alignment import ALIGNMENT_VERSION
 from app.providers.edge_narration import EdgeNarrationProvider
@@ -38,12 +39,17 @@ def style_discovery_versions(versions):
     return {key: versions[key] for key in fields}
 
 
+def planned_caption_look(plan):
+    """Jobs submitted before the big captions keep the classic look, including in later edits."""
+    return BIG_LOOK if plan and ("caption_look" in plan.versions or "caption_look" in plan.parameters) else CLASSIC_LOOK
+
+
 def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_evidence=True, source_scan=None,
                       whole_transcript=None, style_clips=None, style_scan=True, style_cuts=True, style_review=True,
                       clip_evidence_adapters=None,
                       independent_review=True, audience_ranking=True, shot_analysis=None, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
-                      transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True,
+                      transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True, big_captions=True,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
     if style_clips is None:
@@ -70,6 +76,8 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             result["clip_framing"] = "portrait-fill-v1"
         if fit_caption_band:
             result["fit_caption_band"] = "fit-caption-band-v1"
+        if big_captions:
+            result["caption_look"] = CAPTION_LOOK_VERSION
         if style_clips:
             prompt = STYLE_PASSAGE_PROMPT_VERSION if style_passages else STYLE_PROMPT_VERSION
             result.update(clip_selector=STYLE_SELECTOR_VERSION, clip_prompt=prompt,

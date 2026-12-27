@@ -9,7 +9,7 @@ from app.domain.dialogue import DialogueUnit
 from app.domain.hashing import digest
 from app.domain.output_transform import NORMAL_RATE, SpeedRate
 from app.domain.records import Asset
-from app.domain.timeline import CaptionStyle, ClipReviewDecision, FramingOverride, Interval, Sequence
+from app.domain.timeline import CaptionLook, CaptionStyle, ClipReviewDecision, FramingOverride, Interval, Sequence
 
 
 def transcript_cut_id(source_id, analysis_id, interval):
@@ -109,6 +109,8 @@ class ClipReviewEdit(Versioned):
     include_captions: bool | None = Field(default=None, strict=True)
     caption_text: dict[Id, Text] = Field(default_factory=dict, max_length=10_000)
     caption_style: CaptionStyle | None = None
+    # Switches the whole clip to the starting style of a look.
+    caption_look: CaptionLook | None = None
     manual_framing: FramingOverride | None = None
 
     @model_validator(mode="after")
@@ -116,6 +118,8 @@ class ClipReviewEdit(Versioned):
         if self.manual_framing and (self.output_asset_id or self.manual_framing.mode not in {"fit", "fill", "manual"}
                                     or self.manual_framing.regions):
             raise ValueError("Use the captured framing editor for shot corrections. Manual cuts accept fit, fill or crop keys.")
+        if self.caption_style and self.caption_look:
+            raise ValueError("Choose a caption look or edit the current style, not both.")
         return self
 
 

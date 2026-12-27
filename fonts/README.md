@@ -21,3 +21,11 @@ characters missing from both faces reports a glyph error.
 Noto Sans Devanagari is distributed under the SIL Open Font License 1.1. Its
 SHA-256 is `14ec4af41f27482216d1c2229f417ff9b1425e1babb014e57d1d40d03229853e`.
 [Upstream font](https://github.com/google/fonts/tree/main/ofl/notosansdevanagari) · [License](NotoSansDevanagari-OFL.txt)
+
+## Big Yellow captions
+
+New clips use **Anton** (`Anton-Regular.ttf`), under the SIL Open Font License 1.1. Its SHA-256 is
+`a4ba3a92350ebb031da0cb47630ac49eb265082ca1bc0450442f4a83ab947cab`. The look names its font, so replacing
+the file needs a new `CAPTION_LOOK_VERSION` in `app/media/versions.py`. A cue Anton cannot draw uses the
+configured face, then Noto Sans Devanagari.
+[Upstream font](https://github.com/google/fonts/tree/main/ofl/anton) · [License](Anton-OFL.txt)

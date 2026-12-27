@@ -9,11 +9,13 @@ from PIL import ImageFont
 
 from app.core.settings import get_settings
 from app.domain.captions import CaptionGroup, CaptionTrack
+from app.domain.timeline import BIG_LOOK
 from app.media.assets import AssetStore
+from app.media.big_captions import HOLD_US, big_events, layout_big
 from app.media.errors import MediaError
 from app.media.probe import probe_media
 from app.media.render import render_media
-from app.media.versions import FALLBACK_FONT, caption_fallback_enabled
+from app.media.versions import BIG_FONT, FALLBACK_FONT, caption_fallback_enabled
 
 RENDERER_VERSION = "ass-export-v2"
 
@@ -48,14 +50,16 @@ def font_for_text(size, text):
     raise MediaError("caption_glyph_unavailable", "The caption fonts do not support some characters. Choose a supported font or correct the text.", stage="captions")
 
 
-def caption_fonts_directory(attempt):
+def caption_fonts_directory(attempt, *, big=False):
     primary = get_settings().font_path
-    if not caption_fallback_enabled.get() or primary.parent == FALLBACK_FONT.parent:
+    if primary.parent == FALLBACK_FONT.parent or not (big or caption_fallback_enabled.get()):
         return primary.parent
     directory = attempt.owned(attempt.directory / "caption-fonts")
     directory.mkdir()
     shutil.copyfile(primary, directory / ("primary" + primary.suffix))
     shutil.copyfile(FALLBACK_FONT, directory / FALLBACK_FONT.name)
+    if big:
+        shutil.copyfile(BIG_FONT, directory / BIG_FONT.name)
     return directory
 
 
@@ -92,7 +96,9 @@ class Layout:
     font_family: str
 
 
-def layout_group(group: CaptionGroup, track: CaptionTrack, width: int, height: int, *, timed_areas=()) -> Layout:
+def layout_group(group: CaptionGroup, track: CaptionTrack, width: int, height: int, *, timed_areas=(), canvas_height=None) -> Layout:
+    if track.style.look == BIG_LOOK:
+        return layout_big(group, track, width, height, canvas_height=canvas_height, timed_areas=timed_areas)
     style, scale = track.style, width / 1080
     size = max(1, round(style.size * scale))
     font = font_for_text(size, group.text)
@@ -157,12 +163,17 @@ def render_ass(track: CaptionTrack, width: int, height: int, *, exclusions=(), l
         if end > start:
             lines.append(f"Dialogue: {layer},{_stamp(start)},{_stamp(end)},Default,,0,0,0,,{text}")
 
-    for group in track.groups:
+    big = style.look == BIG_LOOK
+    for number, group in enumerate(track.groups):
         start, end = _ticks(group.timeline.start_us), _ticks(group.timeline.end_us)
+        if big and not exclusions and start < end:
+            # Reserved areas were measured for the cue's own time, so only hold a cue when there are none.
+            following = track.groups[number + 1].timeline.start_us if number + 1 < len(track.groups) else track.duration_us
+            end = max(end, _ticks(min(following, group.timeline.end_us + HOLD_US)))
         # Keep one position through the whole cue, including across shot cuts.
         areas = [exclusion.area for exclusion in exclusions
                  if exclusion.timeline.start_us < end * 10_000 and start * 10_000 < exclusion.timeline.end_us]
-        layout = layout_group(group, track, width, layout_height or height, timed_areas=areas)
+        layout = layout_group(group, track, width, layout_height or height, timed_areas=areas, canvas_height=height)
         if any(_ticks(w.timeline.start_us) == _ticks(w.timeline.end_us) for w in group.words):
             raise MediaError("caption_timing_too_short", "A word is shorter than the ASS timing precision. Review its timing.", stage="captions")
         if start == end:
@@ -173,6 +184,10 @@ def render_ass(track: CaptionTrack, width: int, height: int, *, exclusions=(), l
             box = (f"{{\\an7\\pos({x},{y})\\bord0\\shad0\\1c{_color(style.background_color)}"
                    f"\\1a&H{alpha:02X}&\\p1}}m 0 0 l {w} 0 l {w} {h} l 0 {h}{{\\p0}}")
             event(0, start, end, box)
+        if big:
+            for layer, left, right, text in big_events(group, layout, style, end, _ticks, _color, _text):
+                event(layer, left, right, text)
+            continue
         tokens = [word.text for word in group.words] if group.words else group.text.split()
         boundaries = sorted({start, end, *(_ticks(t) for word in group.words for t in (word.timeline.start_us, word.timeline.end_us))})
         for left, right in zip(boundaries, boundaries[1:]):

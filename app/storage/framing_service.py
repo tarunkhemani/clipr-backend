@@ -75,7 +75,7 @@ def _reset_sequence(automatic, saved):
 
 
 def validate_clip_layout(sequence, spec, video, captions):
-    spec = picture_spec(spec, sequence.arcade_loop)
+    canvas, spec = spec, picture_spec(spec, sequence.arcade_loop)
     if len(sequence.items) > 64:
         raise StoreError("export_track_limit", "This edit contains more than 64 picture intervals.", 422)
     for item in sequence.items:
@@ -90,7 +90,7 @@ def validate_clip_layout(sequence, spec, video, captions):
     if captions:
         exclusions.extend(TimedCaptionArea(timeline=item.timeline, area=panel.destination)
                           for item in sequence.items for panel in item.panels)
-        render_ass(captions, spec.width, spec.height, exclusions=exclusions)
+        render_ass(captions, canvas.width, canvas.height, layout_height=spec.height, exclusions=exclusions)
 
 
 class FramingService:

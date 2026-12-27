@@ -7,6 +7,9 @@ from app.core.settings import BACKEND_ROOT, get_settings, media_binary
 from app.storage.asset_service import sha256_file
 
 FALLBACK_FONT = BACKEND_ROOT / "fonts" / "NotoSansDevanagari.ttf"
+# Part of the big-yellow look. Changing the file needs a new CAPTION_LOOK_VERSION.
+BIG_FONT = BACKEND_ROOT / "fonts" / "Anton-Regular.ttf"
+CAPTION_LOOK_VERSION = "big-yellow-v1"
 caption_fallback_enabled = ContextVar("caption_fallback_enabled", default=True)
 REEL_EXPORT = "reels-mp4-v1"
 reel_export_enabled = ContextVar("reel_export_enabled", default=False)

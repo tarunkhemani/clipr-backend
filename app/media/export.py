@@ -14,7 +14,7 @@ from app.domain.base import new_id
 from app.domain.captions import TimedCaptionArea
 from app.domain.export import ExportSpec, seconds_text
 from app.domain.output_transform import NORMAL_RATE, OutputClock, SpeedRate, retime_captions, retime_interval
-from app.domain.timeline import AudioItem, CropKeyframe, Interval, ProtectedArea, Sequence, SequenceItem
+from app.domain.timeline import BIG_LOOK, AudioItem, CropKeyframe, Interval, ProtectedArea, Sequence, SequenceItem
 from app.media.assets import AssetStore
 from app.media.arcade_split import (STOCK_CREDIT, STOCK_ID, accelerated_gameplay, gameplay_start_seconds, picture_spec,
                                   resolve_loop, source_panel_height)
@@ -275,7 +275,7 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
             layout_height = source_panel_height(height) if sequence.arcade_loop else height
             subtitle.write_text(render_ass(output_captions, width, height, layout_height=layout_height,
                                            exclusions=output_exclusions), encoding="utf-8")
-            fonts = caption_fonts_directory(attempt)
+            fonts = caption_fonts_directory(attempt, big=output_captions.style.look == BIG_LOOK)
             filters.append(f"[{visual}]ass=filename={_filter_value(subtitle)}:fontsdir={_filter_value(fonts)}:shaping=complex[captioned]")
             visual = "captioned"
         # A script avoids command-line size limits for multi-item Windows exports.

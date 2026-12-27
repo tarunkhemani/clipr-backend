@@ -15,7 +15,7 @@ from app.domain.hashing import digest
 from app.domain.output_transform import NORMAL_RATE, OutputClock, retime_captions
 from app.domain.playback import (PLAYBACK_VERSION, PlaybackManifest, PlaybackSource, PlaybackThumbnail, RenderRecipe)
 from app.domain.records import MediaMetadata, Provenance
-from app.domain.timeline import Sequence
+from app.domain.timeline import BIG_LOOK, Sequence
 from app.media.arcade_split import picture_spec
 from app.media.captions import entries_from_transcript, track_from_entries, track_from_sequence
 from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION, render_sequence
@@ -70,7 +70,8 @@ def playback_alias(recipe):
 
 
 def has_captioned_preview(recipe):
-    return bool((recipe.caption_exclusions or recipe.sequence.arcade_loop)
+    return bool((recipe.caption_exclusions or recipe.sequence.arcade_loop
+                 or (recipe.captions and recipe.captions.style.look == BIG_LOOK))
                 and retime_captions(recipe.captions, OutputClock(recipe.spec, recipe.clip_rate)))
 
 

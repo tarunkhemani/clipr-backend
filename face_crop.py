@@ -17,6 +17,9 @@ CASCADE_PROFILE         = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcas
 CASCADE_UPPERBODY       = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_upperbody.xml")
 
 
+LARGE_FACE = .15  # Face height that captions should avoid, as a part of the picture width.
+
+
 def get_video_dimensions(video_path: str) -> tuple:
     from app.media.probe import probe_media
     stream = probe_media(video_path, required=("video",)).video
@@ -209,11 +212,13 @@ def portrait_group_center(faces, aperture_width):
 
 
 def analyze_face_positions(video_path: str, clip_duration: float, source_start_us: int = 0, aperture_width=None,
-                           *, metadata=None) -> dict:
+                           *, metadata=None, caption_faces=False) -> dict:
     """
     Samples frames every 2s, detects all faces, computes smooth crop positions.
+    `caption_faces` also returns where faces are, for placing captions.
     """
     from app.media.captions import seconds_us
+    from app.media.clear_faces import face_boxes
     from app.media.frames import iter_source_frames
 
     # Sample every 2 seconds
@@ -229,7 +234,7 @@ def analyze_face_positions(video_path: str, clip_duration: float, source_start_u
     from app.core.observability import log_event
     log_event("face_sampling_started", sample_count=len(sample_times))
 
-    detections = []
+    detections, visible = [], []
     uncertain_samples = 0
 
     source_times = [seconds_us(source_start_us / 1_000_000 + time) for time in sample_times]
@@ -238,6 +243,11 @@ def analyze_face_positions(video_path: str, clip_duration: float, source_start_u
             if frame_path is None:
                 log_event("face_sample_failed", cause="MediaError", outcome="failed")
                 continue
+            if caption_faces:
+                try:
+                    visible.append((timestamp, face_boxes(frame_path)))
+                except Exception as e:
+                    log_event("caption_face_sample_failed", cause=type(e).__name__, outcome="failed")
             try:
                 faces = detect_all_faces(frame_path)
                 if aperture_width is not None:
@@ -262,7 +272,7 @@ def analyze_face_positions(video_path: str, clip_duration: float, source_start_u
         reason = ("ambiguous_subjects" if uncertain_samples else
                   "no_faces" if not detections else "insufficient_face_coverage")
         log_event("face_framing_uncertain", code=reason)
-        return {"mode": "fit", "detection_rate": detection_rate, "reason": reason}
+        return {"mode": "fit", "detection_rate": detection_rate, "reason": reason, "faces": visible}
 
     dwell, movement, pan_range, minimum_points = 2.5, .12, .15, 3
     if aperture_width is not None:
@@ -285,6 +295,7 @@ def analyze_face_positions(video_path: str, clip_duration: float, source_start_u
             "detections":     stable,
             "median_cx":      median_cx,
             "detection_rate": detection_rate,
+            "faces":          visible,
         }
 
     log_event("static_framing_selected")
@@ -292,7 +303,30 @@ def analyze_face_positions(video_path: str, clip_duration: float, source_start_u
         "mode":           "static",
         "median_cx":      median_cx,
         "detection_rate": detection_rate,
+        "faces":          visible,
     }
+
+
+def crop_left(face_data, geometry, picture, time):
+    """Left edge of the portrait crop at a sampled time. Pans finish before the sample that asked for them."""
+    moves = face_data["detections"] if face_data.get("mode") == "dynamic" else []
+    center = next((move["cx_fraction"] for move in reversed(moves) if move["time"] <= time),
+                  moves[0]["cx_fraction"] if moves else face_data.get("median_cx"))
+    return (cx_to_crop_x(center, geometry.scaled_width, picture.width) if center is not None
+            else (geometry.scaled_width - picture.width) // 2)
+
+
+def output_faces(face_data, geometry, picture):
+    """Large faces at each sampled time, in pixels of the filled portrait picture."""
+    samples = []
+    for time, boxes in face_data.get("faces", ()):
+        left = crop_left(face_data, geometry, picture, time)
+        # Both axes share one scale, and a wide source has no rows cut off.
+        rows = [(x0 * geometry.scaled_width - left, y0 * picture.height, x1 * geometry.scaled_width - left, y1 * picture.height)
+                for x0, y0, x1, y1 in boxes]
+        samples.append((round(time * 1_000_000), [
+            row for row in rows if row[3] - row[1] >= LARGE_FACE * picture.width and 0 < (row[0] + row[2]) / 2 < picture.width]))
+    return samples
 
 
 def cx_to_crop_x(cx_fraction: float, scaled_width: int,
@@ -369,6 +403,8 @@ def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float,
     from app.media.framing import framing_geometry
     from app.media.probe import probe_media
     from app.domain.export import ExportSpec
+    from app.domain.timeline import BIG_LOOK
+    from app.media.big_captions import clear_of_faces
     from app.media.captions import seconds_us
     from app.media.export import render_source
     metadata = probe_media(video_path, required=("video",))
@@ -389,7 +425,9 @@ def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float,
             mode = "fill"
         if geometry.scaled_width > picture.width:
             aperture = picture.width / geometry.scaled_width if framing == "auto_fill" else None
-            face_data = analyze_face_positions(video_path, duration, start_us, aperture, metadata=metadata)
+            avoid_faces = framing == "auto_fill" and captions is not None and captions.style.look == BIG_LOOK
+            face_data = analyze_face_positions(video_path, duration, start_us, aperture, metadata=metadata,
+                                               **({"caption_faces": True} if avoid_faces else {}))
             rate = face_data.get("detection_rate", 0)
             if isinstance(rate, (int, float)) and math.isfinite(rate) and 0.5 <= rate <= 1:
                 if face_data.get("mode") == "dynamic" and face_data.get("detections"):
@@ -398,6 +436,10 @@ def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float,
                     crop_x = cx_to_crop_x(face_data["median_cx"], geometry.scaled_width, picture.width)
                 if crop_x is not None:
                     mode = "fill"
+            if avoid_faces:
+                captions = clear_of_faces(captions, picture.width, picture.height, spec.height,
+                                          output_faces(face_data if crop_x is not None else {"faces": face_data.get("faces", ())},
+                                                       geometry, picture))
     except (MediaError, ValueError, KeyError, TypeError):
         from app.core.observability import log_event
         log_event("face_framing_uncertain", code="invalid_positions")

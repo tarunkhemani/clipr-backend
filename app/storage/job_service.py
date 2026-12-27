@@ -14,6 +14,7 @@ from app.domain.preview import PreviewRequest
 from app.domain.publishing import InstagramBinding, PublishingAccount, PublishingDestination, PublishingInstruction, SimulationBinding
 from app.domain.records import JobRequest, ProjectCreate
 from app.domain.timeline import EditSnapshot, ProjectSettings, ScriptWord
+from app.media.versions import CAPTION_LOOK_VERSION
 from app.media.youtube import canonical_youtube_url
 from app.storage.asset_service import AssetService, sha256_file
 from app.storage.preview_service import PreviewService
@@ -393,6 +394,8 @@ class JobService:
                     plan_parameters.update(include_gameplay=include_gameplay, arcade_loop=loop_identity() if include_gameplay else None)
                     plan_parameters["include_captions"] = (preferences.include_captions is True if manual_source_id
                                                           else preferences.include_captions is not False)
+                    if manual_source_id:
+                        plan_parameters["caption_look"] = CAPTION_LOOK_VERSION  # These plans carry no versions.
                     if manual_source_id and "transcription" in stages:
                         plan_parameters.update(language=None, transcription_model=self.settings.transcription_model)
                 if prepared:

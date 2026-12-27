@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import pytest
 
 from app.core.settings import get_settings
 from app.domain.base import new_id
@@ -167,7 +168,7 @@ def test_uploaded_audio_can_opt_into_captions_and_hide_them_after_saving(repo, m
         saved = client.post(review + "/sequence", json=edit)
         assert saved.status_code == 200, saved.text
         track = saved.json()["captions"]
-        assert track["groups"]
+        assert track["groups"] and track["style"]["look"] == "big-yellow"
         edit.pop("gameplay_rate")
         edit.pop("clip_rate")
         hidden = client.post(review + "/sequence", json={**edit, "include_captions": False,
@@ -206,7 +207,7 @@ def test_uploaded_audio_can_opt_into_captions_and_hide_them_after_saving(repo, m
             if extension == "srt":
                 assert sidecar.text == render_srt(CaptionTrack.model_validate(playback["captions"]))
             else:
-                assert "Dialogue: 0," in sidecar.text
+                assert "\\fnAnton" in sidecar.text
 
 
 def test_trim_preserves_reviewed_phrase_splits_on_the_original_clock():
@@ -338,3 +339,74 @@ def test_review_extends_a_captured_proposal_then_frames_and_previews_the_same_se
     _, location = AssetService(repo).resolve(created.json()["asset_id"])
     media = validate_media(location, required=("video", "audio"))
     assert media.duration_us == 42_000_000 and len(speech.calls) == 1
+
+
+@pytest.mark.parametrize(("planned", "captioned"), [(True, True), (False, True), (True, False)])
+def test_new_jobs_use_big_captions_and_earlier_jobs_keep_the_classic_look(repo, wired, monkeypatch, planned, captioned):
+    import main
+    from app.domain.timeline import caption_style_for
+    from app.worker.versions import workflow_versions
+
+    client, source, speech = wired
+    speech.body = wire(long_payload([(111, 118, QUESTION), (120, 145, LONG_ANSWER), (147, 153, QUALIFICATION)])).encode()
+    monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr(main, "settings", get_settings())
+    if not planned:  # A job submitted before this look existed.
+        monkeypatch.setattr("app.storage.job_service.workflow_versions", lambda *args: workflow_versions(*args, big_captions=False))
+    monkeypatch.setattr("app.worker.dialogue_selection.generate_text", lambda contents, **kwargs: SimpleNamespace(
+        text=wire([{**DETAILS, "setup": "L1", "anchor": "L2", "payoff": "L2"}])))
+    submitted = saved_job(client, audience=BRIEF, min_duration_seconds=30, max_duration_seconds=50, max_clips=1, include_gameplay=False,
+                          **({} if captioned else {"include_captions": False}))
+    worker = Worker(repo)
+    job = finish(worker, submitted["id"])
+    assert job.state == "completed", job.errors
+    assert ("caption_look" in worker.queue.plan_for(job.id).versions) == planned
+    clip, = client.get(f"/status/{job.id}").json()["clips"]
+    path, identity = f"/api/v1/jobs/{job.id}/clip-review", {"revision": job.revision, "output_asset_id": clip["asset_id"]}
+    view = client.get(path, params=identity).json()
+    if not captioned:  # Captions turned on later follow the job, too.
+        assert view["captions"] is None
+        added = client.post(path + "/sequence", json={**identity, "expected_revision": view["current_revision"],
+            "interval": view["proposed"], "include_captions": True})
+        assert added.status_code == 200, added.text
+        captions = added.json()["captions"]
+        assert captions["style"]["look"] == "big-yellow" and all(len(group["words"]) <= 4 for group in captions["groups"])
+        return
+    style = view["captions"]["style"]
+    assert style.get("look", "classic") == ("big-yellow" if planned else "classic")
+
+    def edit(**changes):
+        current = client.get(path, params=identity).json()["current_revision"]
+        response = client.post(path + "/sequence", json={**identity, "expected_revision": current,
+            "interval": view["proposed"], **changes})
+        assert response.status_code == 200, response.text
+        return response.json()["captions"]
+
+    # An unrelated edit keeps the look. Switching keeps every cue, its text and its timing.
+    kept = edit(include_captions=True)
+    assert kept["style"] == style and kept["groups"] == view["captions"]["groups"]
+    other = "classic" if planned else "big-yellow"
+    switched = edit(caption_look=other)
+    assert switched["style"].get("look", "classic") == other and switched["groups"] == kept["groups"]
+    restyled = edit(caption_style={**switched["style"], "position": "top", "color": "#00FF00"})
+    assert restyled["style"].get("look", "classic") == other and restyled["style"]["color"] == "#00FF00"
+    assert edit(caption_look=other)["style"] == restyled["style"]
+    back = edit(caption_look=style.get("look", "classic"))
+    assert back["style"].get("look", "classic") == style.get("look", "classic")
+    if planned:
+        # This fixture letterboxes the source, so the captions move onto the bar above the picture.
+        assert back["style"] == {**caption_style_for("big-yellow").model_dump(), "position": "top", "margin_top": 318}
+        options = f"/api/v1/jobs/{job.id}/outputs/{clip['asset_id']}/options"
+        current = client.get(path, params=identity).json()["current_revision"]
+        split = client.post(options, json={"expected_revision": current, "include_gameplay": True})
+        assert split.status_code == 200, split.text
+        assert client.get(path, params=identity).json()["captions"]["style"]["look"] == "big-yellow"
+        export = client.post("/api/v1/jobs", json={"kind": "export", "project_id": job.project_id,
+            "revision": client.get(path, params=identity).json()["current_revision"],
+            "sequence_id": client.get(path, params=identity).json()["sequence"]["id"], "idempotency_key": "big-export"})
+        assert export.status_code == 202, export.text
+        done = finish(Worker(repo), export.json()["id"])
+        assert done.state == "completed", done.errors
+        sidecar = repo.asset_path(repo.get_export(done.export_ids[0]).caption_sidecars.ass)[1].read_text(encoding="utf-8")
+        assert "\\fnAnton" in sidecar and "Style: Default,Bebas Neue" in sidecar
