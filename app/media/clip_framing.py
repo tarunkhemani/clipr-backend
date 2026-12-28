@@ -425,6 +425,21 @@ def crop_size(geometry, picture):
     return limit, 1.
 
 
+def refit_crops(items, video, picture):
+    """Give each shot's crop the shape of another picture, such as the one above gameplay. The centre stays where it was."""
+    geometry = framing_geometry(video, picture, "fill")
+    narrow = geometry.scaled_width <= picture.width
+    width, height = crop_size(geometry, picture)
+    result = []
+    for item in items:
+        if item.framing == "manual" and item.crop:
+            keys = [] if narrow else [key.model_copy(update={"x": min(max(0., key.x + (key.width - width) / 2), 1 - width),
+                                                             "y": (1 - height) / 2, "width": width, "height": height}) for key in item.crop]
+            item = item.model_copy(update={"framing": "fill" if narrow else "manual", "crop": keys})
+        result.append(item)
+    return result
+
+
 def large_faces(plans, picture, width, height):
     """Faces big enough for captions to avoid, once a second, in pixels of the exported picture."""
     from face_crop import LARGE_FACE

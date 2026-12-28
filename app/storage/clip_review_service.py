@@ -240,7 +240,7 @@ class ClipReviewService:
                                                  output_asset_id=output_id, interval=interval, **changes), context)
 
     def _edit(self, job_id, request, context):
-        from app.storage.framing_service import FramingService, validate_clip_layout
+        from app.storage.framing_service import FramingService, has_shot_crops, shaped_shots, validate_clip_layout
 
         workspace, current, analysis, recipe, original_loop = context
         source, asset = request.interval, workspace.source_asset
@@ -248,9 +248,12 @@ class ClipReviewService:
             raise StoreError("clip_review_interval_outside_source", "Use a start and end within the saved source duration.", 422)
         framing = FramingService(self.repository)
         automatic = previous = workspace.sequence
+        # A picture above gameplay has another shape, so the automatic crops are made again from the captured ones.
+        reshape = (recipe is not None and request.include_gameplay not in (None, workspace.include_gameplay)
+                   and has_shot_crops(self.repository, job_id))
         if not recipe:
             automatic = None
-        elif previous is None or previous.reviewed_cut and previous.reviewed_cut.source != source:
+        elif reshape or previous is None or previous.reviewed_cut and previous.reviewed_cut.source != source:
             _, _, automatic, *_ = framing._capture(job_id, request.output_asset_id, request.revision, workspace.cut_id,
                                                    edit_revision=current.revision)
         base = previous or automatic
@@ -293,8 +296,11 @@ class ClipReviewService:
                 cues = retimed_cues(analysis.transcript, source, sequence_id, style, previous_source, cues)
             if request.include_captions is True and not cues:
                 raise StoreError("clip_captions_unavailable", "There is no timed speech in this interval.", 422)
-            items = base.items if base and same_bounds else reviewed_shots(automatic.items if automatic else [], source, sequence_id, asset.id)
-            if not same_bounds and previous:
+            kept = base and same_bounds and not reshape
+            items = base.items if kept else reviewed_shots(automatic.items if automatic else [], source, sequence_id, asset.id)
+            if automatic and not kept:
+                items = shaped_shots(self.repository, automatic, items, arcade_loop)
+            if not kept and previous:
                 items = saved_shots(items, previous.items, source.start_us)
             if request.manual_framing:
                 items = [framing._resolve(items[0], request.manual_framing, asset, [], [],

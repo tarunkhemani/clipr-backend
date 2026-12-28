@@ -350,6 +350,7 @@ def test_new_jobs_use_big_captions_and_earlier_jobs_keep_the_classic_look(repo, 
     client, source, speech = wired
     speech.body = wire(long_payload([(111, 118, QUESTION), (120, 145, LONG_ANSWER), (147, 153, QUALIFICATION)])).encode()
     monkeypatch.setenv("CLIPR_WHOLE_TRANSCRIPT_CLIPS", "true")
+    monkeypatch.setenv("CLIPR_CLIP_SHOT_CROP", "false")  # A crop would leave no bar above the picture for captions.
     get_settings.cache_clear()
     monkeypatch.setattr(main, "settings", get_settings())
     if not planned:  # A job submitted before this look existed.

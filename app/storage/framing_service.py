@@ -66,12 +66,27 @@ def _subjects(items, samples):
     return subjects
 
 
-def _reset_sequence(automatic, saved):
+def _reset_sequence(repository, automatic, saved):
     if not saved or not saved.reviewed_cut:
         return automatic
     source = saved.reviewed_cut.source
     items = reviewed_shots(automatic.items, source, automatic.id, saved.reviewed_cut.source_asset_id)
+    items = shaped_shots(repository, automatic, items, saved.arcade_loop)
     return saved.model_copy(update={"items": items, "captured_clip": automatic.captured_clip})
+
+
+def has_shot_crops(repository, job_id):
+    plan = JobQueue(repository).plan_for(job_id)
+    return bool(plan and "clip_shot_crop" in plan.versions)
+
+
+def shaped_shots(repository, automatic, items, arcade_loop):
+    """Automatic crops of `items` for a picture with or without gameplay. Earlier jobs keep theirs."""
+    if bool(arcade_loop) == bool(automatic.arcade_loop) or not has_shot_crops(repository, automatic.captured_clip.job_id):
+        return items
+    from app.media.clip_framing import refit_crops
+    _, path = AssetService(repository).resolve(automatic.captured_clip.source_asset_id)
+    return refit_crops(items, probe_media(path, required=("video",)).video, picture_spec(ExportSpec.from_sequence(automatic), arcade_loop))
 
 
 def validate_clip_layout(sequence, spec, video, captions):
@@ -180,7 +195,7 @@ class FramingService:
         revision = self.repository.get_revision(job.project_id, edit_revision or captured_revision)
         sequence = _saved_sequence(revision, automatic) or automatic
         saved = sequence is not automatic
-        automatic = _reset_sequence(automatic, sequence)
+        automatic = _reset_sequence(self.repository, automatic, sequence)
         preview = export_job = None
         if saved:
             with self.repository.engine.connect() as connection:
@@ -268,7 +283,7 @@ class FramingService:
             else:
                 if current.revision != request.expected_revision:
                     raise StoreError("revision_conflict", "Newer edits exist. Reload the saved framing before applying your correction.", 409, current_revision=current.revision)
-                reset = _reset_sequence(automatic, existing)
+                reset = _reset_sequence(self.repository, automatic, existing)
                 sequence = (existing or reset).model_copy(deep=True)
                 if [item.id for item in sequence.items] != [item.id for item in reset.items] or sequence.audio != reset.audio:
                     raise StoreError("framing_item_mismatch", "The saved sequence changed its captured shots or audio. Reopen the original clip for review.", 409)

@@ -318,3 +318,21 @@ def test_job_saves_the_crop_of_each_shot_for_the_review_page(repo, tmp_path, mon
             "override": {"mode": "fit"}, "save_id": "1" * 32})
         assert changed.status_code == 200, changed.json()
         assert [item["framing"] for item in changed.json()["sequence"]["items"]] == ["manual", "fit", "manual"]
+
+        def switch(gameplay):
+            current = client.get(path, params=identity).json()["current_revision"]
+            response = client.post(f"/api/v1/jobs/{job.id}/outputs/{clip['asset_id']}/options",
+                                   json={"expected_revision": current, "include_gameplay": gameplay})
+            assert response.status_code == 200, response.text
+            return client.get(path, params=identity).json()["sequence"]["items"]
+
+        # The picture above gameplay is wider. Automatic crops fill it around the same centre, and the correction stays.
+        before = changed.json()["sequence"]["items"]
+        wide = switch(True)
+        assert [item["framing"] for item in wide] == ["manual", "fit", "manual"]
+        assert wide[2]["crop"][0]["width"] == pytest.approx(330 / 640) and before[2]["crop"][0]["width"] == pytest.approx(198 / 640)
+        assert [2 * item["crop"][0]["x"] + item["crop"][0]["width"] for item in (wide[2], before[2])] == [pytest.approx(1, abs=.002)] * 2
+        assert wide[0]["crop"][0]["x"] == 0  # This person stands too near the edge to stay in the centre.
+        shown = client.get(framing_path, params={"revision": job.revision, "cut_id": framing["cut_id"]}).json()
+        assert [item["crop"] for item in shown["automatic_sequence"]["items"]][::2] == [item["crop"] for item in wide][::2]
+        assert switch(False) == before
