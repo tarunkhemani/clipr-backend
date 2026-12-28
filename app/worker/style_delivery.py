@@ -4,20 +4,20 @@ from app.domain.dialogue_discovery import build_style_cuts, revise_style_cut, wi
 from app.media.errors import MediaError
 from app.worker.dialogue_review import MEDIA, fidelity_payload
 from app.worker.dialogue_selection import recommendation_item
-from app.worker.style_review import validate_fidelity, validate_ranking, validate_viewer
+from app.worker.style_review import depends_on_media, validate_fidelity, validate_ranking, validate_viewer
 
 
 PICKED_DRAFTS_VERSION = "picked-drafts-v1"
 UNFINISHED_REVIEWS = {"viewer_unverified", "source_unverified"}
 
 
-def check_review(dialogue, cut, record, verdict):
+def check_review(dialogue, cut, record, verdict, *, fan=False):
     viewer = validate_viewer({"cut_id": cut["cut_id"], **record["viewer"]}, cut)
     viewer.pop("cut_id")
     payload = fidelity_payload(dialogue, cut, viewer)
     decision = validate_fidelity(record["fidelity"], payload, {})
-    if (decision != record["fidelity"] or decision["verdict"] != verdict or decision["needs_media"]
-            or cut["needs_media"] or (verdict == "faithful" and not viewer["payoff_quote"])
+    if (decision != record["fidelity"] or decision["verdict"] != verdict
+            or not fan and (decision["needs_media"] or cut["needs_media"] or verdict == "faithful" and not viewer["payoff_quote"])
             or any(record[f"{side}_refs"] != [line["ref"] for line in payload[side]] for side in ("before", "after"))):
         raise ValueError("The saved source review no longer fits the cut.")
     return viewer, decision
@@ -49,7 +49,7 @@ def _reviewed_cuts(selection, dialogue, options, duration_us, versions):
     for revised in report["revised_cuts"]:
         cut_id = revised["cut_id"]
         original = parents[cut_id]
-        _, decision = check_review(dialogue, original, reviews[original["cut_id"]], "revise")
+        _, decision = check_review(dialogue, original, reviews[original["cut_id"]], "revise", fan="clip_viewer" in versions)
         expected = revise_style_cut(dialogue, options, duration_us, original,
             first=positions[decision["extend_start_to"]] if decision["extend_start_to"] else original["first"],
             last=positions[decision["extend_end_to"]] if decision["extend_end_to"] else original["last"])
@@ -64,8 +64,10 @@ def picked_drafts(selection, dialogue, options, duration_us, versions):
 
     Cuts that passed both transcript checks come first. Cuts whose review never finished follow in the
     model's order, with those it said depend on sound or picture last. A cut the review judged and did
-    not pass stays out, so an empty list means there is nothing the model stands behind.
+    not pass stays out, so an empty list means there is nothing the model stands behind. The fan viewer
+    also keeps checked cuts that depend on sound or picture, and labels them.
     """
+    fan = "clip_viewer" in versions
     try:
         cuts = _reviewed_cuts(selection, dialogue, options, duration_us, versions)
         report, construction = selection["style_review"], selection["cut_construction"]
@@ -83,9 +85,9 @@ def picked_drafts(selection, dialogue, options, duration_us, versions):
             seen.add(cut_id)
             cut, record = cuts[cut_id], reviews.get(cut_id, {})
             outcome = record.get("outcome", "viewer_unverified")
-            checked = outcome == "faithful" and cut_id not in report["needs_media"]
+            checked = outcome == "faithful" and (fan or cut_id not in report["needs_media"])
             if checked:
-                check_review(dialogue, cut, record, "faithful")
+                check_review(dialogue, cut, record, "faithful", fan=fan)
             elif outcome not in UNFINISHED_REVIEWS:
                 continue
             choices.append((not checked, not checked and cut["needs_media"], len(choices), cut, proposals[original]))
@@ -103,7 +105,9 @@ def picked_drafts(selection, dialogue, options, duration_us, versions):
             "draft_review": "unfinished" if unchecked else "checked",
             "start_us": start, "end_us": end, "start_time": start / 1e6, "end_time": end / 1e6,
             "duration": (end - start) / 1e6, "hook": dialogue.units[cut["first"]].text,
-            "title": " ".join(proposal["quote"].split()[:12]), "why_viral": proposal["reason"]})
+            "title": " ".join(proposal["quote"].split()[:12]), "why_viral": proposal["reason"],
+            **({"needs_media": True} if fan and (depends_on_media(cut, reviews.get(cut["cut_id"], {}))
+                                                 or cut["cut_id"] in report["needs_media"]) else {})})
         if len(selected) == options.max_choices:
             break
     return selected
@@ -135,6 +139,7 @@ def _resolve(selection, dialogue, options, duration_us, versions):
     cuts = _reviewed_cuts(selection, dialogue, options, duration_us, versions)
     report = selection["style_review"]
     reviews = report["reviews"]
+    fan = "clip_viewer" in versions
 
     # A group ranking can supply the result when it is the only group with a
     # survivor. Otherwise the final comparison determines the published order.
@@ -142,8 +147,8 @@ def _resolve(selection, dialogue, options, duration_us, versions):
                    and entry["kind"] in {"rank", "rank_group"}]
     final = next((entry for entry in comparisons if entry["kind"] == "rank"), None)
     if final is None:
-        final, = [entry for entry in comparisons if any(not item["needs_media"] for item in entry["choices"])]
-    choices = [item for item in final["choices"] if not item["needs_media"]]
+        final, = [entry for entry in comparisons if any(fan or not item["needs_media"] for item in entry["choices"])]
+    choices = [item for item in final["choices"] if fan or not item["needs_media"]]
     ranked = [{"rank": rank, **{key: value for key, value in choice.items() if key != "needs_media"}}
               for rank, choice in enumerate(choices, 1)]
     if not ranked or ranked != report["ranked"] or any(item["cut_id"] not in final["cut_ids"] for item in ranked):
@@ -153,12 +158,16 @@ def _resolve(selection, dialogue, options, duration_us, versions):
                for item in choices]
     validate_ranking(wire(choices), entries, options.max_choices)
     candidates = []
+    flagged = {item["cut_id"] for entry in comparisons for item in entry["choices"] if item["needs_media"]}
     for choice, cut in zip(ranked, entries, strict=True):
         cut_id, rank = choice["cut_id"], choice["rank"]
         record = reviews[cut_id]
-        if record["outcome"] != "faithful" or cut_id not in report["verified_cut_ids"] or cut_id in report["needs_media"]:
+        if record["outcome"] != "faithful" or cut_id not in report["verified_cut_ids"] or (not fan and cut_id in report["needs_media"]):
             raise ValueError("The ranked cut lacks completed transcript review.")
-        viewer, decision = check_review(dialogue, cut, record, "faithful")
+        media = fan and (cut_id in flagged or depends_on_media(cut, record))
+        if fan and media != (cut_id in report["needs_media"]):
+            raise ValueError("The sound or picture label changed.")
+        viewer, decision = check_review(dialogue, cut, record, "faithful", fan=fan)
         decision = {key: value for key, value in decision.items() if key != "needs_media"}
         review = {"cut_id": cut_id, "outcome": "faithful", "media": MEDIA,
                   "viewer": {"account": viewer}, "fidelity": {"decision": decision}}
@@ -169,5 +178,7 @@ def _resolve(selection, dialogue, options, duration_us, versions):
             "source": {"start_us": cut["start_us"], "end_us": cut["end_us"]},
             "opening": {key: item["units"][0][key] for key in ("text", "source", "occurrence_ids")},
             "uncertainty": viewer["guesses"], "review_media": MEDIA}
+        if media:
+            item["needs_media"] = True
         candidates.append(item)
     return candidates

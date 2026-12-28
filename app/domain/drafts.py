@@ -14,6 +14,7 @@ ClipStyle = Literal["best", "funny", "motivational", "interesting", "debate", "s
 MAX_CLIP_SECONDS = 88
 MAX_CLIPS = 5
 DEFAULT_CLIP_AUDIENCE = "Interested newcomer with no prior knowledge of this recording"
+FAN_CLIP_AUDIENCE = "People who already follow this creator and know internet culture"
 
 
 def unset(value):

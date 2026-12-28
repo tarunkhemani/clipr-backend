@@ -136,9 +136,10 @@ def claim_render(queue, job_id, *, source=None):
         queue.complete(claim, result)
 
 
-def register_clip(queue, claim, number, payload, *, draft=False, parents=()):
+def register_clip(queue, claim, number, payload, *, draft=False, needs_media=False, parents=()):
     asset, path = media_fixture(queue.repository, payload, provenance=Provenance(origin="derived", parent_asset_ids=parents))
-    card = {"clip_number": number, "selection_method": "transcript_draft" if draft else "ranked"}
+    card = {"clip_number": number, "selection_method": "transcript_draft" if draft else "ranked",
+            **({"needs_media": True} if needs_media else {})}
     queue.register_asset(claim, asset, path, alias=("clip", claim.job.id, number), clip_card=card)
     return asset, path
 

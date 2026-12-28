@@ -10,7 +10,7 @@ from app.domain.base import new_id
 from app.domain.clip_scan import CLIP_SCAN_VERSION
 from app.domain.dialogue import PASSAGE_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION
 from app.domain.dialogue_discovery import wire
-from app.domain.drafts import DEFAULT_CLIP_AUDIENCE
+from app.domain.drafts import FAN_CLIP_AUDIENCE
 from app.storage.asset_service import AssetService
 from app.storage.database import Database
 from app.storage.repository import Repository
@@ -98,7 +98,7 @@ def test_style_changes_selection_identity_and_restart_uses_each_captured_strateg
         default = worker.queue.plan_for(omitted_id)
         assert "clip_style" not in default.parameters
         assert default.parameters["effective_clip_style"] == "best"
-        assert default.parameters["clip_audience"] == DEFAULT_CLIP_AUDIENCE
+        assert default.parameters["clip_audience"] == FAN_CLIP_AUDIENCE
         assert finish(worker, omitted_id).outcome == "no_candidates"
         plan = worker.queue.plan_for(first["id"])
         assert plan.versions["clip_selector"] == STYLE_SELECTOR_VERSION

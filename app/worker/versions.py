@@ -30,13 +30,15 @@ STYLE_PASSAGE_PROMPT_VERSION = "dialogue-style-prompts-v2"
 STYLE_RESPONSE_VERSION = "dialogue-style-responses-v1"
 STYLE_REVIEW_VERSION = "dialogue-style-review-v1"
 COVERED_PHRASES_VERSION = "covered-phrases-v1"
+FAN_VIEWER_VERSION = "fan-viewer-v1"
+WEB_NOTES_VERSION = "web-notes-v1"
 STYLE_DISCOVERY_VERSION_FIELDS = (
     "dialogue_boundaries", "clip_selector", "clip_scan", "clip_prompt", "clip_response", "clip_phrase_review",
 )
 
 
 def style_discovery_versions(versions):
-    fields = STYLE_DISCOVERY_VERSION_FIELDS + (("clip_passages",) if "clip_passages" in versions else ())
+    fields = STYLE_DISCOVERY_VERSION_FIELDS + tuple(key for key in ("clip_passages", "clip_viewer") if key in versions)
     return {key: versions[key] for key in fields}
 
 
@@ -51,7 +53,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                       independent_review=True, audience_ranking=True, shot_analysis=None, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True, big_captions=True,
-                      background=True,
+                      background=True, fan_viewer=True, web_notes=None,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
     if style_clips is None:
@@ -86,6 +88,13 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                           clip_response=STYLE_RESPONSE_VERSION, clip_phrase_review=COVERED_PHRASES_VERSION)
             if background:
                 result["clip_background"] = BACKGROUND_VERSION
+                if web_notes is None:
+                    # Only this route has been seen to search the web.
+                    web_notes = settings.text_provider == "agentrouter" and settings.agentrouter_transport == "codex"
+                if web_notes:
+                    result["clip_web_notes"] = WEB_NOTES_VERSION
+            if fan_viewer:
+                result["clip_viewer"] = FAN_VIEWER_VERSION
             if style_passages:
                 result["clip_passages"] = PASSAGE_PROMPT_VERSION
             if style_scan:

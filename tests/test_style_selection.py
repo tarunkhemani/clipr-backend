@@ -120,10 +120,11 @@ def scan_job(repo, wired, monkeypatch):
     recorded = []
 
     def setup(respond, *, min_duration_seconds=1, max_clips=1, style_cuts=True, style_review=False,
-              speech_lines=None, focus_bytes=230, **settings):
+              fan_viewer=True, speech_lines=None, focus_bytes=230, **settings):
         monkeypatch.setattr(style_selection, "ClipScanLimits", lambda: ClipScanLimits(focus_bytes=focus_bytes))
         monkeypatch.setattr("app.storage.job_service.workflow_versions", lambda workflow, settings:
-                            workflow_versions(workflow, settings, style_cuts=style_cuts, style_review=style_review))
+                            workflow_versions(workflow, settings, style_cuts=style_cuts, style_review=style_review,
+                                              fan_viewer=fan_viewer))
         if speech_lines is not None:
             speech.body = json.dumps(long_payload(speech_lines)).encode()
         for key, value in settings.items():

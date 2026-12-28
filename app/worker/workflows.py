@@ -58,7 +58,23 @@ def clip_background(context):
     plan = context.claim.plan
     if "clip_background" not in plan.versions:
         return None
-    return with_note(context.result("import").data.get("video"), plan.parameters.get("about"))
+    known = context.result("import").data
+    return with_note(known.get("video"), plan.parameters.get("about"), known.get("web_notes"))
+
+
+def clip_web_notes(context, video):
+    """Search once for each job. A render retry keeps the notes its accepted selection was made with."""
+    plan = context.claim.plan
+    if "clip_web_notes" not in plan.versions:
+        return {}
+    if prior_id := plan.parameters.get("retained_selection_job_id"):
+        prior = context.queue.results(prior_id)["import"].data
+        return {key: prior[key] for key in ("web_notes", "web_search") if key in prior}
+    if not video:
+        return {}
+    from app.worker.web_notes import look_up
+    notes, receipt = look_up(context, video)
+    return {**({"web_notes": notes} if notes else {}), "web_search": receipt}
 
 
 def speech(context, asset_id, *, clips=False):
@@ -386,6 +402,7 @@ def clip_results(context, processed, *, shot_analysis=None):
                     "duration": clip["duration"], "download_url": f"/download/clip/{context.claim.job.id}/{clip['clip_number']}",
                     **({"selection_method": clip["selection_method"]} if "selection_method" in clip else {}),
                     **({"draft_review": clip["draft_review"]} if "draft_review" in clip else {}),
+                    **({"needs_media": True} if clip.get("needs_media") is True else {}),
                     **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})}
                 asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"], card, shot_analysis,
                                          saved_recipe=clip.get("saved_recipe"))
@@ -589,7 +606,8 @@ def _execute(context):
             shot_caption_clearance="shot_caption_clearance" in plan.versions, shot_panels="shot_panels" in plan.versions,
             transcript_framing="transcript_framing" in plan.versions, fit_caption_band="fit_caption_band" in plan.versions,
             fill_frame="clip_framing" in plan.versions, big_captions="caption_look" in plan.versions,
-            background="clip_background" in plan.versions):
+            background="clip_background" in plan.versions, fan_viewer="clip_viewer" in plan.versions,
+            web_notes="clip_web_notes" in plan.versions):
         raise MediaError("worker_configuration_changed", "The processing implementation, renderer binary or caption font changed after submission. Submit again with the intended settings.", stage=stage)
     if "gemini_model" in parameters and context.queue.settings.text_provider != "gemini":
         raise MediaError("worker_configuration_changed", "This job uses Gemini. Submit a new job to use the configured provider.", stage=stage)
@@ -641,6 +659,7 @@ def _execute(context):
             video = assets.video_details or context.repository.video_background(source.id)
             if video:
                 data["video"] = video
+            data.update(clip_web_notes(context, video))
         return StageOutput(artifact_ids=[source.id], data=data)
     if stage == "transcription":
         if parameters.get("manual_source"):

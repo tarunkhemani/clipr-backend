@@ -335,11 +335,14 @@ def test_partial_drafts_and_duplicate_files(repo, owner):
     register_clip(worker.queue, claim, 1, b"one final")
     register_clip(worker.queue, claim, 2, b"unranked", draft=True)
     register_clip(worker.queue, claim, 3, b"one final")
+    register_clip(worker.queue, claim, 5, b"depends on the picture", needs_media=True)
     assert complete_render(worker.queue, claim, failed_number=4).state == "partial"
     assert worker.publishing.expand_next()
     first, = rows(repo, t.publishing_reservations)
     assert {hold["reason"] for hold in rows(repo, t.publishing_batches)[0]["holds"]} == {
         "render_failed", "draft_needs_review", "duplicate_file"}
+    held = [hold["clip_number"] for hold in rows(repo, t.publishing_batches)[0]["holds"] if hold["reason"] == "draft_needs_review"]
+    assert held == [2, 5]
 
     _, later_revision = save_link(client, OTHER, "later", project_id=project, revision=revision)
     later = enqueue(client, project, request_for(later_revision, OTHER, key="later", caption=""))

@@ -139,6 +139,11 @@ def validate_fidelity(item, payload, aliases):
     return {**decision, "needs_media": needs_media}
 
 
+def depends_on_media(cut, review):
+    """Whether the finder or the source check said the moment needs sound or picture."""
+    return bool(cut["needs_media"] or (review.get("fidelity") or {}).get("needs_media"))
+
+
 def review_round(cuts, dialogue, prompts, limits, request, report, failures):
     reviews = report["reviews"]
     viewers = [({"cut_id": cut["cut_id"], "text": cut["text"]},
@@ -169,10 +174,13 @@ def review_round(cuts, dialogue, prompts, limits, request, report, failures):
         if decision := decisions.get(cut_id):
             review = reviews[cut_id]
             outcome = decision["verdict"]
-            if decision["needs_media"] or cut["needs_media"]:
-                outcome = "needs_media"
-            elif outcome == "faithful" and not review["viewer"]["payoff_quote"]:
-                outcome = "no_payoff"
+            # For the fan viewer only a changed meaning rejects a cut. Sound and picture become a label,
+            # and ranking weighs the payoff.
+            if not prompts.fan:
+                if decision["needs_media"] or cut["needs_media"]:
+                    outcome = "needs_media"
+                elif outcome == "faithful" and not review["viewer"]["payoff_quote"]:
+                    outcome = "no_payoff"
             review.update(fidelity=decision, outcome=outcome)
 
 
@@ -234,13 +242,14 @@ def validate_ranking(raw, batch, limit):
     return choices
 
 
-def ranking_entries(cuts):
+def ranking_entries(cuts, media=()):
     return [{**{field: cut[field] for field in ("cut_id", "moment_id", "text")},
-             "source_us": [cut["start_us"], cut["end_us"]]} for cut in cuts]
+             "source_us": [cut["start_us"], cut["end_us"]],
+             **({"needs_media": True} if cut["cut_id"] in media else {})} for cut in cuts]
 
 
 def rank_survivors(cuts, prompts, limits, request, report, failures, *, reserve_ranking=None):
-    entries = ranking_entries(cuts)
+    entries = ranking_entries(cuts, report["needs_media"] if prompts.fan else ())
     limit = prompts.options.max_choices
 
     def build_prompt(items):
@@ -266,8 +275,9 @@ def rank_survivors(cuts, prompts, limits, request, report, failures, *, reserve_
             entry.update(status="incomplete", error=failure.public())
             return []
         entry.update(status="completed", key=key, reused=reused, choices=choices)
-        report["needs_media"].extend(choice["cut_id"] for choice in choices if choice["needs_media"])
-        return [choice for choice in choices if not choice["needs_media"]]
+        report["needs_media"].extend(choice["cut_id"] for choice in choices
+                                     if choice["needs_media"] and choice["cut_id"] not in report["needs_media"])
+        return choices if prompts.fan else [choice for choice in choices if not choice["needs_media"]]
 
     batches = list(prompt_batches(entries, build_prompt, limits))
     if not batches:
@@ -314,7 +324,8 @@ def review_style(context, dialogue, duration_us, data, prompts, limits, request,
     if reserve_ranking is not None and revised:
         faithful = [cut for cut in finalists if report["reviews"][cut["cut_id"]]["outcome"] == "faithful"]
         if faithful:
-            prompt = prompts.reviewed_ranking(ranking_entries(faithful), prompts.options.max_choices)
+            media = [cut["cut_id"] for cut in faithful if prompts.fan and depends_on_media(cut, report["reviews"][cut["cut_id"]])]
+            prompt = prompts.reviewed_ranking(ranking_entries(faithful, media), prompts.options.max_choices)
             reserve_ranking(len(prompt.encode("utf-8")), limits.request_bytes)
     report["revised_cuts"] = revised
     review_round(revised, dialogue, prompts, limits, request, report, failures)
@@ -326,13 +337,16 @@ def review_style(context, dialogue, duration_us, data, prompts, limits, request,
 
     survivors = [cut for cut in finalists + revised if report["reviews"][cut["cut_id"]]["outcome"] == "faithful"]
     report["verified_cut_ids"] = [cut["cut_id"] for cut in survivors]
-    report["needs_media"] = [key for key, review in report["reviews"].items() if review["outcome"] == "needs_media"]
+    report["needs_media"] = ([cut["cut_id"] for cut in survivors if depends_on_media(cut, report["reviews"][cut["cut_id"]])]
+                             if prompts.fan else
+                             [key for key, review in report["reviews"].items() if review["outcome"] == "needs_media"])
     ranked = rank_survivors(survivors, prompts, limits, request, report, failures, reserve_ranking=reserve_ranking)
     report["ranked"] = [{"rank": rank, **{key: value for key, value in choice.items() if key != "needs_media"}}
                         for rank, choice in enumerate(ranked, 1)]
     report["outcomes"] = dict(Counter(review["outcome"] for review in report["reviews"].values()))
     exhausted_repairs = {"repair_limit", "repair_variant_limit"} & report["outcomes"].keys()
-    review_incomplete = bool(failures or report["unreviewed"] or report["needs_media"] or exhausted_repairs)
+    review_incomplete = bool(failures or report["unreviewed"] or exhausted_repairs
+                             or (report["needs_media"] and not prompts.fan))
     report["complete"] = not (scan_error or review_incomplete)
     warning = None
     if not report["complete"]:

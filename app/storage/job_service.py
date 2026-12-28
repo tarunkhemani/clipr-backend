@@ -7,7 +7,7 @@ from app.domain.base import new_id
 from app.domain.base import ClientId
 from app.domain.dialogue import DialogueOptions, PASSAGE_PROMPTS, SELECTOR_VERSION, TRANSCRIPT_SELECTOR_VERSION
 from app.domain.dialogue_discovery import RANK_VERSION, SOURCE_SCAN_VERSIONS
-from app.domain.drafts import ClipPreferences, DEFAULT_CLIP_AUDIENCE, ProjectCreationRequest, TemplateDraft
+from app.domain.drafts import ClipPreferences, DEFAULT_CLIP_AUDIENCE, FAN_CLIP_AUDIENCE, ProjectCreationRequest, TemplateDraft
 from app.domain.hashing import digest
 from app.domain.narration import VOICES
 from app.domain.preview import PreviewRequest
@@ -428,7 +428,8 @@ class JobService:
                         plan_parameters["single_pass_clips"] = True
                     if selector == RANK_VERSION or single_pass or style_selection:
                         plan_parameters["clip_profile"] = "dialogue"
-                        plan_parameters["clip_audience"] = audience or DEFAULT_CLIP_AUDIENCE
+                        plan_parameters["clip_audience"] = audience or (
+                            FAN_CLIP_AUDIENCE if "clip_viewer" in versions else DEFAULT_CLIP_AUDIENCE)
                     if style_selection:
                         plan_parameters["effective_clip_style"] = preferences.clip_style or "best"
                         plan_parameters["clip_scan_context_tokens"] = self.settings.style_clip_context_tokens

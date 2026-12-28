@@ -10,6 +10,8 @@ BACKGROUND_VERSION = "video-background-v1"
 MAX_TITLE = 200
 MAX_CHANNEL = 100
 MAX_DESCRIPTION = 1500
+MAX_WEB_NOTES = 8
+MAX_WEB_NOTE = 240
 # Whisper reads at most 224 tokens of prompt. In some scripts every few bytes are a token.
 MAX_HINT_BYTES = 600
 
@@ -60,10 +62,18 @@ def video_background(title=None, channel=None, description=None):
     return {name: value for name, value in kept.items() if value} or None
 
 
-def with_note(background, note):
-    """Join what YouTube says with what the owner wrote."""
+def web_notes(notes):
+    """Tidy what a web search returned. Anything with a link is left out."""
+    if not isinstance(notes, list) or not all(isinstance(note, str) for note in notes):
+        raise ValueError("Web notes must be a list of sentences.")
+    kept = [_cut(_tidy(note), MAX_WEB_NOTE) for note in notes if not LINK.search(note)]
+    return [note for note in dict.fromkeys(kept) if note][:MAX_WEB_NOTES]
+
+
+def with_note(background, note, web=None):
+    """Join what YouTube says with what the owner wrote and what a search found."""
     note = (note or "").strip()
-    return {**(background or {}), **({"note": note} if note else {})} or None
+    return {**(background or {}), **({"note": note} if note else {}), **({"web": web} if web else {})} or None
 
 
 def _quiet(text):

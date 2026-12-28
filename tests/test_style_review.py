@@ -11,7 +11,7 @@ from app.providers.model_output import ModelOutputRuleError
 from app.storage.database import Database
 from app.storage.repository import Repository
 from app.worker import style_selection
-from app.worker.clip_prompts import STYLE_RULES_V1, StylePrompts
+from app.worker.clip_prompts import STYLE_RULES_V1, STYLE_RULES_V2, StylePrompts
 from app.worker.runtime import Worker
 from app.worker.style_review import fits, prompt_batches, rank_survivors, revise_finalists, select_finalists, validate_ranking
 from app.worker.versions import STYLE_REVIEW_VERSION
@@ -63,7 +63,8 @@ def scripted_reviews(contents, manifest, *, invalid_sibling=False, abstain=False
     if kind == "viewer":
         assert set(offered) - {"background"} == {"audience", "cuts"}
         assert all(set(cut) == {"cut_id", "text"} for cut in offered["cuts"])
-        assert all(rule not in contents.split("\n{")[0] for rules in STYLE_RULES_V1.values() for rule in rules)
+        assert all(rule not in contents.split("\n{")[0] for styles in (STYLE_RULES_V1, STYLE_RULES_V2)
+                   for rules in styles.values() for rule in rules)
         assert "private discovery pitch" not in contents
         return wire([{"cut_id": cut["cut_id"], "takeaway": cut["text"], "opening_promise": None,
                       "payoff_quote": next(text for text in (REPLY, QUALIFICATION, CLAIM, LATE_PAYOFF, FILLER, UNCLEAR, VISUAL)
@@ -91,7 +92,7 @@ def scripted_reviews(contents, manifest, *, invalid_sibling=False, abstain=False
                 decision["needs_media"] = True
             decisions.append(decision)
         return wire(decisions)
-    assert STYLE_RULES_V1[style][1] in contents
+    assert any(rules[style][1] in contents for rules in (STYLE_RULES_V1, STYLE_RULES_V2))
     by_text = {cut["text"]: cut for cut in offered["cuts"]}
     assert REPLY not in by_text and CLAIM not in by_text and UNCLEAR not in by_text
     ordered = [(f"{BOAST} {REPLY}", REPLY, "The reply punctures the boast by questioning who declared the win."),

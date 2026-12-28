@@ -149,7 +149,8 @@ def capture_batch(connection, job):
             continue
         seen_assets.add(asset_id)
         seen_numbers.add(number)
-        draft = card.get("selection_method") == "transcript_draft"
+        # Nobody has heard or seen a clip that depends on sound or picture, so it waits for a person like a draft does.
+        draft = card.get("selection_method") == "transcript_draft" or card.get("needs_media") is True
         protect = deadline is not None and not draft and asset.sha256 not in protected_checksums
         if protect:
             protected_checksums.add(asset.sha256)

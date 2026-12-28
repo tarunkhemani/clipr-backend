@@ -55,12 +55,13 @@ def openrouter_completion(settings, contents, *, temperature, max_tokens, json_o
     return TextResponse(message.get("content") if isinstance(message, dict) else None)
 
 
-def agentrouter_completion(settings, contents, *, temperature, max_tokens, json_output, timeout, receipt=None):
+def agentrouter_completion(settings, contents, *, temperature, max_tokens, json_output, timeout, receipt=None, web_search=False):
     if settings.agentrouter_transport == "codex":
         from app.providers.codex_text import codex_completion
 
         return TextResponse(codex_completion(settings, contents, max_tokens=max_tokens, json_output=json_output,
-                                             timeout=timeout, receipt=receipt, agentrouter=True))
+                                             timeout=timeout, receipt=receipt, agentrouter=True,
+                                             **({"web_search": True} if web_search else {})))
     response = requests.post(AGENTROUTER_URL, headers={"Authorization": f"Bearer {settings.agentrouter_api_key}"},
         json={"model": settings.agentrouter_model, "messages": chat_messages(contents, json_output),
               "temperature": temperature, "max_tokens": max_tokens}, timeout=timeout, allow_redirects=False)
@@ -112,8 +113,12 @@ def agentrouter_completion(settings, contents, *, temperature, max_tokens, json_
     return TextResponse(text)
 
 
-def generate_text(contents, *, temperature, max_tokens, json_output=False, settings=None, timeout_seconds=None):
+def generate_text(contents, *, temperature, max_tokens, json_output=False, settings=None, timeout_seconds=None,
+                  web_search=False):
     settings = settings or get_settings()
+    if web_search and (settings.text_provider != "agentrouter" or settings.agentrouter_transport != "codex"):
+        raise ProviderError("provider_configuration", "Web search is available only through AgentRouter with the Codex CLI.",
+                            stage="model")
     if settings.text_provider == "codex":
         from app.providers.codex_text import codex_completion
 
@@ -144,7 +149,8 @@ def generate_text(contents, *, temperature, max_tokens, json_output=False, setti
             if timeout_seconds is not None:
                 limit = timeout_seconds if cli else min(limit, timeout_seconds)
             return completion(settings, contents, temperature=temperature, max_tokens=max_tokens,
-                json_output=json_output, timeout=retry_timeout(limit), receipt=receipt)
+                json_output=json_output, timeout=retry_timeout(limit), receipt=receipt,
+                **({"web_search": True} if web_search else {}))
 
         return request_with_retry(generate, settings.text_provider, settings.text_model, stage="model",
                                   requested_input_units=len(contents), input_unit="characters", timeout_seconds=timeout_seconds)
