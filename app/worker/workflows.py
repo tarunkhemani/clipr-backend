@@ -162,7 +162,8 @@ def selection_identity(plan, source, analysis, dialogue, options, ranking_settin
         # A different cut builder changes the selection identity while keeping the discovery request keys.
         selection_hash = digest({"discovery": scan_hash, "cuts": plan.versions["clip_cuts"]})
     if "clip_style_review" in plan.versions:
-        selection_hash = digest({"construction": selection_hash, "review": plan.versions["clip_style_review"]})
+        selection_hash = digest({"construction": selection_hash, "review": plan.versions["clip_style_review"],
+                                 **({"look": plan.versions["clip_look"]} if "clip_look" in plan.versions else {})})
     binding = {"source_asset_id": source.id, "analysis_id": analysis.id, "transcript_id": analysis.transcript.id,
                "input_hash": source_hash, "timing": dialogue.timing, "coverage": coverage,
                "untimed_text_present": dialogue.untimed_text is not None}
@@ -403,6 +404,7 @@ def clip_results(context, processed, *, shot_analysis=None):
                     **({"selection_method": clip["selection_method"]} if "selection_method" in clip else {}),
                     **({"draft_review": clip["draft_review"]} if "draft_review" in clip else {}),
                     **({"needs_media": True} if clip.get("needs_media") is True else {}),
+                    **({"seen": clip["seen"]} if "seen" in clip else {}),
                     **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})}
                 asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"], card, shot_analysis,
                                          saved_recipe=clip.get("saved_recipe"))
@@ -607,7 +609,7 @@ def _execute(context):
             transcript_framing="transcript_framing" in plan.versions, fit_caption_band="fit_caption_band" in plan.versions,
             fill_frame="clip_framing" in plan.versions, big_captions="caption_look" in plan.versions,
             background="clip_background" in plan.versions, fan_viewer="clip_viewer" in plan.versions,
-            web_notes="clip_web_notes" in plan.versions):
+            web_notes="clip_web_notes" in plan.versions, moment_look="clip_look" in plan.versions):
         raise MediaError("worker_configuration_changed", "The processing implementation, renderer binary or caption font changed after submission. Submit again with the intended settings.", stage=stage)
     if "gemini_model" in parameters and context.queue.settings.text_provider != "gemini":
         raise MediaError("worker_configuration_changed", "This job uses Gemini. Submit a new job to use the configured provider.", stage=stage)

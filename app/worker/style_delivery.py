@@ -11,6 +11,11 @@ PICKED_DRAFTS_VERSION = "picked-drafts-v1"
 UNFINISHED_REVIEWS = {"viewer_unverified", "source_unverified"}
 
 
+def seen_in_stills(report, cut_id):
+    seen = report.get("look", {}).get("seen", {}).get(cut_id)
+    return {"seen": seen} if seen else {}
+
+
 def check_review(dialogue, cut, record, verdict, *, fan=False):
     viewer = validate_viewer({"cut_id": cut["cut_id"], **record["viewer"]}, cut)
     viewer.pop("cut_id")
@@ -107,7 +112,8 @@ def picked_drafts(selection, dialogue, options, duration_us, versions):
             "duration": (end - start) / 1e6, "hook": dialogue.units[cut["first"]].text,
             "title": " ".join(proposal["quote"].split()[:12]), "why_viral": proposal["reason"],
             **({"needs_media": True} if fan and (depends_on_media(cut, reviews.get(cut["cut_id"], {}))
-                                                 or cut["cut_id"] in report["needs_media"]) else {})})
+                                                 or cut["cut_id"] in report["needs_media"]) else {}),
+            **seen_in_stills(report, cut["cut_id"])})
         if len(selected) == options.max_choices:
             break
     return selected
@@ -180,5 +186,6 @@ def _resolve(selection, dialogue, options, duration_us, versions):
             "uncertainty": viewer["guesses"], "review_media": MEDIA}
         if media:
             item["needs_media"] = True
+        item.update(seen_in_stills(report, cut_id))
         candidates.append(item)
     return candidates

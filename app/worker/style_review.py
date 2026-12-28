@@ -242,14 +242,15 @@ def validate_ranking(raw, batch, limit):
     return choices
 
 
-def ranking_entries(cuts, media=()):
+def ranking_entries(cuts, media=(), seen=None):
     return [{**{field: cut[field] for field in ("cut_id", "moment_id", "text")},
              "source_us": [cut["start_us"], cut["end_us"]],
-             **({"needs_media": True} if cut["cut_id"] in media else {})} for cut in cuts]
+             **({"needs_media": True} if cut["cut_id"] in media else {}),
+             **({"seen": seen[cut["cut_id"]]} if seen and cut["cut_id"] in seen else {})} for cut in cuts]
 
 
 def rank_survivors(cuts, prompts, limits, request, report, failures, *, reserve_ranking=None):
-    entries = ranking_entries(cuts, report["needs_media"] if prompts.fan else ())
+    entries = ranking_entries(cuts, report["needs_media"] if prompts.fan else (), report.get("look", {}).get("seen"))
     limit = prompts.options.max_choices
 
     def build_prompt(items):
@@ -300,7 +301,8 @@ def rank_survivors(cuts, prompts, limits, request, report, failures, *, reserve_
     return compare("rank", final, build_prompt(final))
 
 
-def review_style(context, dialogue, duration_us, data, prompts, limits, request, *, scan_error, reserve_ranking=None):
+def review_style(context, dialogue, duration_us, data, prompts, limits, request, *, scan_error, reserve_ranking=None,
+                 look=None):
     construction = data["cut_construction"]
     finalists = select_finalists(construction, data["discovery"]["proposals"])
     finalist_ids = {cut["cut_id"] for cut in finalists}
@@ -340,6 +342,8 @@ def review_style(context, dialogue, duration_us, data, prompts, limits, request,
     report["needs_media"] = ([cut["cut_id"] for cut in survivors if depends_on_media(cut, report["reviews"][cut["cut_id"]])]
                              if prompts.fan else
                              [key for key, review in report["reviews"].items() if review["outcome"] == "needs_media"])
+    if look is not None:
+        report["look"] = look(request, survivors, report["needs_media"])
     ranked = rank_survivors(survivors, prompts, limits, request, report, failures, reserve_ranking=reserve_ranking)
     report["ranked"] = [{"rank": rank, **{key: value for key, value in choice.items() if key != "needs_media"}}
                         for rank, choice in enumerate(ranked, 1)]

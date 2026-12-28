@@ -120,6 +120,8 @@ def scripted_response(kind, request):
     if kind == "fidelity":
         return [dict(cut_id=c["cut_id"], verdict="faithful", reason="The complete thought is audible.",
                      evidence_refs=[c["cut"][-1]["ref"]]) for c in cuts]
+    if kind == "look":
+        return [dict(cut_id=c["cut_id"], seen="A moving test pattern.") for c in cuts]
     assert kind == "rank"
     choices = {c["text"]: c["cut_id"] for c in cuts}
     return [dict(cut_id=choices[LINES[i]], evidence_quote=LINES[i], reason="The last words explain the opening.")
@@ -204,7 +206,7 @@ def generate(repo, client, clock, monkeypatch, folder, index=0, outage=False):
         assert "The connection to AgentRouter failed." in job.errors[0].message
         return job
     assert job.state == "completed", (calls, job.errors)
-    assert calls == ["discovery", "viewer", "fidelity", "rank"]
+    assert calls == ["discovery", "viewer", "fidelity", "look", "rank"]
     assert [stage.name for stage in job.stages if stage.state == "completed"] == [
         "import", "transcription", "selection", "render"]
     status = creation_status(worker.queue, job)
@@ -502,7 +504,7 @@ def test_intake_runs_next_link_with_publisher_stopped(repo, offline, tmp_path, m
             assert worker.run_once()
             a_id = intake.get("owner", a.sequence).job_id
             first = finish(worker, a_id)
-        assert calls == ["discovery", "viewer", "fidelity", "rank"]
+        assert calls == ["discovery", "viewer", "fidelity", "look", "rank"]
         assert first.state == "completed" and len(first.artifact_ids) >= 2
         assert len(rows(repo, t.publishing_batches)) == 1
         _, b_row, c_row = rows(repo, t.publishing_intake, t.publishing_intake.c.sequence)
@@ -518,7 +520,7 @@ def test_intake_runs_next_link_with_publisher_stopped(repo, offline, tmp_path, m
             b = restarted.intake.get("owner", b_row.sequence)
             assert b.state == "promoted" and restarted.worker_id != worker.worker_id
             second = finish(restarted, b.job_id)
-        assert calls == ["discovery", "viewer", "fidelity", "rank"]
+        assert calls == ["discovery", "viewer", "fidelity", "look", "rank"]
         assert second.state == "completed"
         first_finished = first.stages[-1].attempts[-1].finished_at
         second_started = second.stages[0].attempts[0].started_at

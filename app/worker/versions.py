@@ -32,6 +32,7 @@ STYLE_REVIEW_VERSION = "dialogue-style-review-v1"
 COVERED_PHRASES_VERSION = "covered-phrases-v1"
 FAN_VIEWER_VERSION = "fan-viewer-v1"
 WEB_NOTES_VERSION = "web-notes-v1"
+MOMENT_LOOK_VERSION = "moment-look-v1"
 STYLE_DISCOVERY_VERSION_FIELDS = (
     "dialogue_boundaries", "clip_selector", "clip_scan", "clip_prompt", "clip_response", "clip_phrase_review",
 )
@@ -53,7 +54,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                       independent_review=True, audience_ranking=True, shot_analysis=None, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True, big_captions=True,
-                      background=True, fan_viewer=True, web_notes=None,
+                      background=True, fan_viewer=True, web_notes=None, moment_look=None,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
     if style_clips is None:
@@ -64,6 +65,8 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
         whole_transcript = settings.whole_transcript_clips
     if source_scan is None:
         source_scan = not (settings.single_pass_clips or whole_transcript)
+    # Only this route has been seen to search the web and to accept pictures.
+    cli_route = settings.text_provider == "agentrouter" and settings.agentrouter_transport == "codex"
     style_passages = style_clips and style_scan and passage_shortlist and not whole_transcript
     shot_composition = settings.shot_framing_enabled if shot_composition is None else shot_composition
     result = {"schema": "1", "renderer": EXPORT_VERSION}
@@ -89,8 +92,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             if background:
                 result["clip_background"] = BACKGROUND_VERSION
                 if web_notes is None:
-                    # Only this route has been seen to search the web.
-                    web_notes = settings.text_provider == "agentrouter" and settings.agentrouter_transport == "codex"
+                    web_notes = cli_route
                 if web_notes:
                     result["clip_web_notes"] = WEB_NOTES_VERSION
             if fan_viewer:
@@ -103,6 +105,8 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                     result["clip_cuts"] = STYLE_CUT_VERSION
                     if style_review:
                         result["clip_style_review"] = STYLE_REVIEW_VERSION
+                        if fan_viewer and (cli_route if moment_look is None else moment_look):
+                            result["clip_look"] = MOMENT_LOOK_VERSION
                         adapters = (tuple(adapter for adapter in ADAPTER_VERSIONS if getattr(settings, f"clip_evidence_{adapter}"))
                                     if clip_evidence_adapters is None else clip_evidence_adapters)
                         if adapters:

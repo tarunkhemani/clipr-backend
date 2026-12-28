@@ -43,6 +43,8 @@ def kind_of(request):
         return "discovery"
     if "max_choices" in request:
         return "rank"
+    if any("picture" in cut for cut in request["cuts"]):
+        return "look"
     return "viewer" if "audience" in request else "fidelity"
 
 
@@ -60,6 +62,8 @@ def scripted_reviews(contents, manifest, *, invalid_sibling=False, abstain=False
                      for setup, anchor in [(FILLER, FILLER), (BOAST, REPLY), (REPLY, REPLY), (CLAIM, CLAIM),
                                            (UNCLEAR, UNCLEAR), (VISUAL, VISUAL), (LATE_SETUP, LATE_PAYOFF)]
                      if setup in rows and rows.get(anchor) in focus])
+    if kind == "look":
+        return wire([{"cut_id": cut["cut_id"], "seen": f"Picture {cut['picture']} shows an empty room."} for cut in offered["cuts"]])
     if kind == "viewer":
         assert set(offered) - {"background"} == {"audience", "cuts"}
         assert all(set(cut) == {"cut_id", "text"} for cut in offered["cuts"])

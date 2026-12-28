@@ -21,6 +21,7 @@ from app.worker.clip_evidence import (
 from app.worker.clip_prompts import StylePrompts, style_proposals
 from app.worker.contracts import StageOutput
 from app.worker.dialogue_selection import request_part, selection_request_key
+from app.worker.moment_look import look_at_moments
 from app.worker.queue import LeaseLost
 from app.worker.style_review import MANIFEST_KEY as REVIEW_MANIFEST_KEY, fits, review_style, select_finalists
 from app.worker.versions import style_discovery_versions
@@ -38,6 +39,9 @@ MAX_PLANNED_REQUESTS = 12
 MAX_ACTUAL_ATTEMPTS = 16
 BATCH_FAILURES = {"invalid_model_output", "model_response_too_large", "style_scan_request_too_large", "style_token_budget"}
 EVIDENCE_REQUEST_SECONDS = 8
+LOOK_SECONDS = 180
+RANK_SECONDS = 180  # Keep time to rank after the optional look.
+SHEET_TOKENS = 1500  # A sheet of six stills, rounded up.
 MIN_REVIEW_REQUESTS = 3  # viewer, source and final ranking
 REVIEW_REQUEST_RESERVE = 5  # viewer, source and ranking, plus one viewer/source revision round
 
@@ -114,16 +118,19 @@ def charged_tokens(calls):
     return charged
 
 
-def style_request_timeout(plan, execution, policy):
-    if execution is None or "clip_style_review" not in plan.versions:
-        return None
+def rendering_reserve(plan, execution):
     options = plan.parameters["dialogue_options"]
     seconds = options["max_choices"] * options["max_duration_us"] / 1_000_000
     # Rounded-up render rates from the five frozen controls. Bound the
     # reservation so a high clip limit still leaves time to find any cuts.
     rate = 11 if plan.parameters.get("arcade_loop") else 4
-    reserve = min(execution.record.timeout_seconds / 2, 20 + rate * seconds)
-    available = execution.remaining() - reserve
+    return min(execution.record.timeout_seconds / 2, 20 + rate * seconds)
+
+
+def style_request_timeout(plan, execution, policy):
+    if execution is None or "clip_style_review" not in plan.versions:
+        return None
+    available = execution.remaining() - rendering_reserve(plan, execution)
     if available <= 0:
         raise MediaError("style_selection_time_limit",
             "Style selection reached the time reserved for rendering. Some dialogue or cuts remain unreviewed.",
@@ -146,7 +153,7 @@ def generate_style_text(*args, **options):
 
 
 def send_style_text(context, batch_key, contents, limits, *, max_tokens, review_send=None, timeout_cap=None,
-                        budget=None, reserve_attempts=0, final_ranking=False):
+                        budget=None, reserve_attempts=0, final_ranking=False, images=()):
     context.check()
     request_bytes = len(contents.encode("utf-8"))
     if request_bytes > limits.request_bytes:
@@ -175,7 +182,7 @@ def send_style_text(context, batch_key, contents, limits, *, max_tokens, review_
         raise MediaError("provider_request_budget", "Style selection reached its provider-request limit.", stage="selection")
     estimated_input_tokens = None
     if budget is not None:
-        estimate = budget.estimate(request_bytes, max_tokens)
+        estimate = budget.estimate(request_bytes + SHEET_TOKENS * len(images), max_tokens)
         keep_ranking = not final_ranking and "clip_style_review" in context.claim.plan.versions
         budget.admit(charged_tokens(calls), estimate, keep_ranking=keep_ranking)
         estimated_input_tokens = estimate.input_tokens
@@ -187,7 +194,7 @@ def send_style_text(context, batch_key, contents, limits, *, max_tokens, review_
     with selection_response_scope(lambda response: checkpoint_reply(key, response, request_bytes),
                                   estimated_input_tokens=estimated_input_tokens):
         return generate_text(contents, temperature=.15, max_tokens=max_tokens, json_output=True, settings=context.queue.settings,
-                             timeout_seconds=timeout)
+                             timeout_seconds=timeout, **({"images": images, "effort": "low"} if images else {}))
 
 
 def scan_batch(context, parts, scan_hash, scan, batch, prompt, entry, *, budget=None, reserve_attempts=0):
@@ -216,13 +223,13 @@ def source_proposals(scan, key, choices):
             for choice in choices]
 
 
-def request_style_review(context, selection_hash, limits, planned_discovery, kind, prompt, validate, *, budget=None):
+def request_style_review(context, selection_hash, limits, planned_discovery, kind, prompt, validate, *, budget=None, images=()):
     prefix = REVIEW_PREFIX + "validated:"
     key = selection_request_key(selection_hash, kind, prompt, prefix=prefix)
     plan_key = REVIEW_PLAN_PREFIX + key.removeprefix(prefix)
     plan_entry = {"kind": kind, "request": key}
     # Keep space for at least one source check and one ranking after a fresh viewer batch.
-    reserve = {"viewer": 2, "fidelity": 1, "rank_group": 1}.get(kind, 0)
+    reserve = {"viewer": 2, "fidelity": 1, "rank_group": 1, "look": 3}.get(kind, 0)
 
     def before_send(parts, contents):
         if attempts_remaining(context) <= reserve:
@@ -240,11 +247,18 @@ def request_style_review(context, selection_hash, limits, planned_discovery, kin
 
     parts = context.queue.selection_parts(context.claim)
     has_result = key in parts or reply_key(key, prompt, prefix=REVIEW_PREFIX + "reply:") in parts
+    if kind == "look" and not has_result:
+        execution = current_execution()
+        if style_request_timeout(context.claim.plan, execution, context.claim.job.retry_policy) is not None:
+            left = execution.remaining() - rendering_reserve(context.claim.plan, execution)
+            if left < LOOK_SECONDS + RANK_SECONDS:
+                raise MediaError("style_selection_time_limit", "Too little time is left to look at the moments.", stage="selection")
     if (has_result or plan_key in parts) and saved_part(parts, plan_key) != plan_entry:
         raise StoreError("checkpoint_mismatch", "The saved style review request plan is missing or changed.", 409)
     return request_part(context, parts, selection_hash, kind, prompt, validate, prefix=prefix,
         generate_request=partial(generate_style_text, context, key, limits=limits, review_send=before_send,
-                                 budget=budget, final_ranking=kind == "rank"),
+                                 budget=budget, final_ranking=kind == "rank",
+                                 **({"images": images, "timeout_cap": LOOK_SECONDS} if images else {})),
         reserve_repair=lambda number: context.queue.reserve_model_repair(context.claim,
             selection_key=REVIEW_PREFIX + "repair:" + digest({"request": key, "number": number})))
 
@@ -465,7 +479,8 @@ def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, p
     if needs_review and "clip_style_review" in plan.versions and not discovery_can_retry:
         request = partial(request_style_review, context, data["selection_input_hash"], limits, len(planned) + evidence_requests, budget=budget)
         result = review_style(context, dialogue, duration_us, data, prompts, limits, request, scan_error=error,
-                              reserve_ranking=budget.reserve_ranking if budget is not None else None)
+                              reserve_ranking=budget.reserve_ranking if budget is not None else None,
+                              look=partial(look_at_moments, context, source, prompts) if "clip_look" in plan.versions else None)
         discovery_call_ids = {call.id for call in discovery_calls}
         calls = selection_calls(context)
         result.data["style_review"]["provider_calls"] = [call.model_dump(mode="json") for call in calls if call.id not in discovery_call_ids]

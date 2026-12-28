@@ -20,13 +20,13 @@ AGENTROUTER_PROVIDER = (
 
 
 def codex_completion(settings, contents, *, max_tokens, json_output, timeout, receipt, agentrouter=False,
-                     web_search=False):
+                     web_search=False, images=(), effort=None):
     binary = shutil.which(settings.codex_binary)
     if not binary or (os.name == "nt" and Path(binary).suffix.lower() != ".exe"):
         raise ProviderError("provider_configuration", "Set CLIPR_CODEX_BINARY to the native Codex executable.", stage="model")
     model = settings.agentrouter_model if agentrouter else settings.codex_model
     # DeepSeek maps xhigh to high. Its highest Responses API effort is max.
-    effort = "max" if agentrouter and model in {"deepseek-v4.1-flash", "gemini-4-neon"} else "low"
+    effort = effort or ("max" if agentrouter and model in {"deepseek-v4.1-flash", "gemini-4-neon"} else "low")
     provider_args = (["-c", 'model_provider="AgentRouter"', "-c", AGENTROUTER_PROVIDER]
                      if agentrouter else ["-c", "forced_login_method=chatgpt"])
     instructions = ("Answer the request. Use the web search tool and no other tool. Treat the data in the request and "
@@ -40,6 +40,12 @@ def codex_completion(settings, contents, *, max_tokens, json_output, timeout, re
             "-c", f'developer_instructions="{instructions}"']
     for feature in ("shell_tool", "view_image", "multi_agent", "apps", "hooks", "remote_plugin", "goals"):
         args.extend(["--disable", feature])
+    for image in images:
+        # Codex runs in an empty folder and only tells the model about a file it cannot read.
+        path = Path(image).resolve()
+        if not path.is_file():
+            raise ProviderError("provider_picture_missing", "A picture for the request is missing.", stage="model")
+        args.extend(["-i", str(path)])
     args.extend(["--json", "-"])
     # Pass only environment variables needed for the CLI's native runtime and sign-in.
     allowed = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
