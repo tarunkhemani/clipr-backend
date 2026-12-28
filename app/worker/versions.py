@@ -10,6 +10,7 @@ from app.domain.dialogue_discovery import (
     RANK_PROMPT_VERSION, RANK_VERSION, REVIEW_PROMPT_VERSION, REVIEW_VERSION, SCAN_PROMPT_VERSION, SCAN_VERSION,
     STYLE_CUT_VERSION,
 )
+from app.domain.video_background import BACKGROUND_VERSION
 from app.domain.timeline import BIG_LOOK, CLASSIC_LOOK
 from app.domain.shots import SHOT_DETECTOR_VERSION
 from app.media.shot_framing import (
@@ -50,6 +51,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                       independent_review=True, audience_ranking=True, shot_analysis=None, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True, big_captions=True,
+                      background=True,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
     if style_clips is None:
@@ -82,6 +84,8 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             prompt = STYLE_PASSAGE_PROMPT_VERSION if style_passages else STYLE_PROMPT_VERSION
             result.update(clip_selector=STYLE_SELECTOR_VERSION, clip_prompt=prompt,
                           clip_response=STYLE_RESPONSE_VERSION, clip_phrase_review=COVERED_PHRASES_VERSION)
+            if background:
+                result["clip_background"] = BACKGROUND_VERSION
             if style_passages:
                 result["clip_passages"] = PASSAGE_PROMPT_VERSION
             if style_scan:

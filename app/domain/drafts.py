@@ -25,6 +25,8 @@ class ClipPreferences(Contract):
     include_captions: bool | None = Field(default=None, strict=True, exclude_if=unset)
     clip_style: ClipStyle | None = Field(default=None, exclude_if=unset)
     audience: str | None = Field(default=None, max_length=500, exclude_if=unset)
+    about: str | None = Field(default=None, max_length=500, exclude_if=unset,
+        description="What the video is and who is in it, in the owner's words.")
     min_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)
     max_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)
     max_clips: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIPS, exclude_if=unset)

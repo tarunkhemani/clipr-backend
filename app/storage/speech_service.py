@@ -1,17 +1,19 @@
 """Immutable raw-response and normalized transcript publication; durable jobs follow in P05."""
 from pathlib import Path
 import time
+from uuid import UUID, uuid5
 
 from app.domain.base import new_id, utc_now
 from app.domain.hashing import digest
 from app.domain.records import MediaMetadata, Provenance
 from app.domain.speech import CoverageGap, SpeechAnalysis, SpeechCoverage, TranscriptionRequest
-from app.domain.timeline import Interval
+from app.domain.timeline import Interval, Transcript
 from app.media.errors import MediaError
 from app.media.probe import binary, probe_media
 from app.media.process import run_process
 from app.media.speech_audio import AUDIO_VERSION, measured_audio_origin, prepare_audio
 from app.media.speech_chunks import CHUNK_VERSION, MERGE_VERSION, complement, coverage_for, merge_chunks, plan_chunks, tail_repair_window
+from app.media.name_spelling import SPELLING_VERSION, may_misspell, respell
 from app.media.speech_retry import MIN_HOLE_US, MIN_REQUESTS_LEFT, RETRY_VERSION, fill_stretches, missing_stretches, plan_retries
 from app.providers.groq_speech import GroqTranscriptionProvider
 from app.providers.speech import AudioInput
@@ -63,7 +65,8 @@ class SpeechService:
         return record
 
     @bounded_operation("transcription")
-    def create(self, source_asset_id, request=None):
+    def create(self, source_asset_id, request=None, *, hint=None):
+        """`hint` names people and things in the recording. It only corrects how those names are spelled."""
         request = TranscriptionRequest.model_validate((request or TranscriptionRequest()).model_dump(mode="json"))
         source, path = self.assets.resolve(source_asset_id)
         if source.metadata.kind not in {"video", "audio"}:
@@ -77,9 +80,9 @@ class SpeechService:
         key = digest({"source": source.id, "provider": self.provider.provider, "model": self.provider.model,
                       "adapter": self.provider.version, "request": request.model_dump(mode="json")})
         with capacity("cache", key=f"speech:{key}", busy_code="transcription_busy"):
-            return self._create(source, path, request, proxy)
+            return self._create(source, path, request, proxy, hint if hasattr(self.provider, "with_hint") else None)
 
-    def _create(self, source, path, request, proxy):
+    def _create(self, source, path, request, proxy, hint=None):
         provider = self.provider
         duration = proxy.source_duration_us if proxy else source.metadata.duration_us
         interval = Interval(start_us=0, end_us=duration)
@@ -100,7 +103,8 @@ class SpeechService:
         input_hash = digest({"context": context, "windows": [w.model_dump() for w in windows],
                              "chunker": CHUNK_VERSION, "merger": MERGE_VERSION, "retry": RETRY_VERSION,
                              "max_retries": provider.limits.max_retries,
-                             "repair_overlap_us": provider.limits.overlap_us, "max_chunks": provider.limits.max_chunks})
+                             "repair_overlap_us": provider.limits.overlap_us, "max_chunks": provider.limits.max_chunks,
+                             **({"names": {"hint": hint, "version": SPELLING_VERSION}} if hint else {})})
         cached = self.repository.find_speech_analysis(input_hash)
         if cached:
             return self.resolve(cached.id)
@@ -124,11 +128,22 @@ class SpeechService:
             return self._failed(source, request, interval, input_hash, error, chunks=chunks)
         transcript, conflicts, retried = self._recover(source, path, request, proxy, context, interval, chunks, transcript,
                                                       conflicts, analysis_id)
-        if len(windows) == 1 and not retried:
+        named = False
+        if hint:
+            transcript, named = self._respell(source, path, request, proxy, context, windows, transcript, analysis_id, hint)
+        if len(windows) == 1 and not retried and not named:
             return chunks[0]
+        respelled = "Some names were respelled from the video's details and a second reading."
+        if len(windows) == 1 and not retried:
+            transcript = transcript.model_copy(update={"raw_asr_asset_id": chunks[0].raw_response_asset_id})
+            record = chunks[0].model_copy(update={"id": analysis_id, "input_hash": input_hash, "transcript": transcript,
+                                                  "warnings": [*chunks[0].warnings, respelled], "created_at": utc_now()})
+            return self.repository.register_speech_analysis(record, [])
         chunks = sorted([*chunks, *retried], key=lambda c: (c.source_interval.start_us, c.source_interval.end_us))
         if retried:
             warnings.append("Some speech missing from the first reading was recovered by transcribing those seconds again.")
+        if named:
+            warnings.append(respelled)
         coverage = coverage_for(interval, chunks, conflicts)
         warnings = list(dict.fromkeys([w for c in chunks for w in c.warnings] + warnings))
         error = None
@@ -146,6 +161,39 @@ class SpeechService:
             request=request, outcome=outcome, transcript=transcript, error=error, warnings=warnings, created_at=utc_now(),
             chunk_analysis_ids=[c.id for c in chunks], coverage=coverage)
         return self.repository.register_speech_analysis(record, [])
+
+    def _respell(self, source, path, request, proxy, context, windows, transcript, analysis_id, hint):
+        """Read the parts with a doubtful name once more, with the names given, and keep only their spelling."""
+        if transcript is None or transcript.timing_granularity != "word":
+            return transcript, False
+        provider, execution = self.provider.with_hint(hint), current_execution()
+        context = {**context, "model": provider.model, "hint": hint}
+        words, named, resume = list(transcript.words), False, 0
+        for window in windows:
+            inside = [i for i, word in enumerate(words)
+                      if window.start_us <= (word.source.start_us + word.source.end_us) // 2 < window.end_us]
+            if not inside or not may_misspell(words[inside[0]:inside[-1] + 1], hint):
+                continue
+            if execution and execution.service.remaining_provider_requests(execution.record.id) < MIN_REQUESTS_LEFT:
+                break
+            while (left := resume - time.monotonic()) > 0:
+                check_execution()
+                time.sleep(min(.5, left))
+            resume = time.monotonic() + provider.limits.retry_pause_seconds
+            reading = self._chunk(source, path, request, proxy, window, context, provider)
+            if reading.outcome == "failed":
+                break  # The plain spelling stands.
+            heard = reading.transcript
+            if heard is None or heard.timing_granularity != "word" or heard.language != transcript.language:
+                continue
+            changed, report = respell(words[inside[0]:inside[-1] + 1], heard.words, hint)
+            if report:
+                words[inside[0]:inside[-1] + 1] = changed
+                named = True
+        if not named:
+            return transcript, False
+        return Transcript(id=uuid5(UUID(analysis_id), "transcript").hex, asset_id=transcript.asset_id, language=transcript.language,
+                          timing_granularity="word", text=" ".join(word.text for word in words), words=words), True
 
     def _recover(self, source, path, request, proxy, context, interval, chunks, transcript, conflicts, analysis_id):
         """Transcribe audible seconds without words once more. Never lose the first reading over it."""
@@ -188,8 +236,7 @@ class SpeechService:
             coverage=SpeechCoverage(gaps=[CoverageGap(interval=interval, reason="boundary_conflict" if chunks else "untranscribed")]))
         return self.repository.register_speech_analysis(record, [])
 
-    def _replay_chunk(self, source, request, interval, context, analysis_id):
-        provider = self.provider
+    def _replay_chunk(self, source, request, interval, context, analysis_id, provider):
         for version, input_hash, raw_id in self.repository.prior_speech_responses(
                 source.id, interval, provider.provider, provider.model, f"{provider.version}/{NORMALIZER_VERSION}"):
             adapter, _, normalizer = version.rpartition("/")
@@ -220,8 +267,8 @@ class SpeechService:
             return raw, transcript, warnings, conflicts
         return None
 
-    def _chunk(self, source, path, request, proxy, interval, context):
-        provider = self.provider
+    def _chunk(self, source, path, request, proxy, interval, context, provider=None):
+        provider = provider or self.provider
         duration = interval.end_us - interval.start_us
         input_hash = digest({"context": context, "window": interval.model_dump(), "chunker": CHUNK_VERSION})
         cached = self.repository.find_speech_analysis(input_hash)
@@ -230,7 +277,7 @@ class SpeechService:
         analysis_id, created = new_id(), utc_now()
         transcript, raw, error, artifacts, warnings, conflicts = None, None, None, [], [], []
         outcome = "no_audio"
-        replay = self._replay_chunk(source, request, interval, context, analysis_id) if source.metadata.has_audio else None
+        replay = self._replay_chunk(source, request, interval, context, analysis_id, provider) if source.metadata.has_audio else None
         if replay is not None:
             raw, transcript, warnings, conflicts = replay
             outcome = "speech" if transcript else "no_speech"

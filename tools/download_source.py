@@ -9,7 +9,7 @@ if __package__ in {None, ""}:
 from app.domain.replay import ReplaySeries
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits, fits_full_hd
-from app.media.youtube import MAX_DOWNLOAD_RESULT_BYTES, SOURCE_METADATA_FIELDS, validate_youtube_metadata
+from app.media.youtube import MAX_DESCRIPTION, MAX_DOWNLOAD_RESULT_BYTES, SOURCE_METADATA_FIELDS, validate_youtube_metadata
 from app.providers.retry import ProviderError, error_chain, provider_error
 from app.storage.repository import StoreError
 
@@ -259,6 +259,8 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         if len(finished) != 1:
             raise StoreError("invalid_download_result", "YouTube did not finish exactly one media file.", 502)
         metadata = {key: processed.get(key) for key in SOURCE_METADATA_FIELDS}
+        if isinstance(metadata["description"], str):
+            metadata["description"] = metadata["description"][:MAX_DESCRIPTION]
         result = {"filepath": finished[0], "metadata": metadata}
         if heatmap is not None and (metadata["id"], metadata["duration"]) == (video_id, duration):
             replay = ReplaySeries.from_heatmap(heatmap, video_id=video_id, duration_us=round(duration * 1_000_000))

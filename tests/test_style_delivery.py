@@ -71,6 +71,12 @@ def review_link(job, card):
     return f"/api/v1/jobs/{job.id}/clip-review", {"revision": job.revision, "output_asset_id": card["asset_id"]}
 
 
+def saved_context(worker, job_id):
+    """What the render stage reads from a job's saved plan and results."""
+    results = worker.queue.results(job_id)
+    return SimpleNamespace(claim=SimpleNamespace(plan=worker.queue.plan_for(job_id)), result=results.__getitem__)
+
+
 def script_provider(monkeypatch, worker, job_id, *, invalid_sibling=False, style="funny"):
     calls = []
 
@@ -561,7 +567,7 @@ def test_style_render_validation_rejects_changed_rank_evidence_and_revised_bound
             report["version"] = "unavailable-version"
         with pytest.raises(MediaError, match="no longer matches"):
             resolve_style_candidates(corrupt, dialogue, options, duration, plan.versions)
-    context = SimpleNamespace(claim=SimpleNamespace(plan=plan))
+    context = saved_context(worker, job_id)
     assert style_render_candidates(context, data, source, analysis) == candidates
     with pytest.raises(MediaError, match="captured source and preferences"):
         style_render_candidates(context, data, source.model_copy(update={"sha256": "0" * 64}), analysis)
@@ -596,12 +602,11 @@ def test_empty_rank_after_exhausted_revision_delivers_only_faithful_drafts(scan_
     for draft in data["candidates"]:
         assert draft["selection_method"] == "transcript_draft" and "recommendation" not in draft
         assert (draft["start_us"], draft["end_us"]) in verified and draft["draft_review"] == "checked"
-    plan = worker.queue.plan_for(job_id)
     analysis = worker.queue.repository.get_speech_analysis(job.transcription_ids[0])
     source = worker.queue.repository.get_asset(analysis.source_asset_id)
     report["reviews"][report["verified_cut_ids"][0]]["viewer"]["payoff_quote"] = "Invented payoff"
     with pytest.raises(MediaError, match="reviewed source cuts"):
-        style_render_candidates(SimpleNamespace(claim=SimpleNamespace(plan=plan)), data, source, analysis)
+        style_render_candidates(saved_context(worker, job_id), data, source, analysis)
 
 
 def test_style_timeout_retries_then_fails_without_inventing_clips(scan_job):
@@ -655,7 +660,7 @@ def test_unfinished_review_delivers_the_models_own_picks_in_its_order(scan_job, 
     plan = worker.queue.plan_for(job_id)
     analysis = worker.queue.repository.get_speech_analysis(job.transcription_ids[0])
     source = worker.queue.repository.get_asset(analysis.source_asset_id)
-    context = SimpleNamespace(claim=SimpleNamespace(plan=plan))
+    context = saved_context(worker, job_id)
     assert style_render_candidates(context, data, source, analysis) == data["candidates"]
     with pytest.raises(MediaError, match="different version"):
         style_render_candidates(context, {**data, "draft_policy": "picked-drafts-v0"}, source, analysis)

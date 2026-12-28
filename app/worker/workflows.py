@@ -13,6 +13,7 @@ from app.domain.preview import PreviewRequest
 from app.domain.records import ErrorDetail, Provenance, Stage
 from app.domain.speech import TranscriptionRequest
 from app.domain.timeline import Interval, ScriptWord
+from app.domain.video_background import spelling_hint, with_note
 from app.domain.hashing import digest
 from app.media.errors import MediaError, public_error
 from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION
@@ -52,6 +53,14 @@ def narration(context):
               "entries": entries, "caption_timing": "word" if result.outcome == "aligned" else "phrase"})
 
 
+def clip_background(context):
+    """What the job knows about its video: YouTube's details and the owner's note."""
+    plan = context.claim.plan
+    if "clip_background" not in plan.versions:
+        return None
+    return with_note(context.result("import").data.get("video"), plan.parameters.get("about"))
+
+
 def speech(context, asset_id, *, clips=False):
     parameters = context.claim.plan.parameters
     service = SpeechService(context.repository)
@@ -62,7 +71,7 @@ def speech(context, asset_id, *, clips=False):
             raise MediaError("invalid_clip_transcript", "The retained transcript does not match the saved source.", stage="transcription")
     else:
         request = TranscriptionRequest(language=parameters.get("language", "en"))
-        result = service.create(asset_id, request)
+        result = service.create(asset_id, request, hint=spelling_hint(clip_background(context)) if clips else None)
     artifacts = [asset_id]
     for record in [result, *(context.repository.get_speech_analysis(cid) for cid in result.chunk_analysis_ids)]:
         if record.raw_response_asset_id:
@@ -105,7 +114,7 @@ def clip_ranking_settings(plan):
     return None
 
 
-def selection_identity(plan, source, analysis, dialogue, options, ranking_settings, *, passage_input_hash=None):
+def selection_identity(plan, source, analysis, dialogue, options, ranking_settings, *, passage_input_hash=None, background=None):
     coverage = dialogue.coverage.model_dump(mode="json")
     audio_inputs = {"audio": plan.versions["clip_audio"], "ffmpeg": plan.versions["ffmpeg"]} if "clip_audio" in plan.versions else {}
     source_hash = digest({"asset": source.id, "sha256": source.sha256, "analysis": analysis.id,
@@ -130,6 +139,7 @@ def selection_identity(plan, source, analysis, dialogue, options, ranking_settin
                              **({"passage_inputs": passage_input_hash} if passage_input_hash is not None else {}),
                              **({"scan_context_tokens": plan.parameters["clip_scan_context_tokens"]} if "clip_scan" in plan.versions else {}),
                              **({"token_profile": plan.parameters["clip_token_profile"]} if "clip_token_profile" in plan.parameters else {}),
+                             **({"background": background} if background else {}),
                              **({"ranking": ranking_settings} if ranking_settings else {})})
     scan_hash = selection_hash
     if "clip_cuts" in plan.versions:
@@ -193,6 +203,7 @@ def select_clips(context, source, path):
     phrase_review = "clip_phrase_review" in plan.versions
     dialogue = planned_boundaries(analysis, plan.versions)
     ranking_settings = clip_ranking_settings(plan)
+    background = clip_background(context)
     if prior_id := plan.parameters.get("retained_selection_job_id"):
         prior = context.repository.get_job(prior_id)
         previous = context.queue.results(prior_id)
@@ -201,7 +212,7 @@ def select_clips(context, source, path):
             raise StoreError("clip_source_job_mismatch", "The saved selection does not belong to this project.", 409)
         context.queue._validate_checkpoints(prior, previous)
         retained = previous["selection"].data
-        _, _, selection_hash = selection_identity(plan, source, analysis, dialogue, options, ranking_settings,
+        _, _, selection_hash = selection_identity(plan, source, analysis, dialogue, options, ranking_settings, background=background,
             passage_input_hash=retained.get("passage_review", {}).get("input_hash") if "clip_passages" in plan.versions else None)
         expected = evidence_selection_hash(selection_hash, plan.versions, retained.get("clip_evidence"))
         if retained.get("selection_input_hash") == expected:
@@ -222,10 +233,11 @@ def select_clips(context, source, path):
             audio_evidence = measure_clip_audio(context, path, analysis.transcript, dialogue)
             source_evidence["audio"] = {"version": plan.versions["clip_audio"], **audio_evidence.source.summary()}
     passage_input_hash = digest(passage_inputs) if passage_inputs is not None else None
-    binding, scan_hash, selection_hash = selection_identity(plan, source, analysis, dialogue, options, ranking_settings,
+    binding, scan_hash, selection_hash = selection_identity(plan, source, analysis, dialogue, options, ranking_settings, background=background,
                                                             passage_input_hash=passage_input_hash)
     data = {"candidates": [], "selection_input_hash": selection_hash,
         **({"ranking_settings": ranking_settings, "dialogue_options": options.model_dump(mode="json")} if ranking_settings else {}),
+        **({"background": background} if background else {}),
         "selection_source": {**binding, **source_evidence}}
     if errors:
         return StageOutput(data=data, errors=errors)
@@ -492,7 +504,7 @@ def style_render_candidates(context, selection, source, analysis):
     options = DialogueOptions.model_validate(plan.parameters["dialogue_options"])
     settings = clip_ranking_settings(plan)
     dialogue = planned_boundaries(analysis, plan.versions)
-    binding, _, selection_hash = selection_identity(plan, source, analysis, dialogue, options, settings,
+    binding, _, selection_hash = selection_identity(plan, source, analysis, dialogue, options, settings, background=clip_background(context),
         passage_input_hash=selection.get("passage_review", {}).get("input_hash") if "clip_passages" in plan.versions else None)
     selection_hash = evidence_selection_hash(selection_hash, plan.versions, selection.get("clip_evidence"))
     if (selection.get("selection_source") != binding or selection.get("selection_input_hash") != selection_hash
@@ -576,7 +588,8 @@ def _execute(context):
             screen_regions=plan.versions.get("shot_regions") == SHOT_REGIONS_VERSION,
             shot_caption_clearance="shot_caption_clearance" in plan.versions, shot_panels="shot_panels" in plan.versions,
             transcript_framing="transcript_framing" in plan.versions, fit_caption_band="fit_caption_band" in plan.versions,
-            fill_frame="clip_framing" in plan.versions, big_captions="caption_look" in plan.versions):
+            fill_frame="clip_framing" in plan.versions, big_captions="caption_look" in plan.versions,
+            background="clip_background" in plan.versions):
         raise MediaError("worker_configuration_changed", "The processing implementation, renderer binary or caption font changed after submission. Submit again with the intended settings.", stage=stage)
     if "gemini_model" in parameters and context.queue.settings.text_provider != "gemini":
         raise MediaError("worker_configuration_changed", "This job uses Gemini. Submit a new job to use the configured provider.", stage=stage)
@@ -622,7 +635,13 @@ def _execute(context):
                     source = assets.import_youtube(parameters["url"], allow_fallback=False)
                 else:
                     source = assets.import_youtube(parameters["url"])
-        return StageOutput(artifact_ids=[source.id], data={"source_asset_id": source.id})
+        data = {"source_asset_id": source.id}
+        if "clip_background" in plan.versions:
+            # A reused source keeps the details saved when it was downloaded.
+            video = assets.video_details or context.repository.video_background(source.id)
+            if video:
+                data["video"] = video
+        return StageOutput(artifact_ids=[source.id], data=data)
     if stage == "transcription":
         if parameters.get("manual_source"):
             return speech(context, parameters["source_asset_id"])

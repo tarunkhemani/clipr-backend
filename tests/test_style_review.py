@@ -61,7 +61,7 @@ def scripted_reviews(contents, manifest, *, invalid_sibling=False, abstain=False
                                            (UNCLEAR, UNCLEAR), (VISUAL, VISUAL), (LATE_SETUP, LATE_PAYOFF)]
                      if setup in rows and rows.get(anchor) in focus])
     if kind == "viewer":
-        assert set(offered) == {"audience", "cuts"}
+        assert set(offered) - {"background"} == {"audience", "cuts"}
         assert all(set(cut) == {"cut_id", "text"} for cut in offered["cuts"])
         assert all(rule not in contents.split("\n{")[0] for rules in STYLE_RULES_V1.values() for rule in rules)
         assert "private discovery pitch" not in contents
@@ -70,7 +70,7 @@ def scripted_reviews(contents, manifest, *, invalid_sibling=False, abstain=False
                                            if text in cut["text"]), "guesses": []}
                      for cut in offered["cuts"]])
     if kind == "fidelity":
-        assert set(offered) == {"cuts"}
+        assert set(offered) - {"background"} == {"cuts"}
         assert "target of sarcasm" in contents and "later qualifications" in contents
         decisions = []
         for cut in offered["cuts"]:

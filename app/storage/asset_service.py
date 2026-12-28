@@ -10,6 +10,7 @@ from app.domain.base import new_id, utc_now
 from app.domain.clip_evidence import ADAPTER_VERSIONS, EvidenceFixture, EvidenceSource
 from app.domain.records import Asset, MediaMetadata, Provenance
 from app.domain.replay import ReplaySeries, replay_peaks
+from app.domain.video_background import video_background
 from app.media.assets import sha256_file
 from app.media.errors import MediaError
 from app.media.probe import probe_media, validate_image, validate_media
@@ -163,6 +164,7 @@ class AssetService:
     def __init__(self, repository, *, reuse_checkpoint_hashes=False):
         self.repository, self.store = repository, repository.store
         self._checkpoint_hashes = {} if reuse_checkpoint_hashes else None
+        self.video_details = None  # What YouTube said about the last video this service downloaded.
 
     def _record(self, path, metadata, media_type, provenance, *, validator_version=VALIDATOR_VERSION):
         now = utc_now()
@@ -273,6 +275,7 @@ class AssetService:
                 asset = self.import_owned(attempt, path, limits=limits, started=validation_started, require_video=True,
                     provenance=Provenance(origin="provider", provider="youtube", source_identity=canonical))
                 self._save_replay_fixture(attempt, asset, info.get("synthetic_replay"))
+                self.video_details = video_background(info.get("title"), info.get("channel"), info.get("description"))
                 return asset
         except ProviderError as error:
             if not allow_fallback or error.code != "provider_verification_required":

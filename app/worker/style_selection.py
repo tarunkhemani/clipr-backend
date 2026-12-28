@@ -354,7 +354,7 @@ def try_evidence_look(context, source, dialogue, data, prompts, scan, planned_co
 def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, passages=None):
     context.check()
     plan = context.claim.plan
-    prompts = StylePrompts.from_plan(plan)
+    prompts = StylePrompts.from_plan(plan, data.get("background"))
     limits = ClipScanLimits()
     profile = plan.parameters.get("clip_token_profile")
     provider = plan.parameters["text_provider"]

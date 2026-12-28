@@ -133,7 +133,8 @@ def test_optional_failure_keeps_exact_requests_and_ranked_intervals(scan_job, wi
 def with_evidence_reply(contents, manifest):
     offered = payload(contents)
     if "neighborhoods" in offered:
-        assert set(offered) == {"audience", "duration_us", "neighborhoods"}
+        assert set(offered) - {"background"} == {"audience", "duration_us", "neighborhoods"}
+        assert offered.get("background") in (None, {"title": "Frozen replay source"})  # Only a downloaded source has details.
         lines, = offered["neighborhoods"]
         assert [line[2] for line in lines] == [LATE_SETUP, LATE_PAYOFF]
         return wire([{"setup": lines[0][0], "anchor": lines[1][0], "payoff": lines[1][0],

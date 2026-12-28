@@ -294,7 +294,8 @@ class JobService:
             except ValidationError as error:
                 raise StoreError("invalid_clip_preferences", "Choose a minimum clip length at or below the maximum and use the supported limits.") from error
             audience = (preferences.audience or "").strip()
-            preferences = preferences.model_copy(update={"audience": audience or None})
+            preferences = preferences.model_copy(update={"audience": audience or None,
+                                                         "about": (preferences.about or "").strip() or None})
             parameters = {**source_input, **preferences.model_dump()}
             if retained_analysis is not None:
                 parameters["retained_analysis_id"] = retained_analysis.id

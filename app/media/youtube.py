@@ -20,7 +20,8 @@ from app.media.probe import binary
 from app.storage.repository import StoreError
 
 MAX_DOWNLOAD_RESULT_BYTES = 64 * 1024
-SOURCE_METADATA_FIELDS = ("id", "duration", "title", "live_status", "is_live")
+SOURCE_METADATA_FIELDS = ("id", "duration", "title", "live_status", "is_live", "channel", "description")
+MAX_DESCRIPTION = 5000  # YouTube's own limit.
 
 
 def canonical_youtube_url(value):

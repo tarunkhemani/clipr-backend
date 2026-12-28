@@ -158,6 +158,16 @@ class Repository:
         with self.engine.connect() as connection:
             return connection.execute(query).scalars().all()
 
+    def video_background(self, asset_id):
+        """What YouTube said about a source, as saved by the job that downloaded it."""
+        imported = t.job_queue.c.results["import"]["data"]
+        query = (sa.select(imported["video"]).where(t.job_queue.c.workflow == "clip_extraction",
+                    imported["source_asset_id"].as_string() == asset_id, imported["video"].is_not(None),
+                    imported["video"].as_string().is_not(None))
+                 .order_by(t.job_queue.c.enqueued_us.desc()).limit(1))
+        with self.engine.connect() as connection:
+            return connection.scalar(query)
+
     def register_asset(self, asset: Asset, path, *, alias=None, connection=None):
         path = self.store.check(path)
         key = path.relative_to(self.store.root).as_posix()

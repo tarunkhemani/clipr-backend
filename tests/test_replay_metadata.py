@@ -181,7 +181,8 @@ def test_frozen_replay_guides_one_review_and_keeps_the_quieter_joke(scan_job, wi
     def reply(contents, manifest):
         request = payload(contents)
         if "neighborhoods" in request:
-            assert set(request) == {"audience", "duration_us", "neighborhoods"}
+            assert set(request) == {"background", "audience", "duration_us", "neighborhoods"}
+            assert request["background"] == {"title": "Frozen replay source"}
             text = {line[2]: line[0] for group in request["neighborhoods"] for line in group}
             return wire([{"setup": text[setup], "anchor": text[payoff], "payoff": text[payoff],
                           "quote": payoff, "reason": "A timed lead for independent review.", "needs_media": False}

@@ -7,12 +7,16 @@ from app.storage.resource_service import check_execution
 from app.providers.retry import check_retry_deadline, retry_timeout
 
 
+HINTED_MODEL = "whisper-large-v3"
+
+
 class GroqTranscriptionProvider:
     provider = "groq"
     version = "groq-verbose-json-v1"
     limits = SpeechLimits()
 
-    def __init__(self, *, client_factory=None, model=None):
+    def __init__(self, *, client_factory=None, model=None, hint=None):
+        self.hint = hint
         self.client_factory = client_factory or get_groq_client
         self.model = model or get_settings().transcription_model
 
@@ -27,6 +31,7 @@ class GroqTranscriptionProvider:
                     file=("audio.wav", stream, "audio/wav"), model=self.model,
                     response_format="verbose_json", timestamp_granularities=["word", "segment"],
                     **({"language": audio.language.split("-")[0]} if audio.language else {}),
+                    **({"prompt": self.hint} if self.hint else {}),
                 ) as response:
                     parts, size = [], 0
                     for part in response.iter_bytes():
@@ -43,6 +48,10 @@ class GroqTranscriptionProvider:
             check_execution()
             from app.providers.retry import provider_error
             raise provider_error(error, stage="transcription") from error
+
+    def with_hint(self, hint):
+        """The same service told which names to expect. Each Groq model has its own daily request limit."""
+        return GroqTranscriptionProvider(client_factory=self.client_factory, model=HINTED_MODEL, hint=hint)
 
     def check_configuration(self):
         try:
