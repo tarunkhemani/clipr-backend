@@ -46,6 +46,7 @@ class Settings:
     import_concurrency: int = 2
     render_concurrency: int = 1
     shot_framing_enabled: bool = False
+    clip_shot_crop: bool = True
     provider_concurrency: int = 2
     scene_concurrency: int = 3
     job_timeout_seconds: int = 30 * 60
@@ -245,6 +246,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         import_concurrency=positive("CLIPR_IMPORT_CONCURRENCY", 2),
         render_concurrency=positive("CLIPR_RENDER_CONCURRENCY", 1),
         shot_framing_enabled=boolean("CLIPR_SHOT_FRAMING_ENABLED", False),
+        clip_shot_crop=boolean("CLIPR_CLIP_SHOT_CROP", True),
         provider_concurrency=positive("CLIPR_PROVIDER_CONCURRENCY", 2),
         scene_concurrency=positive("CLIPR_SCENE_CONCURRENCY", 3),
         job_timeout_seconds=job_timeout,

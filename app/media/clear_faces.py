@@ -1,6 +1,6 @@
-"""Find faces that captions should not cover. Cropping keeps its own detector.
+"""Find faces with OpenCV's YuNet model, for placing captions and for cropping new clips.
 
-Uses OpenCV's YuNet model, which also finds turned and partly hidden faces that the Haar cascades miss.
+It also finds turned and partly hidden faces that the Haar cascades miss. Older crops keep their own detector.
 """
 from functools import lru_cache
 from pathlib import Path
@@ -18,18 +18,22 @@ def _detector():
     return cv2.FaceDetectorYN.create(str(MODEL), "", (SIDE, SIDE), CONFIDENCE)
 
 
-def face_boxes(image_path):
-    """Return (left, top, right, bottom) for each face, as parts of the picture."""
+def find_faces(image, side=SIDE):
+    """Return (left, top, right, bottom, confidence) for each face, with the edges as parts of the picture."""
     import cv2
-    image = cv2.imread(str(image_path))
-    if image is None:
-        return []
     height, width = image.shape[:2]
-    scale = SIDE / max(width, height)
+    scale = side / max(width, height)
     size = max(16, round(width * scale)), max(16, round(height * scale))
     with _lock:
         detector = _detector()
         detector.setInputSize(size)
-        _, found = detector.detect(cv2.resize(image, size))
-    return [(float(x / size[0]), float(y / size[1]), float((x + w) / size[0]), float((y + h) / size[1]))
-            for x, y, w, h in (row[:4] for row in (found if found is not None else ()))]
+        _, found = detector.detect(image if size == (width, height) else cv2.resize(image, size))
+    return [(float(x / size[0]), float(y / size[1]), float((x + w) / size[0]), float((y + h) / size[1]), float(row[-1]))
+            for row in (found if found is not None else ()) for x, y, w, h in (row[:4],)]
+
+
+def face_boxes(image_path):
+    """Return (left, top, right, bottom) for each face in a saved picture."""
+    import cv2
+    image = cv2.imread(str(image_path))
+    return [] if image is None else [face[:4] for face in find_faces(image)]

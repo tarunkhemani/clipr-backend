@@ -83,7 +83,7 @@ def process_all_clips(video_path: str, clips_data: list, segments: list, output_
 
 def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: str, unique_id: str,
                add_captions: bool = True, *, clip_numbers=None, layouts=None, fit_caption_band=True,
-               fill_frame=True, arcade_loop="bundled", caption_look="classic"):
+               fill_frame=True, arcade_loop="bundled", caption_look="classic", shot_crop=False):
     from app.media.export import EXPORT_VALIDATOR_VERSION
     from app.media.render_capture import relocated_render, render_validation
     from app.storage.resource_service import check_execution
@@ -134,6 +134,19 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                         track = captions_for_fit_clip(track, metadata.video, canvas, canvas_height=full.height)
                     else:
                         track = fit_clip_phrases(track, canvas.width, canvas.height)
+                if shot_crop and framing_options.get("framing") == "auto_fill":
+                    from app.domain.export import ExportSpec
+                    from app.media.big_captions import clear_of_faces
+                    from app.media.captions import seconds_us
+                    from app.media.clip_framing import plan_clip_framing
+                    start_us, full = seconds_us(start), ExportSpec(duration_us=seconds_us(end) - seconds_us(start))
+                    canvas = picture_spec(full, arcade_loop)
+                    planned = plan_clip_framing(video_path, start_us, canvas, metadata=metadata)
+                    if planned:
+                        layouts_by_shot, faces = planned
+                        framing_options = {**({"arcade_loop": arcade_loop} if arcade_loop else {}), "shot_layouts": layouts_by_shot}
+                        if track is not None:
+                            track = clear_of_faces(track, canvas.width, canvas.height, full.height, faces)
                 if add_captions:
                     extract_clip(video_path, start, end, rendered, vertical=True, captions=track, **framing_options)
                 else:

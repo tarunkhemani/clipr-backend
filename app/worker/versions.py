@@ -33,6 +33,7 @@ COVERED_PHRASES_VERSION = "covered-phrases-v1"
 FAN_VIEWER_VERSION = "fan-viewer-v1"
 WEB_NOTES_VERSION = "web-notes-v1"
 MOMENT_LOOK_VERSION = "moment-look-v1"
+SHOT_CROP_VERSION = "shot-crop-v1"
 STYLE_DISCOVERY_VERSION_FIELDS = (
     "dialogue_boundaries", "clip_selector", "clip_scan", "clip_prompt", "clip_response", "clip_phrase_review",
 )
@@ -54,6 +55,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                       independent_review=True, audience_ranking=True, shot_analysis=None, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True, big_captions=True,
+                      shot_crop=None,
                       background=True, fan_viewer=True, web_notes=None, moment_look=None,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
@@ -81,6 +83,8 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
         result.update(dialogue_boundaries=BOUNDARY_VERSION)
         if fill_frame:
             result["clip_framing"] = "portrait-fill-v1"
+            if settings.clip_shot_crop if shot_crop is None else shot_crop:
+                result["clip_shot_crop"] = SHOT_CROP_VERSION
         if fit_caption_band:
             result["fit_caption_band"] = "fit-caption-band-v1"
         if big_captions:

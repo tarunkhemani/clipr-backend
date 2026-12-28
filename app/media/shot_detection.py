@@ -115,12 +115,16 @@ def skipped_intervals(frame_map):
 
 
 def detect_shots(path, proxy, frame_map):
+    uncertain = [UncertainTransition(source=Interval(start_us=start, end_us=end), reason="unmapped_frames")
+                 for start, end in skipped_intervals(frame_map) if start < end]
+    cuts, gradual = scan_pictures(decoded_pictures(path, proxy, frame_map))
+    return cuts, sorted([*uncertain, *gradual], key=lambda change: change.source.start_us)
+
+
+def scan_pictures(pictures):
+    """Find hard cuts and gradual changes in consecutive small pictures from a generator."""
     cuts, uncertain = [], []
     window = cv2.createHanningWindow(FEATURE_SIZE, cv2.CV_32F)
-    for start, end in skipped_intervals(frame_map):
-        if start < end:
-            uncertain.append(UncertainTransition(source=Interval(start_us=start, end_us=end), reason="unmapped_frames"))
-    pictures = decoded_pictures(path, proxy, frame_map)
     try:
         left, middle = None, next(pictures)
         previous_score, gradual_start, gradual_steps, skipped_flash = 0., None, 0, False
@@ -149,7 +153,7 @@ def detect_shots(path, proxy, frame_map):
             record_gradual(uncertain, gradual_start, left, gradual_steps)
     finally:
         pictures.close()
-    return cuts, sorted(uncertain, key=lambda change: change.source.start_us)
+    return cuts, uncertain
 
 
 def append_cut(cuts, left, right):

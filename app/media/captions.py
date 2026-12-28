@@ -229,14 +229,19 @@ def track_from_sequence(sequence, transcripts, *, include_hidden=False):
                         if left < right:
                             mapped.append((left, right))
                     else:
+                        spoken_until = None
                         for item in sequence.items:
                             if item.asset_id != transcript.asset_id or item.source is None:
                                 continue
                             left, right = max(word.source.start_us, item.source.start_us), min(word.source.end_us, item.source.end_us)
                             if left < right:
+                                goes_on, spoken_until = left == spoken_until, right
                                 left, right = item.source_to_sequence_us(left), item.source_to_sequence_us(right)
                                 if left < cue.timeline.end_us and right > cue.timeline.start_us:
-                                    mapped.append((left, right))
+                                    if mapped and goes_on and mapped[-1][1] == left:
+                                        mapped[-1] = mapped[-1][0], right  # The picture cuts while the word is spoken.
+                                    else:
+                                        mapped.append((left, right))
                     # Narration transcripts map through the audio track, which
                     # can accompany still images rather than the spoken source.
                     if not mapped:
