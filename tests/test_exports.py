@@ -10,7 +10,8 @@ from app.core.settings import get_settings, initialize_storage
 from app.domain.base import Rational, new_id
 from app.domain.export import ExportSpec
 from app.domain.timeline import AudioItem, Interval, Sequence, SequenceItem
-from app.media.arcade_split import LEGACY_ID, LOOP, STOCK_FRAMES, accelerated_gameplay
+from app.media.arcade_split import (GTA_ID, LEGACY_ID, REEL_FRAMES, STOCK_ID, SUBWAY_ID,
+                                   accelerated_gameplay, resolve_loop)
 from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.export import render_sequence, render_source
@@ -77,14 +78,15 @@ def item(asset_id, start, end, source_start=0):
                         timeline=Interval(start_us=start, end_us=end))
 
 
-@pytest.mark.parametrize(("rate", "output_frames", "duration_us", "start"), [
-    ("5/4", 48, 1_600_000, 454), ("3/2", 48, 1_600_000, 454), ("2/1", 48, 1_600_000, 454),
-    ("2/1", 600, 30_000_000, 430),
+@pytest.mark.parametrize(("identity", "rate", "output_frames", "duration_us", "start"), [
+    (STOCK_ID, "5/4", 48, 1_600_000, 454), (STOCK_ID, "3/2", 48, 1_600_000, 454),
+    (STOCK_ID, "2/1", 48, 1_600_000, 454), (STOCK_ID, "2/1", 600, 30_000_000, 430),
+    (GTA_ID, "2/1", 48, 1_600_000, 133), (SUBWAY_ID, "3/2", 48, 1_600_000, 309),
 ])
-def test_gameplay_clock_keeps_start_and_wraps_at_exact_frame(environment, rate, output_frames, duration_us, start):
+def test_gameplay_clock_keeps_start_and_wraps_at_exact_frame(environment, identity, rate, output_frames, duration_us, start):
     spec = ExportSpec(width=128, height=192, duration_us=duration_us)
     source_offset = start * 30
-    tail_count = STOCK_FRAMES - source_offset
+    tail_count = REEL_FRAMES[identity] - source_offset
     offsets = [int(i * Fraction(rate)) for i in range(output_frames)]
     head_count = offsets[-1] - tail_count + 1
     assert head_count > 0
@@ -96,10 +98,11 @@ def test_gameplay_clock_keeps_start_and_wraps_at_exact_frame(environment, rate, 
         return [line.rsplit(",", 1)[1].strip() for line in scan.stdout.splitlines() if line.startswith("0,")]
 
     resize = "scale=64:48,format=gray[out]"
-    path = str(LOOP)
+    path = str(resolve_loop(identity))
     tail = frames(["-ss", str(start), "-i", path], "[0:v:0]" + resize, tail_count)
     head = frames(["-i", path], "[0:v:0]" + resize, head_count)
-    args, _, filters, label, clock = accelerated_gameplay(path, 0, start, spec, rate, frame_count=output_frames)
+    args, _, filters, label, clock = accelerated_gameplay(path, 0, start, spec, rate, frame_count=output_frames,
+                                                                    reel_frames=REEL_FRAMES[identity])
     actual = frames(args, ";".join([*filters, f"{label}{clock},{resize}"]), output_frames)
     assert len(tail) == tail_count and len(head) == head_count
     assert actual == [(tail + head)[index] for index in offsets]

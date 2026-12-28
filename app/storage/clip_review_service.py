@@ -13,7 +13,7 @@ from app.domain.output_transform import NORMAL_RATE, OutputRates
 from app.domain.proxy import round_fraction
 from app.domain.timeline import AudioItem, CaptionStyle, ClipReviewDecision, Interval, ReviewedCut, Sequence
 from app.media.captions import captions_for_fit_clip, fit_clip_phrases, reflow_fit_captions, seconds_us, track_from_sequence
-from app.media.arcade_split import loop_identity, picture_spec
+from app.media.arcade_split import default_gameplay_rate, gameplay_choice, loop_identity, picture_spec
 from app.media.clip_edit import caption_cues, retimed_cues, reviewed_shots, saved_shots
 from app.media.export import media_origin
 from app.media.import_limits import ImportLimits
@@ -183,13 +183,14 @@ class ClipReviewService:
             include_captions = analysis is not None and (not plan or plan.parameters.get("include_captions", True))
         if sequence and sequence.reviewed_cut:
             include_captions = sequence.reviewed_cut.captions_enabled
-        include_gameplay = bool(sequence.arcade_loop if sequence else original_loop)
-        rates = self.repository.output_rates(job.project_id, current.revision, sequence.id) if sequence else OutputRates()
+        current_loop = sequence.arcade_loop if sequence else original_loop
+        rates = (self.repository.output_rates(job.project_id, current.revision, sequence.id) if sequence
+                 else OutputRates(gameplay_rate=default_gameplay_rate(original_loop)))
         before, after = _neighboring_turns(analysis, proposed or (decision.source if decision else None))
         return ClipReview(project_id=job.project_id, job_id=job_id, job_revision=revision, current_revision=current.revision,
             source_asset=asset, analysis_id=analysis_id, output_asset_id=output_id, cut_id=cut_id, selection_method=method,
             proposed=proposed, before=before, after=after, decision=decision, sequence=sequence, captions=captions,
-            include_gameplay=include_gameplay, include_captions=include_captions,
+            include_gameplay=bool(current_loop), gameplay=gameplay_choice(current_loop), include_captions=include_captions,
             clip_rate=rates.clip_rate, gameplay_rate=rates.gameplay_rate), current, analysis, recipe, original_loop
 
     def read(self, job_id, revision, output_id=None):
@@ -230,7 +231,8 @@ class ClipReviewService:
             previous = self.repository.get_revision(job.project_id, options.expected_revision)
             prior = next((s for s in previous.snapshot.sequences if s.captured_clip and
                           s.captured_clip.output_asset_id == output_id), None)
-            prior_rates = self.repository.output_rates(job.project_id, previous.revision, prior.id) if prior else OutputRates()
+            prior_rates = self.repository.output_rates(job.project_id, previous.revision, prior.id) if prior else OutputRates(
+                gameplay_rate=default_gameplay_rate(context[-1]))
             if prior != review.sequence or prior_rates != OutputRates(review.clip_rate, review.gameplay_rate):
                 raise StoreError("revision_conflict", "This clip has newer edits. Check its saved version and try again.",
                                  409, current_revision=review.current_revision)
@@ -264,12 +266,16 @@ class ClipReviewService:
         arcade_loop = base.arcade_loop if base else original_loop
         if request.include_gameplay is False:
             arcade_loop = None
+        elif request.gameplay:
+            arcade_loop = loop_identity(request.gameplay)
         elif request.include_gameplay and not arcade_loop:
             arcade_loop = original_loop or loop_identity()
         if not arcade_loop and request.gameplay_rate not in (None, NORMAL_RATE):
             raise StoreError("gameplay_speed_without_panel", "Enable gameplay before changing its speed.", 422)
         clip_rate = request.clip_rate or workspace.clip_rate
-        gameplay_rate = (request.gameplay_rate or workspace.gameplay_rate) if arcade_loop else NORMAL_RATE
+        rate = (workspace.gameplay_rate if workspace.include_gameplay and gameplay_choice(arcade_loop) == workspace.gameplay
+                else default_gameplay_rate(arcade_loop))
+        gameplay_rate = (request.gameplay_rate or rate) if arcade_loop else NORMAL_RATE
         style = request.caption_style or (base.caption_style if base else CaptionStyle())
         cues = base.captions if base else []
         try:
@@ -343,7 +349,8 @@ class ClipReviewService:
         before, after = (workspace.before, workspace.after) if recipe else _neighboring_turns(analysis, source)
         return workspace.model_copy(update={"current_revision": saved.revision, "decision": decision, "before": before,
                                             "after": after, "sequence": sequence, "captions": captions,
-                                            "include_gameplay": bool(arcade_loop), "include_captions": enabled,
+                                            "include_gameplay": bool(arcade_loop), "gameplay": gameplay_choice(arcade_loop),
+                                            "include_captions": enabled,
                                             "clip_rate": clip_rate, "gameplay_rate": gameplay_rate})
 
     @bounded_operation("proxy")

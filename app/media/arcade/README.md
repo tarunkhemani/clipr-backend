@@ -1,6 +1,13 @@
 # Gameplay footage
 
-New clips with looping gameplay use **GTA 5 Epic Mega Ramp Gameplay** by **Dope Gameplays**, YouTube video `ZUtPoZeoQ1Y`. YouTube lists the license as Creative Commons Attribution (reuse allowed), and the creator asks for channel credit. The stock picture carries “Gameplay by @DopeGameplays.” MP4s that include this footage also carry the creator, source URL, license and adaptation in their comment metadata. [Original video](https://www.youtube.com/watch?v=ZUtPoZeoQ1Y) · [Creator](https://www.youtube.com/@DopeGameplays) · [Bundled footage](gta-mega-ramp.mp4)
+For each new job, select **GTA** or **Subway Surfers**. The selected recording is center-cropped to 1080 × 768 H.264 at 30 fps. The game is silent and has no added text. Clipr keeps the source clip’s audio. The identities and frame counts are in [arcade_split.py](../arcade_split.py).
+
+- [GTA 5 Gameplay No Copyright 1 HOUR (Mega Ramp)](https://www.youtube.com/watch?v=74voi0vlxHE) by [OrbitalNCG +](https://www.youtube.com/channel/UC0KcdakmljclXQINg5QJ6jQ), Creative Commons Attribution on YouTube. Only 0:00–2:15 was fetched and adapted from format 399. The creator requests credit in the description. The picker links to the credit and Clipr leaves approved posting text intact.
+- [Subway Surfers (2026) gameplay](https://www.youtube.com/watch?v=i0M4ARe9v0Y) by [Subway Surfers](https://www.youtube.com/channel/UCvyN-kMH-IrXzWNeZaQ_XaQ), described by the uploader as free to use. All 5:11 of format 399 is stored at source speed. Clipr applies 1.5× to the lower panel on initial render and stores the playback rate for previews and edits.
+
+## Previously saved GTA clips
+
+Older saved recipes use **GTA 5 Epic Mega Ramp Gameplay** by **Dope Gameplays**, YouTube video `ZUtPoZeoQ1Y`. YouTube lists the license as Creative Commons Attribution (reuse allowed), and the creator asks for channel credit. The stock picture carries “Gameplay by @DopeGameplays.” MP4s that include this footage also carry the creator, source URL, license and adaptation in their comment metadata. [Original video](https://www.youtube.com/watch?v=ZUtPoZeoQ1Y) · [Creator](https://www.youtube.com/@DopeGameplays) · [Bundled footage](gta-mega-ramp.mp4)
 
 The downloaded video-only track was YouTube format 399, 1920 × 1080 at 60 fps. Its SHA-256 was `753976565f39e4aa812f359c6e8b8b518762d738374f271a3d0d5bc2029eb5f4`. The bundled track starts 0.75 s into the recording, after its opening fade. It plays at the original speed, center-cropped to 1080 × 768 at 30 fps. The upper video supplies the audio.
 

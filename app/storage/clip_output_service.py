@@ -2,6 +2,7 @@
 from app.domain.clip_review import ClipOutput, clip_picture_and_sound_hash
 from app.domain.output_transform import OutputRates
 from app.domain.records import JobRequest
+from app.media.arcade_split import default_gameplay_rate
 from app.storage.clip_review_service import ClipReviewService
 from app.storage.repository import StoreError
 from app.storage.retention_service import lifecycle, output_expired
@@ -50,7 +51,9 @@ class ClipOutputService:
             if error.code != "asset_missing":
                 raise
             editable = False
+        defaults = OutputRates(gameplay_rate=default_gameplay_rate(parameters.get("arcade_loop")))
         original = ClipOutput(project_id=job.project_id, job_id=job.id, output_asset_id=output_id,
+            gameplay_rate=defaults.gameplay_rate,
             current_revision=revision.revision, editable=editable, include_captions=parameters.get("include_captions", True),
             include_gameplay=bool(parameters.get("arcade_loop")), state="ready",
             media_job_id=job.id, media_revision=job.revision, media_asset_id=output_id)
@@ -62,7 +65,7 @@ class ClipOutputService:
         rates = self.repo.output_rates(job.project_id, revision.revision, sequence.id)
         original.clip_rate, original.gameplay_rate = rates.clip_rate, rates.gameplay_rate
         original.include_captions = sequence.reviewed_cut.captions_enabled if sequence.reviewed_cut else bool(sequence.captions)
-        if (rates == OutputRates() and not self._expired(job, output_id)
+        if (rates == defaults and not self._expired(job, output_id)
                 and sequence.captured_clip.original_sequence_hash == clip_picture_and_sound_hash(sequence)):
             return original, None
         render = self._matching_export(job, sequence, rates)

@@ -292,7 +292,7 @@ class AudioItem(Contract):
 
 class Sequence(Versioned):
     id: Id
-    arcade_loop: str | None = Field(default=None, pattern=r"^(tidal-run-v1|youtube-ZUtPoZeoQ1Y-v1):[a-f0-9]{64}$",
+    arcade_loop: str | None = Field(default=None, pattern=r"^(tidal-run-v1|youtube-ZUtPoZeoQ1Y-v1|youtube-74voi0vlxHE-v1|youtube-i0M4ARe9v0Y-v1):[a-f0-9]{64}$",
                                     exclude_if=lambda value: value is None)
     width: PositiveInt = 1080
     height: PositiveInt = 1920
