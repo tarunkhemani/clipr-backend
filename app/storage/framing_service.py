@@ -14,7 +14,6 @@ from app.domain.clip_review import clip_picture_and_sound_hash
 from app.domain.framing import FramingSave, FramingSubject, FramingWorkspace
 from app.domain.hashing import digest
 from app.domain.playback import RenderRecipe
-from app.domain.captions import TimedCaptionArea
 from app.domain.export import ExportSpec
 from app.domain.timeline import (CapturedClip, CropKeyframe, FramingRegion, FramingSaveReceipt,
                                  Interval, ProtectedArea, Sequence, SequenceItem, Transcript, Word)
@@ -22,7 +21,7 @@ from app.media.ass_captions import render_ass
 from app.media.arcade_split import picture_spec
 from app.media.captions import track_from_sequence
 from app.media.clip_edit import caption_cues, reviewed_shots
-from app.media.framing import framing_filters, layout_mode, panel_filters, resized_crop_x
+from app.media.framing import fills_picture, framing_filters, layout_mode, panel_filters, reserved_panels, resized_crop_x
 from app.media.framing_regions import project_sequence_regions
 from app.media.probe import probe_media
 from app.media.shot_framing import compose_faces, face_regions, full_height_width, panel_crop, union_boxes
@@ -89,6 +88,17 @@ def shaped_shots(repository, automatic, items, arcade_loop):
     return refit_crops(items, probe_media(path, required=("video",)).video, picture_spec(ExportSpec.from_sequence(automatic), arcade_loop))
 
 
+def halves_clear_of_captions(sequence, spec, video, captions):
+    """Show one crop in shots where the captions would cover somebody in the two automatic halves."""
+    from app.media.clip_framing import crowded_halves, refit_crops
+    picture = picture_spec(spec, sequence.arcade_loop)
+    items = list(sequence.items)
+    for number in crowded_halves(items, captions, video, picture, spec.height):
+        if items[number].framing_override is None:
+            items[number], = refit_crops([items[number]], video, picture, both_sides=False)
+    return sequence.model_copy(update={"items": items})
+
+
 def validate_clip_layout(sequence, spec, video, captions):
     canvas, spec = spec, picture_spec(spec, sequence.arcade_loop)
     if len(sequence.items) > 64:
@@ -103,8 +113,7 @@ def validate_clip_layout(sequence, spec, video, captions):
             framing_filters(video, spec, item.framing, crop=item.crop)
     exclusions = project_sequence_regions(sequence, spec, {sequence.items[0].asset_id: video}, captions)
     if captions:
-        exclusions.extend(TimedCaptionArea(timeline=item.timeline, area=panel.destination)
-                          for item in sequence.items for panel in item.panels)
+        exclusions.extend(reserved_panels(sequence.items))
         render_ass(captions, canvas.width, canvas.height, layout_height=spec.height, exclusions=exclusions)
 
 
@@ -161,7 +170,7 @@ class FramingService:
                         box=ProtectedArea.model_validate(region["box"]), origin="automatic",
                         role=required.get("role", "region"), subject_id=required.get("subject_id")))
             items.append(original.model_copy(deep=True, update={"framing": original.framing or layout_mode(recipe.fit),
-                                                                "protected_regions": regions}))
+                                                                "protected_regions": [*original.protected_regions, *regions]}))
         cues = caption_cues(recipe.captions, base.id)
         sequence = Sequence.model_validate(base.model_copy(deep=True, update={"items": items, "captured_clip": capture,
             "captions": cues, "captions_required": bool(cues),
@@ -226,6 +235,12 @@ class FramingService:
         if override is None:
             return original.model_copy(deep=True)
         duration = original.timeline.end_us - original.timeline.start_us
+        if fills_picture(original.panels):
+            if override.mode == "both":
+                return original.model_copy(deep=True, update={"framing_override": override})
+            # The faces were marked for the two halves. Another choice need not keep both of them.
+            original = original.model_copy(update={"protected_regions": [
+                region for region in original.protected_regions if (region.role, region.origin) != ("face", "automatic")]})
         screen = [region for region in original.protected_regions if region.role == "screen_result"]
         regions = [*original.protected_regions, *override.regions] if override.mode in {"fit", "fill"} else [*screen, *override.regions]
         framing, crop, panels, review = "fit", [], [], None

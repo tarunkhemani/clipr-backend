@@ -14,12 +14,12 @@ from app.domain.base import new_id
 from app.domain.captions import TimedCaptionArea
 from app.domain.export import ExportSpec, seconds_text
 from app.domain.output_transform import NORMAL_RATE, OutputClock, SpeedRate, retime_captions, retime_interval
-from app.domain.timeline import BIG_LOOK, AudioItem, CropKeyframe, Interval, ProtectedArea, Sequence, SequenceItem
+from app.domain.timeline import BIG_LOOK, AudioItem, CropKeyframe, FramingRegion, Interval, ProtectedArea, Sequence, SequenceItem
 from app.media.assets import AssetStore
 from app.media.arcade_split import (STOCK_CREDIT, STOCK_ID, accelerated_gameplay, gameplay_start_seconds, picture_spec,
                                   resolve_loop, source_panel_height)
 from app.media.errors import MediaError
-from app.media.framing import framing_filters, layout_mode, panel_filters, project_protected_area
+from app.media.framing import framing_filters, layout_mode, panel_filters, project_protected_area, reserved_panels
 from app.media.probe import MediaStream, binary, probe_media, validate_image
 from app.media.process import run_process
 from app.media.render import render_media
@@ -113,11 +113,7 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
         raise fail("caption_duration_mismatch", "Caption and export timelines must match.")
     if captions is not None:
         caption_exclusions = list(caption_exclusions)
-        for item in sequence.items:
-            for panel in item.panels:
-                reserved = TimedCaptionArea(timeline=item.timeline, area=panel.destination)
-                if reserved not in caption_exclusions:
-                    caption_exclusions.append(reserved)
+        caption_exclusions.extend(area for area in reserved_panels(sequence.items) if area not in caption_exclusions)
     rate = spec.frame_rate.fraction()
     clock = OutputClock(spec, clip_rate)
     speed, source_fps = clock.speed, clock.source_fps
@@ -325,6 +321,18 @@ def source_spec(media, duration_us, *, max_side=2048, **encoding):
     return ExportSpec(width=even(width), height=even(height), duration_us=duration_us, **encoding)
 
 
+def layout_item(layout, asset_id, source_start_us):
+    """One planned shot as an item of a clip that starts at `source_start_us`."""
+    source = Interval.model_validate(layout["source"])
+    whole = Interval(start_us=0, end_us=source.end_us - source.start_us)
+    return SequenceItem(id=new_id(), asset_id=asset_id, source=source,
+                        timeline=Interval(start_us=source.start_us - source_start_us, end_us=source.end_us - source_start_us),
+                        framing=layout["framing"], crop=layout["crop"], panels=layout.get("panels", []),
+                        framing_review=layout.get("review"),
+                        protected_regions=[FramingRegion(timeline=whole, box=face, role="face", origin="automatic")
+                                           for face in layout.get("faces", ())])
+
+
 def render_source(video_path, output_path, spec: ExportSpec, *, source_start_us=0, audio_path=None,
                   audio_start_us=0, original_audio=True, loop=False, fit="contain", crop_x=None, framing=None,
                   crop=(), captions=None, cancel=None, shot_layouts=(), arcade_loop=None):
@@ -339,11 +347,7 @@ def render_source(video_path, output_path, spec: ExportSpec, *, source_start_us=
         picture = picture_spec(spec, arcade_loop)
         items = []
         for layout in shot_layouts:
-            source = Interval.model_validate(layout["source"])
-            timeline = Interval(start_us=source.start_us - source_start_us, end_us=source.end_us - source_start_us)
-            item = SequenceItem(id=new_id(), asset_id=video_id, source=source, timeline=timeline,
-                                framing=layout["framing"], crop=layout["crop"], panels=layout.get("panels", []),
-                                framing_review=layout.get("review"))
+            item = layout_item(layout, video_id, source_start_us)
             items.append(item)
             if protects_captions:
                 for region in layout.get("caption_regions", ()):

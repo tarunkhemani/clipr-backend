@@ -10,6 +10,7 @@ import math
 import re
 from types import SimpleNamespace
 
+from app.domain.captions import TimedCaptionArea
 from app.domain.export import seconds_text
 from app.domain.timeline import CropKeyframe, ProtectedArea
 from app.media.errors import MediaError
@@ -102,6 +103,17 @@ def panel_geometry(spec, destination):
     if right - x < 2 or bottom - y < 2:
         raise fail("panel_too_small", "Each panel must cover at least two canvas pixels in each direction.")
     return SimpleNamespace(width=right - x, height=bottom - y, frame_rate=spec.frame_rate), x, y
+
+
+def fills_picture(panels):
+    """Whether panels leave no room beside them, so that captions have to go over the picture."""
+    return bool(panels) and sum(panel.destination.width * panel.destination.height for panel in panels) > .99
+
+
+def reserved_panels(items):
+    """The areas of panels that captions stay out of. Halves that fill the picture protect only their faces."""
+    return [TimedCaptionArea(timeline=item.timeline, area=panel.destination)
+            for item in items if not fills_picture(item.panels) for panel in item.panels]
 
 
 def project_protected_area(video, spec, mode, crop, box, *, destination=None, continuous=False):

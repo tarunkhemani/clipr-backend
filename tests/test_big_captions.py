@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from app.domain.captions import TimedCaptionArea
 from app.domain.clip_review import ClipReviewEdit
 from app.domain.export import ExportSpec
 from app.domain.timeline import CaptionStyle, Interval, ProtectedArea, caption_style_for
@@ -92,6 +93,14 @@ def test_the_hold_stops_at_the_next_cue_and_at_the_end():
     lines = dialogue(render_ass(big_track(entries, 1_200_000), 1080, 1920))
     assert max(end for *_, end, _, text in lines if text == "YOU") == "0:00:00.60"
     assert max(end for *_, end, _, text in lines if text == "ON") == "0:00:01.20"
+
+
+def test_only_cues_near_a_reserved_area_lose_their_hold():
+    entries = words("Hey you.") + words("Go on.", start=2_000_000)
+    face = TimedCaptionArea(timeline=Interval(start_us=0, end_us=1_000_000), area=ProtectedArea(x=.3, y=.7, width=.4, height=.2))
+    ends = [{text: max(end for *_, end, _, word in dialogue(render_ass(big_track(entries, 4_000_000), 1080, 1920, exclusions=areas)) if word == text)
+             for text in ("YOU", "ON")} for areas in ((), (face,))]
+    assert ends[0]["ON"] == ends[1]["ON"] and ends[1]["YOU"] < ends[0]["YOU"]
 
 
 @pytest.mark.parametrize("text", ["Go", "The worst behavior award", "Supercalifragilisticexpialidocious okay",

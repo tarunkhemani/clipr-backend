@@ -188,7 +188,7 @@ class PlaybackService:
             images = [aid for aid in source_ids(sequence) if self.repository.get_asset(aid).metadata.kind == "image"]
             from app.storage.framing_service import captured_render_options
             from app.media.framing_regions import project_sequence_regions
-            from app.domain.captions import TimedCaptionArea
+            from app.media.framing import reserved_panels
             options = captured_render_options(self.repository, sequence)
             videos = {item.asset_id: probe_media(self.assets.resolve(item.asset_id)[1]).video
                       for item in sequence.items if item.protected_regions}
@@ -197,8 +197,7 @@ class PlaybackService:
             exclusions = project_sequence_regions(sequence, picture_spec(spec, sequence.arcade_loop), videos,
                                                   captions, source_fps=clock.source_fps) if captions else []
             if captions:
-                exclusions.extend(TimedCaptionArea(timeline=item.timeline, area=panel.destination)
-                                  for item in sequence.items for panel in item.panels)
+                exclusions.extend(reserved_panels(sequence.items))
             recipe = RenderRecipe(job_id=job.id, project_id=job.project_id, revision=job.revision,
                 output_asset_id=asset_id, sequence=sequence, spec=spec, captions=captions, caption_exclusions=exclusions, **options,
                 clip_rate=rates.clip_rate, gameplay_rate=rates.gameplay_rate,

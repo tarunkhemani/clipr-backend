@@ -1,29 +1,33 @@
 """Plan one portrait crop for each camera shot of a clip.
 
 One decode of the clip gives small pictures of every frame, for finding cuts, and five pictures a second
-for finding faces.
+for finding faces. When people stand too far apart for one crop, both sides are shown, one above the other.
+Nothing here knows who is talking. Mouth movement was right in 22 of 33 marked turns and DeepSeek in 25, so neither is used.
 """
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from fractions import Fraction
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
 from app.core.observability import log_event
 from app.domain.export import seconds_text
-from app.domain.timeline import CropKeyframe
+from app.domain.timeline import CropKeyframe, FramingPanel, ProtectedArea
+from app.media.ass_captions import render_ass
 from app.media.assets import AssetStore
 from app.media.clear_faces import find_faces
 from app.media.errors import MediaError
 from app.media.export import _video_clock, media_origin, source_spec
-from app.media.framing import framing_filters, framing_geometry
+from app.media.framing import fills_picture, framing_filters, framing_geometry, panel_geometry
+from app.media.framing_regions import project_sequence_regions
 from app.media.probe import binary, probe_media
 from app.media.process import run_process
 from app.media.shot_detection import FEATURE_SIZE, Picture, distance, scan_pictures
-from app.media.shot_framing import MAX_KEYS, full_height_width
+from app.media.shot_framing import MAX_KEYS, display_pixels, full_height_width
 from app.storage.resource_service import capacity, check_execution
 
 FACE_RATE = 5  # Pictures a second.
@@ -39,6 +43,15 @@ MARGIN = .3  # Room beside a face, as part of its width.
 CHANGE_COST = 1.6 * FACE_RATE  # Seconds of a full-size face that a change of person has to win.
 EASE_US = 400_000  # A move takes twice this long.
 DECODE_TIMEOUT = 600
+PHOTO, CLOSE_PHOTO = .993, .999  # How well a photo on a slide matches itself a second later. Close up, a still person reaches .998.
+PATCH_SIDE = 80  # Faces are compared at up to this height.
+HALVES = [ProtectedArea(x=0, y=y, width=1, height=.5) for y in (0, .5)]
+MOST_IN_HALVES = 4  # Two on each side. A round table does not fit in two halves.
+NOTICED = .2  # Halves have to show everybody whose face is at least this large, compared with the largest.
+STAYS = .8  # The part of a shot for which somebody has to be there to get a half.
+FACES_IN_HALF = 3.  # The height of a half, in faces, when there is room for it.
+MOST_FACES_IN_HALF = 5.  # Smaller faces are no better than in one crop.
+EYE_LINES = .42, .54  # Where faces sit in the upper and the lower half. The lower one leaves room for captions.
 
 
 def fail(code, message):
@@ -51,6 +64,7 @@ class Shot:
     end_us: int
     samples: list = field(default_factory=list)  # (time_us, [(left, top, right, bottom, confidence), ...])
     joined: bool = False
+    patches: list = field(default_factory=list)  # For each sample, one small picture of each face.
 
 
 def overlap(a, b):
@@ -137,8 +151,44 @@ def cut_times(path, times, spec):
     return result
 
 
+def face_patch(gray, face):
+    """A small picture of a face with some room around it, where the face is in it, and how much it was shrunk."""
+    height, width = gray.shape
+    x0, y0, x1, y1 = face[0] * width, face[1] * height, face[2] * width, face[3] * height
+    aside, above = (x1 - x0) / 4, (y1 - y0) / 4
+    shrink = 1
+    while (y1 - y0) / shrink > PATCH_SIDE:
+        shrink *= 2
+    # Start on a fixed grid, or the same photo would look different after shrinking.
+    left, top = (max(0, round(value)) // shrink * shrink for value in (x0 - aside, y0 - above))
+    patch = gray[top:max(0, round(y1 + above)), left:max(0, round(x1 + aside))]
+    patch = patch[:len(patch) // shrink * shrink, :patch.shape[1] // shrink * shrink]
+    if patch.size and shrink > 1:
+        patch = cv2.resize(patch, None, fx=1 / shrink, fy=1 / shrink, interpolation=cv2.INTER_AREA)
+    inner = [max(0, round(value / shrink)) for value in (x0 - left, y0 - top, x1 - left, y1 - top)]
+    return patch.copy(), inner, shrink
+
+
+def same_picture(old, new):
+    """How well a face matches the picture around it a second later, wherever the camera or the person moved it."""
+    (before, (x0, y0, x1, y1), shrink), (after, _, other) = old, new
+    face = before[y0:y1, x0:x1]
+    if shrink != other or min(face.shape) < 8 or face.shape[0] > after.shape[0] or face.shape[1] > after.shape[1] or face.std() < 3:
+        return None
+    return float(cv2.matchTemplate(after, face, cv2.TM_CCOEFF_NORMED).max())
+
+
+def is_photo(person, patches):
+    """A face on a slide stays the same picture. A living person moves, however little."""
+    pairs = [(patches[index][which], patches[index + FACE_RATE][person.which[index + FACE_RATE]])
+             for index, which in person.which.items() if index + FACE_RATE in person.which]
+    matches = [match for old, new in pairs if (match := same_picture(old, new)) is not None]
+    tall = np.median([box[3] - box[1] for box in person.boxes.values()])
+    return len(matches) >= FACE_RATE and float(np.percentile(matches, 25)) >= (CLOSE_PHOTO if tall >= CLOSE_FACE else PHOTO)
+
+
 def face_samples(path, duration_us):
-    """Yield (time_us, faces) for five pictures a second."""
+    """Yield (time_us, faces, small pictures of the faces) five times a second."""
     capture = cv2.VideoCapture(path, cv2.CAP_FFMPEG)
     try:
         index = 0
@@ -147,7 +197,8 @@ def face_samples(path, duration_us):
             exists, image = capture.read()
             if not exists:
                 break
-            yield time_us, look(image)
+            faces, gray = look(image), cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            yield time_us, faces, [face_patch(gray, face) for face in faces]
             index += 1
     finally:
         capture.release()
@@ -160,8 +211,10 @@ def watch(source_path, media, start_us, spec):
         starts = [0, *cut_times(small, read_times(stamps), spec)]
         shots = [Shot(start, end) for start, end in zip(starts, [*starts[1:], spec.duration_us])]
         with capacity("render"):
-            for time_us, found in face_samples(faces, spec.duration_us):
-                shots[bisect_right(starts, time_us) - 1].samples.append((time_us, found))
+            for time_us, found, patches in face_samples(faces, spec.duration_us):
+                shot = shots[bisect_right(starts, time_us) - 1]
+                shot.samples.append((time_us, found))
+                shot.patches.append(patches)
     return shots
 
 
@@ -170,6 +223,7 @@ class Person:
     """One face followed through a shot. `boxes` maps a sample's index to its (left, top, right, bottom)."""
     boxes: dict = field(default_factory=dict)
     confidences: list = field(default_factory=list)
+    which: dict = field(default_factory=dict)  # The number of the face in each sample.
 
 
 def link_faces(samples):
@@ -195,10 +249,11 @@ def link_faces(samples):
                 used.add(number)
                 taken.add(which)
                 people[number].boxes[index] = faces[which][:4]
+                people[number].which[index] = which
                 people[number].confidences.append(faces[which][4])
         for which, face in enumerate(faces):
             if which not in taken:
-                people.append(Person({index: face[:4]}, [face[4]]))
+                people.append(Person({index: face[:4]}, [face[4]], {index: which}))
     return people
 
 
@@ -388,14 +443,29 @@ def thin(times, path, tolerance):
     return sorted(keep)
 
 
-def plan_shot(shot, aperture):
+def steady_people(shot):
+    return [person for person in link_faces(shot.samples) if reliable(person, len(shot.samples))]
+
+
+def living(shot, people):
+    return [person for person in people if not is_photo(person, shot.patches)]
+
+
+def places(shot, people):
+    """Where people are at each sample of a shot, and the sizes of their faces."""
+    count = len(shot.samples)
+    if not people:
+        return np.empty((0, count, 4)), np.empty(0)
+    boxes = np.stack([fill_gaps(person, count) for person in people])
+    return boxes, np.nanmedian((boxes[:, :, 2] - boxes[:, :, 0]) * (boxes[:, :, 3] - boxes[:, :, 1]), axis=1)
+
+
+def plan_shot(shot, aperture, people):
     """Return the reason, the (time, left edge) keys of one shot's crop and where people are. Times start with the shot."""
     samples = shot.samples
-    people = [person for person in link_faces(samples) if reliable(person, len(samples))]
-    if not people:
-        return "no_steady_face", [(0, (1 - aperture) / 2)], np.empty((0, len(samples), 4))
-    boxes = np.stack([fill_gaps(person, len(samples)) for person in people])
-    sizes = np.nanmedian((boxes[:, :, 2] - boxes[:, :, 0]) * (boxes[:, :, 3] - boxes[:, :, 1]), axis=1)
+    boxes, sizes = places(shot, people)
+    if not len(boxes):
+        return "no_steady_face", [(0, (1 - aperture) / 2)], boxes
     allowed = steady(allowed_positions(boxes, sizes, follow(boxes, sizes, aperture), aperture))
     held = without_needless_moves(hold_still(allowed, aperture), allowed, boxes, sizes, aperture, always=shot.joined)
     keys = smooth_keys(held, [time_us - shot.start_us for time_us, _ in samples], shot.end_us - shot.start_us)
@@ -408,7 +478,7 @@ def join_shortest(shots):
     while len(shots) > MAX_SHOTS:
         index = min(range(len(shots) - 1), key=lambda number: shots[number + 1].end_us - shots[number].start_us)
         first, second = shots[index:index + 2]
-        shots[index:index + 2] = [Shot(first.start_us, second.end_us, first.samples + second.samples, joined=True)]
+        shots[index:index + 2] = [Shot(first.start_us, second.end_us, first.samples + second.samples, True, first.patches + second.patches)]
     return shots
 
 
@@ -425,19 +495,149 @@ def crop_size(geometry, picture):
     return limit, 1.
 
 
-def refit_crops(items, video, picture):
-    """Give each shot's crop the shape of another picture, such as the one above gameplay. The centre stays where it was."""
+def far_apart(boxes, sizes, aperture):
+    """Split the main people of a shot into a left and a right side, or return None when one crop serves them.
+
+    Each side is a list of faces, as the (left, top, right, bottom) that somebody covers during the shot.
+    """
+    count = boxes.shape[1] if len(boxes) else 0
+    if count < FACE_RATE:
+        return None
+    here = ~np.isnan(boxes[:, :, 0])
+    often = here.mean(axis=1) >= 1 / 3
+    main = np.flatnonzero((sizes >= sizes.max() / 2) & often)
+    if not 2 <= len(main) <= MOST_IN_HALVES or here[main].mean(axis=1).min() < STAYS:
+        return None
+    if np.sum((sizes >= NOTICED * sizes.max()) & often) > len(main):
+        return None  # A wide view of a full table says more in one piece.
+    seen = boxes[main][:, here[main].all(axis=0)]
+    if seen.shape[1] < FACE_RATE:
+        return None
+    margin = np.clip(MARGIN * (seen[:, :, 2] - seen[:, :, 0]), .008, .03)
+    if np.mean((seen[:, :, 2] + margin).max(axis=0) - (seen[:, :, 0] - margin).min(axis=0) <= aperture) >= .5:
+        return None
+    faces = []
+    for rows in boxes[main]:
+        # The finder can place a face a little outside the picture.
+        covered = tuple(min(1., max(0., float(np.nanpercentile(rows[:, edge], part)))) for edge, part in enumerate((3, 3, 97, 97)))
+        if covered[2] - covered[0] > 2.5 * np.nanmedian(rows[:, 2] - rows[:, 0]):
+            return None  # Somebody who walks about needs a crop that moves.
+        faces.append(covered)
+    faces.sort(key=lambda face: face[0] + face[2])
+    splits = [number for number in range(1, len(faces)) if max(number, len(faces) - number) <= MOST_IN_HALVES // 2]
+    split = max(splits, key=lambda number: faces[number][0] - max(face[2] for face in faces[:number]))
+    return faces[:split], faces[split:]
+
+
+def part_of(start, length, whole):
+    """Whole pixels as parts of the picture, a hair longer, so that rounding down never loses one of `length`."""
+    start, length = start / whole, min(1., math.nextafter(length / whole, 2))
+    while start + length > 1:
+        start = math.nextafter(start, 0)
+    return start, length
+
+
+def halves(sides, geometry, picture):
+    """Two still crops that fill the picture, the left side above the right one. None when a side does not fit in its half."""
+    width, height, sar = display_pixels(geometry)
+    smallest = float(Fraction(9 * height, 16) / sar)  # The width of a normal crop of the full height.
+    panels = []
+    for number, (side, half, eyes) in enumerate(zip(sides, HALVES, EYE_LINES)):
+        target, _, _ = panel_geometry(picture, half)
+        shape = Fraction(target.width, target.height) / sar
+        left, top, right, bottom = (pick(face[edge] for face in side) for edge, pick in enumerate((min, min, max, max)))
+        wide, tall = max(face[2] - face[0] for face in side), max(face[3] - face[1] for face in side)
+        left, right, top, bottom = (left - wide / 4) * width, (right + wide / 4) * width, (top - tall / 6) * height, (bottom + tall / 6) * height
+        # Nobody from the other side may show up in this half.
+        low = 0 if number == 0 else max(face[2] for face in sides[0]) * width
+        high = width if number == 1 else min(face[0] for face in sides[1]) * width
+        left, right, top, bottom = max(low, left), min(high, right), max(0, top), min(height, bottom)
+        least = max(right - left, float((bottom - top) * shape), .75 * smallest)
+        room = min(high - low, float(height * shape))
+        if least > min(room, float(MOST_FACES_IN_HALF * tall * height * shape)):
+            return None
+        # No closer than a normal crop would be, unless that shows somebody twice.
+        rows = math.floor(min(room, max(least, smallest, float(FACES_IN_HALF * tall * height * shape))) / shape)
+        rows = next((value for value in range(rows, max(0, rows - 40), -1)
+                     if (value * shape).denominator == 1), rows)
+        columns = math.floor(rows * shape)
+        x = min(max((left + right - columns) / 2, low), high - columns)
+        y = min(max((top + bottom) / 2 - eyes * rows, bottom - rows, 0), max(0, top), height - rows)
+        x, y = math.floor(x), math.floor(y)
+        if any(face[0] * width < x or face[1] * height < y or face[2] * width > x + columns or face[3] * height > y + rows for face in side):
+            return None
+        panels.append(FramingPanel(destination=half, crop=ProtectedArea(
+            **dict(zip(("x", "width"), part_of(x, columns, width))), **dict(zip(("y", "height"), part_of(y, rows, height))))))
+    return panels
+
+
+def panel_faces(item):
+    """The faces that the two halves of an item were made for, as a left and a right side, or None."""
+    if not fills_picture(item.panels):
+        return None
+    faces = [(box.x, box.y, box.x + box.width, box.y + box.height) for box in (region.box for region in item.protected_regions if region.role == "face")]
+    middle = [panel.crop.x + panel.crop.width / 2 for panel in item.panels]
+    sides = [], []
+    for face in dict.fromkeys(faces):
+        aside = [abs((face[0] + face[2]) / 2 - place) for place in middle]
+        sides[aside.index(min(aside))].append(face)
+    return sides if all(sides) else None
+
+
+def one_crop(item, sides, width, height):
+    """A single crop for a shot shown in halves: everybody when they fit, or else the side with the larger face."""
+    side = [face for faces in sides for face in faces]
+    if max(face[2] for face in side) - min(face[0] for face in side) + .016 > width:
+        side = max(sides, key=lambda faces: max((face[2] - face[0]) * (face[3] - face[1]) for face in faces))
+    left, right = min(face[0] for face in side), max(face[2] for face in side)
+    return item.model_copy(update={"framing": "manual", "panels": [], "protected_regions": without_faces(item), "crop": [
+        CropKeyframe(time_us=0, x=min(max(0., (left + right - width) / 2), 1 - width), y=(1 - height) / 2, width=width, height=height)]})
+
+
+def without_faces(item):
+    return [region for region in item.protected_regions if (region.role, region.origin) != ("face", "automatic")]
+
+
+def refit_crops(items, video, picture, *, both_sides=True):
+    """Give each shot's crop the shape of another picture, such as the one above gameplay. The centre stays where it was.
+
+    With `both_sides=False`, shots shown in halves get one crop.
+    """
     geometry = framing_geometry(video, picture, "fill")
     narrow = geometry.scaled_width <= picture.width
     width, height = crop_size(geometry, picture)
     result = []
     for item in items:
-        if item.framing == "manual" and item.crop:
-            keys = [] if narrow else [key.model_copy(update={"x": min(max(0., key.x + (key.width - width) / 2), 1 - width),
-                                                             "y": (1 - height) / 2, "width": width, "height": height}) for key in item.crop]
-            item = item.model_copy(update={"framing": "fill" if narrow else "manual", "crop": keys})
+        sides = panel_faces(item)
+        if narrow and (sides or item.framing == "manual" and item.crop):
+            item = item.model_copy(update={"framing": "fill", "crop": [], **({"panels": [], "protected_regions": without_faces(item)} if sides else {})})
+        elif sides:
+            apart = max(face[2] for side in sides for face in side) - min(face[0] for side in sides for face in side) + .016 > width
+            panels = halves(sides, geometry, picture) if both_sides and apart else None
+            item = item.model_copy(update={"panels": panels}) if panels else one_crop(item, sides, width, height)
+        elif item.framing == "manual" and item.crop:
+            item = item.model_copy(update={"crop": [
+                key.model_copy(update={"x": min(max(0., key.x + (key.width - width) / 2), 1 - width),
+                                       "y": (1 - height) / 2, "width": width, "height": height}) for key in item.crop]})
         result.append(item)
     return result
+
+
+def crowded_halves(items, captions, video, picture, canvas_height):
+    """The positions of shots shown in halves where the captions find no place clear of the faces."""
+    areas, crowded = [], []
+    for number, item in enumerate(items):
+        if captions is None or not panel_faces(item):
+            continue
+        found = project_sequence_regions(SimpleNamespace(items=[item]), picture, {item.asset_id: video}, captions)
+        try:
+            render_ass(captions, picture.width, canvas_height, layout_height=picture.height, exclusions=[*areas, *found])
+            areas += found
+        except MediaError as error:
+            if error.code != "caption_safe_area_unavailable":
+                raise
+            crowded.append(number)
+    return crowded
 
 
 def large_faces(plans, picture, width, height):
@@ -458,11 +658,13 @@ def large_faces(plans, picture, width, height):
     return found
 
 
-def plan_clip_framing(source_path, start_us, picture, *, metadata=None):
+def plan_clip_framing(source_path, start_us, picture, *, metadata=None, both_sides=True):
     """Plan the crop of every shot in a clip. `picture` is the export's picture, without any gameplay panel.
 
     Returns the layouts for the per-shot renderer and the large faces for placing captions, or None when the
-    source is too narrow to need a crop or the clip could not be examined.
+    source is too narrow to need a crop or the clip could not be examined. A layout with two halves also holds
+    the single crop to use `instead`. `both_sides=False` plans a job from session 9: always one crop, and photos
+    count as people.
     """
     media = metadata or probe_media(source_path, required=("video",))
     try:
@@ -476,10 +678,24 @@ def plan_clip_framing(source_path, start_us, picture, *, metadata=None):
             raise
         log_event("clip_framing_failed", code=error.code, outcome="failed")
         return None
-    plans = [(shot, plan_shot(shot, width)) for shot in shots]
-    log_event("clip_framing_planned", shot_count=len(plans), moving_count=sum(len(keys) > 1 for _, (_, keys, _) in plans),
-              no_face_count=sum(reason == "no_steady_face" for _, (reason, _, _) in plans))
-    layouts = [{"source": {"start_us": start_us + shot.start_us, "end_us": start_us + shot.end_us}, "framing": "manual", "reason": reason,
-                "crop": [CropKeyframe(time_us=time_us, x=min(max(0., x), 1 - width), y=(1 - height) / 2, width=width, height=height).model_dump()
-                         for time_us, x in keys]} for shot, (reason, keys, _) in plans]
+    layouts, plans, reasons = [], [], []
+    for shot in shots:
+        people = steady_people(shot)
+        alive = living(shot, people) if both_sides else []
+        plan = reason, keys, _ = plan_shot(shot, width, alive or people)  # A photo counts when nobody else is there.
+        layout = {"source": {"start_us": start_us + shot.start_us, "end_us": start_us + shot.end_us},
+                  "framing": "manual", "reason": reason, "crop": [
+                      CropKeyframe(time_us=time_us, x=min(max(0., x), 1 - width), y=(1 - height) / 2, width=width, height=height).model_dump()
+                      for time_us, x in keys]}
+        sides = far_apart(*places(shot, alive), width) if alive and not shot.joined else None
+        if panels := halves(sides, geometry, picture) if sides else None:
+            faces = [ProtectedArea(x=x0, y=y0, width=x1 - x0, height=y1 - y0).model_dump() for side in sides for x0, y0, x1, y1 in side]
+            layout = {"source": layout["source"], "framing": "panels", "reason": "both_sides", "crop": [],
+                      "panels": [panel.model_dump() for panel in panels], "faces": faces, "instead": layout}
+        else:
+            plans.append((shot, plan))
+        layouts.append(layout)
+        reasons.append(layout["reason"])
+    log_event("clip_framing_planned", shot_count=len(shots), moving_count=reasons.count("moving_faces"),
+              no_face_count=reasons.count("no_steady_face"), both_sides_count=reasons.count("both_sides"))
     return layouts, large_faces(plans, picture, width, height)

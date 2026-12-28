@@ -240,7 +240,7 @@ class ClipReviewService:
                                                  output_asset_id=output_id, interval=interval, **changes), context)
 
     def _edit(self, job_id, request, context):
-        from app.storage.framing_service import FramingService, has_shot_crops, shaped_shots, validate_clip_layout
+        from app.storage.framing_service import FramingService, halves_clear_of_captions, has_shot_crops, shaped_shots, validate_clip_layout
 
         workspace, current, analysis, recipe, original_loop = context
         source, asset = request.interval, workspace.source_asset
@@ -344,6 +344,8 @@ class ClipReviewService:
               and all(item.framing == "fit" for item in sequence.items)):
             captions = reflow_fit_captions(captions, video, picture_spec(spec, base.arcade_loop), picture, canvas_height=spec.height)
             sequence = sequence.model_copy(update={"caption_style": captions.style})
+        if not kept and not request.manual_framing:
+            sequence = halves_clear_of_captions(sequence, spec, video, captions)
         validate_clip_layout(sequence, spec, video, captions)
         needed = {asset.id}
         if sequence.captured_clip:

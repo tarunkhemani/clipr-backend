@@ -33,7 +33,8 @@ COVERED_PHRASES_VERSION = "covered-phrases-v1"
 FAN_VIEWER_VERSION = "fan-viewer-v1"
 WEB_NOTES_VERSION = "web-notes-v1"
 MOMENT_LOOK_VERSION = "moment-look-v1"
-SHOT_CROP_VERSION = "shot-crop-v1"
+EARLIER_SHOT_CROP_VERSION = "shot-crop-v1"  # One crop for each shot, and photos count as people.
+SHOT_CROP_VERSION = "shot-crop-v2"
 STYLE_DISCOVERY_VERSION_FIELDS = (
     "dialogue_boundaries", "clip_selector", "clip_scan", "clip_prompt", "clip_response", "clip_phrase_review",
 )
@@ -47,6 +48,11 @@ def style_discovery_versions(versions):
 def planned_caption_look(plan):
     """Jobs submitted before the big captions keep the classic look, including in later edits."""
     return BIG_LOOK if plan and ("caption_look" in plan.versions or "caption_look" in plan.parameters) else CLASSIC_LOOK
+
+
+def planned_shot_crop(plan):
+    """How a job's shots were cropped, or None for jobs with one crop for the whole clip."""
+    return plan.versions.get("clip_shot_crop") if plan else None
 
 
 def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_evidence=True, source_scan=None,
@@ -84,7 +90,8 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
         if fill_frame:
             result["clip_framing"] = "portrait-fill-v1"
             if settings.clip_shot_crop if shot_crop is None else shot_crop:
-                result["clip_shot_crop"] = SHOT_CROP_VERSION
+                # A submitted job names its own version.
+                result["clip_shot_crop"] = shot_crop if isinstance(shot_crop, str) else SHOT_CROP_VERSION
         if fit_caption_band:
             result["fit_caption_band"] = "fit-caption-band-v1"
         if big_captions:

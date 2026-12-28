@@ -135,18 +135,26 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                     else:
                         track = fit_clip_phrases(track, canvas.width, canvas.height)
                 if shot_crop and framing_options.get("framing") == "auto_fill":
+                    from app.domain.base import new_id
                     from app.domain.export import ExportSpec
                     from app.media.big_captions import clear_of_faces
                     from app.media.captions import seconds_us
-                    from app.media.clip_framing import plan_clip_framing
+                    from app.media.clip_framing import crowded_halves, plan_clip_framing
+                    from app.media.export import layout_item
+                    from app.worker.versions import EARLIER_SHOT_CROP_VERSION
                     start_us, full = seconds_us(start), ExportSpec(duration_us=seconds_us(end) - seconds_us(start))
                     canvas = picture_spec(full, arcade_loop)
-                    planned = plan_clip_framing(video_path, start_us, canvas, metadata=metadata)
+                    planned = plan_clip_framing(video_path, start_us, canvas, metadata=metadata,
+                                                both_sides=shot_crop != EARLIER_SHOT_CROP_VERSION)
                     if planned:
                         layouts_by_shot, faces = planned
                         framing_options = {**({"arcade_loop": arcade_loop} if arcade_loop else {}), "shot_layouts": layouts_by_shot}
                         if track is not None:
                             track = clear_of_faces(track, canvas.width, canvas.height, full.height, faces)
+                            asset_id = new_id()
+                            items = [layout_item(layout, asset_id, start_us) for layout in layouts_by_shot]
+                            for number in crowded_halves(items, track, metadata.video, canvas, full.height):
+                                layouts_by_shot[number] = layouts_by_shot[number]["instead"]
                 if add_captions:
                     extract_clip(video_path, start, end, rendered, vertical=True, captions=track, **framing_options)
                 else:
