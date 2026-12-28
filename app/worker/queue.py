@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
+import sqlite3
 
 import sqlalchemy as sa
 
@@ -638,7 +639,9 @@ class JobQueue:
 
     def _schedule_retry(self, connection, job, stage, details, now, lease_expires_us):
         policy = job.retry_policy or RetryPolicy.configured(self.settings)
-        if not details or not all(automatic(detail) for detail in details) or len(stage.attempts) >= policy.max_attempts:
+        busy = (job.kind == "clip_extraction" and stage.name == "render" and len(details) == 1
+                and details[0].code == "render_database_busy" and details[0].retryable)
+        if not details or len(stage.attempts) >= policy.max_attempts or not (busy or all(map(automatic, details))):
             return False
         execution = self.resources.ensure_job(connection, job, now)
         guidance = max((detail.retry_after_us or 0 for detail in details), default=0)
@@ -657,7 +660,8 @@ class JobQueue:
         job.state, job.updated_at, job.errors = "queued", now, []
         self._save(connection, job)
         self._clear_lease(connection, job.id, "queued")
-        self._event(connection, job.id, "retry_scheduled", "Transient provider failure; retry scheduled. Completed stages and the execution deadline are preserved.",
+        reason = "Database busy" if busy else "Transient provider failure"
+        self._event(connection, job.id, "retry_scheduled", f"{reason}; retry scheduled. Completed stages and the execution deadline are preserved.",
             stage=stage.name, attempt_id=attempt.id, error=details[0])
         if time_us(self.clock()) >= lease_expires_us:
             raise LeaseLost()
@@ -859,6 +863,14 @@ class JobQueue:
 
     def fail(self, claim, error):
         from app.media.errors import public_error
+        original = getattr(error, "orig", error)
+        if (claim.job.kind == "clip_extraction" and claim.stage == "render"
+                and isinstance(original, sqlite3.OperationalError)
+                and getattr(original, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY):
+            limit = (claim.job.retry_policy or RetryPolicy.configured(self.settings)).max_attempts
+            stage = next(s for s in claim.job.stages if s.name == claim.stage)
+            error = MediaError("render_database_busy", "The database was busy while saving render progress.",
+                               stage="render", retryable=len(stage.attempts) < limit)
         detail = ErrorDetail(**public_error(error, claim.stage))
         with self.transaction() as connection:
             job, stage, row = self._active(connection, claim)

@@ -240,6 +240,43 @@ def test_database_failure_diagnostic_uses_sqlite_result_name(repo):
     assert failure_cause(RuntimeError("private details")) == "RuntimeError"
 
 
+def test_busy_clip_render_retries_only_render_and_stops_at_limit(repo):
+    clock = Clock()
+    queue = JobQueue(repo, clock=clock)
+    project = repo.create_project(ProjectCreate(name="Busy render"))
+    request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="busy")
+    job = queue.submit(request, WorkPlan(workflow=request.kind, stages=["selection", "render"]))
+    queue.complete(queue.claim(new_id()), StageOutput(data={"candidates": [1, 2]}))
+    with repo.engine.connect() as blocker, repo.engine.connect() as writer:
+        blocker.exec_driver_sql("BEGIN IMMEDIATE")
+        writer.exec_driver_sql("PRAGMA busy_timeout=1")
+        with pytest.raises(sa.exc.OperationalError) as caught:
+            writer.exec_driver_sql("BEGIN IMMEDIATE")
+    assert failure_cause(caught.value) == "SQLITE_BUSY"
+    for attempt in range(1, 4):
+        claim = queue.claim(new_id())
+        assert claim.stage == "render" and claim.results["selection"].data["candidates"] == [1, 2]
+        job = queue.fail(claim, caught.value)
+        assert len(job.stages[0].attempts) == 1
+        assert job.stages[1].attempts[-1].error.code == "render_database_busy"
+        if attempt < 3:
+            assert job.state == "queued" and job.stages[1].state == "waiting_retry"
+            clock.advance(35)
+    assert job.state == "failed" and not job.errors[0].retryable and queue.claim(new_id()) is None
+
+
+def test_other_sqlite_errors_do_not_trigger_render_retries(repo):
+    queue = JobQueue(repo)
+    project = repo.create_project(ProjectCreate(name="Permanent failure"))
+    request = JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="permanent")
+    queue.submit(request, WorkPlan(workflow=request.kind, stages=["render"]))
+    with repo.engine.connect() as connection, pytest.raises(sa.exc.OperationalError) as caught:
+        connection.exec_driver_sql("SELECT * FROM missing_fixture_table")
+    job = queue.fail(queue.claim(new_id()), caught.value)
+    assert job.state == "failed" and job.errors[0].code == "render_failed"
+    assert not job.errors[0].retryable and queue.claim(new_id()) is None
+
+
 def test_one_global_stage_slot_bounds_different_jobs(repo):
     queue = JobQueue(repo)
     first, second = queued(repo, ("only",)), queued(repo, ("only",))
