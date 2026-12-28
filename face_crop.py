@@ -211,11 +211,19 @@ def portrait_group_center(faces, aperture_width):
     return (left + right) / 2 if right - left <= aperture_width * .6 else None
 
 
+def nearest_face(faces, center):
+    """Of two or three comparable faces too far apart for one crop, stay with the one nearest the last crop."""
+    largest = max((face["size_fraction"] for face in faces), default=0)
+    centers = [face["cx_fraction"] for face in faces if face["size_fraction"] >= largest / 2]
+    return min(centers, key=lambda x: abs(x - center)) if 2 <= len(centers) <= 3 else None
+
+
 def analyze_face_positions(video_path: str, clip_duration: float, source_start_us: int = 0, aperture_width=None,
-                           *, metadata=None, caption_faces=False) -> dict:
+                           *, metadata=None, caption_faces=False, clear_faces=False) -> dict:
     """
     Samples frames every 2s, detects all faces, computes smooth crop positions.
     `caption_faces` also returns where faces are, for placing captions.
+    `clear_faces` also crops around those faces. The Haar cascades can take a fridge or a wheel for a face.
     """
     from app.media.captions import seconds_us
     from app.media.clear_faces import face_boxes
@@ -243,15 +251,24 @@ def analyze_face_positions(video_path: str, clip_duration: float, source_start_u
             if frame_path is None:
                 log_event("face_sample_failed", cause="MediaError", outcome="failed")
                 continue
-            if caption_faces:
+            boxes = None
+            if caption_faces or clear_faces:
                 try:
-                    visible.append((timestamp, face_boxes(frame_path)))
+                    boxes = face_boxes(frame_path)
+                    if caption_faces:
+                        visible.append((timestamp, boxes))
                 except Exception as e:
                     log_event("caption_face_sample_failed", cause=type(e).__name__, outcome="failed")
             try:
-                faces = detect_all_faces(frame_path)
+                if clear_faces:
+                    faces = [{"kind": "face", "cx_fraction": min(1., max(0., (x0 + x1) / 2)),
+                              "size_fraction": (x1 - x0) * (y1 - y0)} for x0, y0, x1, y1 in boxes or ()]
+                else:
+                    faces = detect_all_faces(frame_path)
                 if aperture_width is not None:
                     crop_center = portrait_group_center(faces, aperture_width)
+                    if clear_faces and crop_center is None:
+                        crop_center = nearest_face(faces, detections[-1]["cx_fraction"] if detections else .5)
                 else:
                     crop_center = get_frame_crop_center(faces)
                 if aperture_width is None and faces and (len(faces) != 1 or faces[0].get("kind", "face") != "face"):
@@ -397,7 +414,7 @@ def build_dynamic_crop_expression(detections: list,
 
 
 def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float, duration: float, *,
-                           framing=None, crop=(), spec=None, captions=None, arcade_loop=None) -> str:
+                           framing=None, crop=(), spec=None, captions=None, arcade_loop=None, clear_faces=False) -> str:
     from app.media.arcade_split import picture_spec
     from app.media.errors import MediaError
     from app.media.framing import framing_geometry
@@ -427,7 +444,8 @@ def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float,
             aperture = picture.width / geometry.scaled_width if framing == "auto_fill" else None
             avoid_faces = framing == "auto_fill" and captions is not None and captions.style.look == BIG_LOOK
             face_data = analyze_face_positions(video_path, duration, start_us, aperture, metadata=metadata,
-                                               **({"caption_faces": True} if avoid_faces else {}))
+                                               **({"caption_faces": True} if avoid_faces else {}),
+                                               **({"clear_faces": True} if clear_faces and aperture else {}))
             rate = face_data.get("detection_rate", 0)
             if isinstance(rate, (int, float)) and math.isfinite(rate) and 0.5 <= rate <= 1:
                 if face_data.get("mode") == "dynamic" and face_data.get("detections"):

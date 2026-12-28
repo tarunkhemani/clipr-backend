@@ -33,7 +33,7 @@ def extract_clip(
     end_time:   float,
     output_path: str,
     vertical:   bool = True,
-    *, framing=None, crop=(), captions=None, spec=None, shot_layouts=(), arcade_loop=None,
+    *, framing=None, crop=(), captions=None, spec=None, shot_layouts=(), arcade_loop=None, clear_faces=False,
 ) -> str:
     from face_crop import smart_crop_to_vertical
     metadata = probe_media(video_path, required=("video",))
@@ -60,6 +60,7 @@ def extract_clip(
             captions=captions,
             spec=spec,
             arcade_loop=arcade_loop,
+            **({"clear_faces": True} if clear_faces else {}),
         )
     return render_source(video_path, output_path, spec or ExportSpec(width=1920, height=1080, duration_us=end_us - start_us),
                          source_start_us=start_us, fit="contain", framing=framing, crop=crop, captions=captions)
@@ -108,7 +109,8 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
             if layouts and layouts.get(clip_num):
                 framing_options = {"shot_layouts": layouts[clip_num]}
             elif fill_frame:
-                framing_options = {"framing": "auto_fill"}
+                # Finished jobs keep the crop they were made with, so the better detector follows the newer look.
+                framing_options = {"framing": "auto_fill", **({"clear_faces": True} if caption_look == "big-yellow" else {})}
             elif arcade_loop or clip.get("selection_method") in {"transcript_draft", "model_shortlist", "model_transcript"}:
                 framing_options = {"framing": "fit"}
             if arcade_loop:

@@ -259,6 +259,39 @@ def test_portrait_crop_follows_foreground_faces_across_a_crowd_sample(environmen
     assert tracked["detections"][0]["cx_fraction"] == .2 and tracked["detections"][-1]["cx_fraction"] > .6
 
 
+def test_new_clips_follow_the_clear_face_and_ignore_false_haar_faces(environment, monkeypatch):
+    import face_crop
+    from app.media import clear_faces, frames
+    monkeypatch.setattr(frames, "iter_source_frames",
+                        lambda path, times, **kwargs: ("frame.png" for _ in times))
+    fridge = [{"kind": "face", "cx_fraction": .9, "size_fraction": .01}]
+    monkeypatch.setattr(face_crop, "detect_all_faces", lambda path: fridge)
+    monkeypatch.setattr(clear_faces, "face_boxes", lambda path: [(.41, .33, .43, .36), (.98, .9, 1.01, .92)])
+    assert face_crop.analyze_face_positions("unused.mp4", 8, 0, .32)["median_cx"] == .9
+    found = face_crop.analyze_face_positions("unused.mp4", 8, 0, .32, clear_faces=True)
+    assert found["median_cx"] == pytest.approx(.42) and found["faces"] == []  # Too far apart, so one is followed.
+    crowd = [(x, .3, x + .02, .33) for x in (.1, .3, .5, .7)]
+    monkeypatch.setattr(clear_faces, "face_boxes", lambda path: crowd)
+    assert face_crop.analyze_face_positions("unused.mp4", 8, 0, .32, clear_faces=True)["mode"] == "fit"
+    monkeypatch.setattr(clear_faces, "face_boxes", lambda path: [(.41, .33, .43, .36), (.98, .9, .985, .91)])
+    found = face_crop.analyze_face_positions("unused.mp4", 8, 0, .32, clear_faces=True, caption_faces=True)
+    assert found["mode"] == "static" and found["median_cx"] == pytest.approx(.42) and len(found["faces"][0][1]) == 2
+    monkeypatch.setattr(clear_faces, "face_boxes", lambda path: [])
+    assert face_crop.analyze_face_positions("unused.mp4", 8, 0, .32, clear_faces=True)["mode"] == "fit"
+
+
+@pytest.mark.parametrize("look, expected", [("classic", False), ("big-yellow", True)])
+def test_only_clips_with_the_new_look_use_the_clear_face_detector(environment, media, monkeypatch, look, expected):
+    import clipper
+    import face_crop
+    seen = []
+    monkeypatch.setattr(face_crop, "analyze_face_positions",
+                        lambda *args, **kwargs: seen.append(kwargs.get("clear_faces", False)) or {"mode": "fit"})
+    result, = clipper.process_all_clips(str(media / "coordinates.mp4"), [{"start_time": 0, "end_time": .2}], [],
+        str(environment.directory("clips")), look, add_captions=False, arcade_loop=None, caption_look=look)
+    assert result["status"] == "success" and seen == [expected]
+
+
 def test_explicit_framing_bypasses_face_analysis(environment, media, monkeypatch):
     import face_crop
     def unexpected(*args, **kwargs):
