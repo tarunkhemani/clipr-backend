@@ -16,7 +16,8 @@ from app.domain.export import ExportSpec, seconds_text
 from app.domain.output_transform import NORMAL_RATE, OutputClock, SpeedRate, retime_captions, retime_interval
 from app.domain.timeline import BIG_LOOK, AudioItem, CropKeyframe, FramingRegion, Interval, ProtectedArea, Sequence, SequenceItem
 from app.media.assets import AssetStore
-from app.media.arcade_split import (STOCK_CREDIT, STOCK_ID, accelerated_gameplay, gameplay_start_seconds, picture_spec,
+from app.media.arcade_split import (REEL_FRAMES, STOCK_CREDIT, STOCK_ID, accelerated_gameplay,
+                                  default_gameplay_rate, gameplay_start_seconds, picture_spec,
                                   resolve_loop, source_panel_height)
 from app.media.errors import MediaError
 from app.media.framing import framing_filters, layout_mode, panel_filters, project_protected_area, reserved_panels
@@ -243,7 +244,8 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
             reel_clock = f"setpts=PTS-STARTPTS,fps={_ratio(rate)}:eof_action=pass" if start else f"fps={_ratio(rate)}"
         else:
             reel_args, reel_inputs, reel_filters, label, reel_clock = accelerated_gameplay(
-                loop, input_index, start, spec, gameplay_rate, frame_count=clock.frame_count)
+                loop, input_index, start, spec, gameplay_rate, frame_count=clock.frame_count,
+                reel_frames=REEL_FRAMES.get(sequence.arcade_loop))
             args.extend(reel_args)
             inputs.extend(reel_inputs)
             filters.extend(reel_filters)
@@ -303,7 +305,7 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
                             validation_version=EXPORT_VALIDATOR_VERSION if captures_clip_validation() else None)
         if capture_ass is not None and output_captions is not None:
             capture_ass(subtitle.read_bytes())
-        record_render(output_path, sequence, paths, spec, captions=captions, fit=fit,
+        record_render(output_path, sequence, paths, spec, captions=captions, fit=fit, gameplay_rate=gameplay_rate,
             loop_asset_ids=loop_asset_ids, image_asset_ids=image_asset_ids, crop_x=crop_x, caption_exclusions=caption_exclusions)
         return result
 
@@ -374,4 +376,5 @@ def render_source(video_path, output_path, spec: ExportSpec, *, source_start_us=
     sequence = Sequence(id=new_id(), width=spec.width, height=spec.height, frame_rate=spec.frame_rate,
                         duration_us=spec.duration_us, items=items, audio=audio, arcade_loop=arcade_loop)
     return render_sequence(sequence, paths, output_path, spec=spec, fit=fit, crop_x=crop_x, captions=captions,
+                           gameplay_rate=default_gameplay_rate(arcade_loop),
                            caption_exclusions=exclusions, loop_asset_ids={video_id} if loop else (), cancel=cancel)

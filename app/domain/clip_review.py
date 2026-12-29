@@ -7,6 +7,7 @@ from app.domain.base import Contract, Id, PositiveInt, Text, TimeUs, Versioned
 from app.domain.captions import CaptionTrack
 from app.domain.dialogue import DialogueUnit
 from app.domain.hashing import digest
+from app.domain.drafts import Gameplay
 from app.domain.output_transform import NORMAL_RATE, SpeedRate
 from app.domain.records import Asset
 from app.domain.timeline import CaptionLook, CaptionStyle, ClipReviewDecision, FramingOverride, Interval, Sequence
@@ -60,6 +61,7 @@ class ClipOutput(Versioned):
 
 
 class ClipReview(Versioned):
+    gameplay: Gameplay | None = Field(default=None, exclude_if=lambda value: value is None)
     project_id: Id
     job_id: Id
     job_revision: PositiveInt
@@ -99,6 +101,7 @@ class ClipReviewSave(Versioned):
 
 
 class ClipReviewEdit(Versioned):
+    gameplay: Gameplay | None = Field(default=None, exclude_if=lambda value: value is None)
     revision: PositiveInt
     expected_revision: PositiveInt
     output_asset_id: Id | None = None

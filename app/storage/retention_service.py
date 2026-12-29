@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import os
 import re
 import stat
+import time
 
 import sqlalchemy as sa
 
@@ -305,9 +306,7 @@ class RetentionService:
                 protected.update(members)
         executions = {row["id"]: row for row in connection.execute(sa.select(t.executions)).mappings()}
         paths = list(connection.execute(sa.select(t.execution_paths)).mappings())
-        busy = (connection.execute(sa.select(t.executions.c.id).where(t.executions.c.lease_expires_us > now).limit(1)).first()
-            or connection.execute(sa.select(t.resource_leases.c.id).where(t.resource_leases.c.lease_expires_us > now).limit(1)).first()
-            or connection.execute(sa.select(t.worker_slots.c.name).where(t.worker_slots.c.lease_expires_us > now).limit(1)).first())
+        busy = self._busy(connection, now)
         downloads = set(connection.execute(sa.select(t.download_leases.c.asset_id).where(
             t.download_leases.c.lease_expires_us > now)).scalars())
         publishing = set()
@@ -318,6 +317,11 @@ class RetentionService:
         # output's parents or extend any download deadline.
         return dict(assets=assets, keys=keys, protected=protected, jobs=jobs, due=due,
             executions=executions, paths=paths, busy=bool(busy), downloads=downloads, publishing=publishing)
+
+    @staticmethod
+    def _busy(connection, now):
+        return any(connection.scalar(sa.select(sa.exists().where(table.c.lease_expires_us > now)))
+                   for table in (t.executions, t.resource_leases, t.worker_slots))
 
     def _terminal_at(self, graph, execution_id):
         execution = graph["executions"].get(execution_id)
@@ -592,7 +596,15 @@ class RetentionService:
                 sa.and_(t.retention_objects.c.state == "scheduled", t.retention_objects.c.expires_us <= time_us(self.clock()))))
                 .order_by(t.retention_objects.c.state, t.retention_objects.c.expires_us, t.retention_objects.c.id)
                 .limit(self.settings.retention_batch_size)).scalars().all()
-        for object_id in ready:
+        for index, object_id in enumerate(ready):
+            # Discovery still records deadlines during a render. Avoid repeatedly
+            # taking the SQLite writer to rebuild a graph that forbids all unlinks.
+            # This read can only defer work. prepare/remove still verify under lock.
+            if index:
+                time.sleep(.05)  # Give waiting writers a turn between files.
+            with self.engine.connect() as connection:
+                if self._busy(connection, time_us(self.clock())):
+                    break
             if self.prepare(object_id, owner_id):
                 self.remove(object_id, owner_id)
         return self.status()

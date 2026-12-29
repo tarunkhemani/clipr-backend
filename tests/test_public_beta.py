@@ -19,7 +19,7 @@ from app.beta.visitors import COOKIE
 from app.core.settings import get_settings
 from app.domain.base import new_id
 from app.domain.export import ExportSpec
-from app.media.arcade_split import LEGACY_ID, STOCK_CREDIT, STOCK_ID, gameplay_start_seconds, resolve_loop
+from app.media.arcade_split import GTA_ID, LEGACY_ID, STOCK_ID, SUBWAY_ID, gameplay_start_seconds, resolve_loop
 from app.media.probe import binary, probe_media
 from app.worker.runtime import Worker
 from clipper import extract_clip as production_extract
@@ -86,7 +86,8 @@ def decoded(path, *options, start=0):
 
 
 @pytest.mark.parametrize(("identity", "reference_start", "reference_frames"),
-                         [(LEGACY_ID, 0, 288), (STOCK_ID, 3, 318)], ids=["saved-speedboat-wrap", "gta-section"])
+                         [(LEGACY_ID, 0, 288), (STOCK_ID, 3, 318), (GTA_ID, 3, 318)],
+                         ids=["saved-speedboat-wrap", "saved-gta", "gta-section"])
 def test_gameplay_wraps_on_the_output_clock(repo, long_source, identity, reference_start, reference_frames):
     from app.domain.base import Rational
     from app.media.export import render_source
@@ -118,19 +119,19 @@ def test_explicit_arcade_request_keeps_its_old_replay_identity(repo, monkeypatch
         client.get("/")
         key = new_id()
         with monkeypatch.context() as old_installation:
-            old_installation.setattr("app.media.arcade_split.loop_identity", lambda: LEGACY_ID)
+            old_installation.setattr("app.media.arcade_split.loop_identity", lambda game=None: LEGACY_ID)
             original = submit(client, key, "arcade").json()["id"]
         assert submit(client, key, "arcade").json()["id"] == original
         fresh = submit(client, new_id(), "arcade").json()["id"]
         queue = Worker(repo).queue
         assert queue.plan_for(original).parameters["arcade_loop"] == LEGACY_ID
-        assert queue.plan_for(fresh).parameters["arcade_loop"] == STOCK_ID
+        assert queue.plan_for(fresh).parameters["arcade_loop"] == GTA_ID
 
 
 def test_clip_only_submission_and_replay_do_not_require_the_gameplay_file(repo, monkeypatch):
     import main
     monkeypatch.setattr(main, "settings", get_settings())
-    monkeypatch.setattr("app.media.arcade_split.loop_identity", lambda: pytest.fail("Clip only must not load stock footage"))
+    monkeypatch.setattr("app.media.arcade_split.loop_identity", lambda game=None: pytest.fail("Clip only must not load stock footage"))
     with TestClient(main.app) as client:
         body = {"youtube_url": URL, "include_gameplay": False}
         headers = {"Idempotency-Key": "clip-only"}
@@ -176,9 +177,9 @@ def test_gameplay_through_worker_and_private_downloads(repo, public_worker_input
             gameplay = layout != "simple"
             assert status["layout"] == ("arcade" if gameplay else "simple") and len(status["clips"]) == 1
             assert status["clips"][0]["include_gameplay"] is gameplay
-            assert worker.queue.plan_for(job_id).parameters["arcade_loop"] == (STOCK_ID if gameplay else None)
+            assert worker.queue.plan_for(job_id).parameters["arcade_loop"] == (GTA_ID if gameplay else None)
             cut = worker.queue.results(job_id)["selection"].data["candidates"][0]
-            stock_start = gameplay_start_seconds(STOCK_ID, cut["start_us"], cut["end_us"] - cut["start_us"])
+            stock_start = gameplay_start_seconds(GTA_ID, cut["start_us"], cut["end_us"] - cut["start_us"])
             url = status["clips"][0]["url"]
             inline = client.get(url, headers={"range": "bytes=0-127"})
             assert inline.status_code == 206 and len(inline.content) == 128
@@ -189,7 +190,7 @@ def test_gameplay_through_worker_and_private_downloads(repo, public_worker_input
             path.write_bytes(download.content)
             tags = subprocess.check_output([binary("ffprobe"), "-v", "error", "-show_entries",
                                             "format_tags=comment", "-of", "json", str(path)])
-            assert json.loads(tags)["format"].get("tags", {}).get("comment") == (STOCK_CREDIT if gameplay else None)
+            assert json.loads(tags)["format"].get("tags", {}).get("comment") is None
             media = probe_media(path)
             assert (media.video.width, media.video.height, media.audio.codec) == (1080, 1920, "aac")
             audio[layout] = decoded(path, "-map", "0:a:0", "-f", "s16le")
@@ -211,7 +212,7 @@ def test_gameplay_through_worker_and_private_downloads(repo, public_worker_input
                 assert decoded(alternate, "-map", "0:a:0", "-f", "s16le") == audio[layout]
                 edited_tags = subprocess.check_output([binary("ffprobe"), "-v", "error", "-show_entries",
                     "format_tags=comment", "-of", "json", str(alternate)])
-                assert json.loads(edited_tags)["format"].get("tags", {}).get("comment") == (None if gameplay else STOCK_CREDIT)
+                assert json.loads(edited_tags)["format"].get("tags", {}).get("comment") is None
                 restored = client.post(url + "/layout", headers=HEADERS, json={"include_gameplay": gameplay,
                     "expected_revision": ready["revision"]}).json()
                 assert restored["clips"][0]["url"] == url and client.get(url).content == download.content
@@ -232,7 +233,7 @@ def test_gameplay_through_worker_and_private_downloads(repo, public_worker_input
                        "-frames:v", "12", "-pix_fmt", "gray", "-f", "rawvideo")
 
     crop = lower_panel("arcade.mp4")
-    ref = decoded(resolve_loop(STOCK_ID), "-vf", "scale=108:76", "-frames:v", "12", "-pix_fmt", "gray",
+    ref = decoded(resolve_loop(GTA_ID), "-vf", "scale=108:76", "-frames:v", "12", "-pix_fmt", "gray",
                   "-f", "rawvideo", start=stock_start)
     difference = np.abs(np.frombuffer(crop, np.uint8).astype(float) - np.frombuffer(ref, np.uint8))
     assert len(crop) == 108 * 76 * 12 and difference.mean() < 4
@@ -348,3 +349,48 @@ def test_workspace_layout_browser(repo, public_worker_inputs, monkeypatch, tmp_p
     import main
     monkeypatch.setattr(main, "settings", get_settings())
     run_phone_browser(repo, main.app, "check-gameplay-choice.mjs", tmp_path)
+
+
+def test_subway_queue_render_and_edit(repo, public_worker_inputs, tmp_path):
+    from app.domain.clip_review import ClipOutputOptions, ClipReviewEdit
+    from app.storage.clip_output_service import ClipOutputService
+    from app.storage.clip_review_service import ClipReviewService
+    from app.storage.playback_service import PlaybackService
+
+    with TestClient(create_app(get_settings()), base_url=ORIGIN) as client:
+        client.get("/")
+        body = dict(youtube_url=URL, submission_id=new_id(), include_gameplay=True, gameplay="subway",
+                    min_duration_seconds=2, max_duration_seconds=8, max_clips=1)
+        assert client.post("/api/clips", headers=HEADERS, json={**body, "gameplay": "other"}).status_code == 422
+        job_id = client.post("/api/clips", headers=HEADERS, json=body).json()["id"]
+        assert client.post("/api/clips", headers=HEADERS, json={**body, "gameplay": "gta"}).status_code == 409
+        worker = Worker(repo)
+        assert worker.queue.plan_for(job_id).parameters["arcade_loop"] == SUBWAY_ID
+        job = finish(worker, job_id)
+        assert job.state == "completed", job.errors
+        output, = next(s.artifact_ids for s in job.stages if s.name == "render")
+        recipe = PlaybackService(repo)._recipe(job, output)
+        assert recipe.gameplay_rate == "3/2" and recipe.sequence.arcade_loop == SUBWAY_ID
+        service = ClipOutputService(client.app.state.jobs)
+        original = service.read(job, output)
+        assert original.gameplay_rate == "3/2"
+        url = client.get("/api/clips/" + job_id).json()["clips"][0]["url"]
+        path = tmp_path / "subway.mp4"
+        path.write_bytes(client.get(url + "?download=true").content)
+        assert probe_media(path).audio
+        start = gameplay_start_seconds(SUBWAY_ID, recipe.sequence.items[0].source.start_us, recipe.spec.duration_us)
+        raw = ("-an", "-pix_fmt", "gray", "-f", "rawvideo")
+        panel = decoded(path, "-vf", "crop=1080:768:0:1152,scale=108:76", "-frames:v", "30", *raw)
+        ref = decoded(resolve_loop(SUBWAY_ID), "-vf", "scale=108:76", "-frames:v", "45", *raw, start=start)
+        frames = np.frombuffer(panel, np.uint8).reshape(30, -1).astype(float)
+        source = np.frombuffer(ref, np.uint8).reshape(45, -1)
+        assert np.abs(frames - source[np.arange(30) * 3 // 2]).mean() < 4
+        assert np.abs(frames - source[:30]).mean() > 6
+        normal = service.change(job, output, ClipOutputOptions(expected_revision=original.current_revision, gameplay_rate="1/1"))
+        assert normal.state == "queued"
+        restored = service.change(job, output, ClipOutputOptions(expected_revision=normal.current_revision, gameplay_rate="3/2"))
+        assert restored.state == "ready" and restored.media_asset_id == output
+        changed = ClipReviewService(repo).edit(job.id, ClipReviewEdit(revision=job.revision,
+            expected_revision=restored.current_revision, output_asset_id=output, gameplay="gta",
+            interval=recipe.sequence.items[0].source))
+        assert changed.sequence.arcade_loop == GTA_ID and changed.gameplay_rate == "1/1"

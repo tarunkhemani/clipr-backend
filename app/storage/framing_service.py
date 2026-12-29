@@ -14,6 +14,7 @@ from app.domain.clip_review import clip_picture_and_sound_hash
 from app.domain.framing import FramingSave, FramingSubject, FramingWorkspace
 from app.domain.hashing import digest
 from app.domain.playback import RenderRecipe
+from app.domain.output_transform import OutputRates
 from app.domain.export import ExportSpec
 from app.domain.timeline import (CapturedClip, CropKeyframe, FramingRegion, FramingSaveReceipt,
                                  Interval, ProtectedArea, Sequence, SequenceItem, Transcript, Word)
@@ -342,7 +343,9 @@ class FramingService:
                 captions, _ = track_from_sequence(sequence, snapshot.transcripts)
                 video = probe_media(self.assets.resolve(asset.id)[1], required=("video",)).video
                 validate_clip_layout(sequence, spec, video, captions)
-                saved_revision = self.repository.save(job.project_id, current.revision, snapshot, connection=connection).revision
+                initial_rates = None if existing else (sequence.id, OutputRates(recipe.clip_rate, recipe.gameplay_rate))
+                saved_revision = self.repository.save(job.project_id, current.revision, snapshot,
+                    output_rates_change=initial_rates, connection=connection).revision
         return self._workspace(data, saved_revision)
 
 

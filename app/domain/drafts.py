@@ -9,6 +9,7 @@ from app.domain.publishing import InstagramConsent, OriginalIdentity, Publishing
 from app.domain.records import Project
 
 Voice = Literal["christopher", "guy", "ryan", "jenny", "aria", "sonia"]
+Gameplay = Literal["gta", "subway"]
 ClipStyle = Literal["best", "funny", "motivational", "interesting", "debate", "story", "custom"]
 
 MAX_CLIP_SECONDS = 88
@@ -22,6 +23,7 @@ def unset(value):
 
 
 class ClipPreferences(Contract):
+    gameplay: Gameplay | None = Field(default=None, exclude_if=unset)
     include_gameplay: bool | None = Field(default=None, strict=True, exclude_if=unset)
     include_captions: bool | None = Field(default=None, strict=True, exclude_if=unset)
     clip_style: ClipStyle | None = Field(default=None, exclude_if=unset)

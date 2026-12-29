@@ -7,7 +7,10 @@ from pathlib import Path
 from app.media.errors import MediaError
 
 FOOTAGE = Path(__file__).with_name("arcade")
-LOOP = FOOTAGE / "gta-mega-ramp.mp4"
+LOOP = FOOTAGE / "gta-mega-ramp.mp4"  # Only for existing saved renders.
+GTA_ID = "youtube-74voi0vlxHE-v1:dd09b18b40c2627bdc51bf25f1e26b38f8f14836bb31c273d282c4ad1f1c9c8e"
+SUBWAY_ID = "youtube-i0M4ARe9v0Y-v1:9b5559a827e0ab08a5d8cf64ade78f8c438d00d8fb95d47ecba7e8027d1d166f"
+GAMES = {"gta": GTA_ID, "subway": SUBWAY_ID}
 STOCK_ID = "youtube-ZUtPoZeoQ1Y-v1:551fd4ab965f9779b8a239d9125508063ab4a37c8d9703246af445ebd1ef2066"
 REEL_FPS = 30
 STOCK_FRAMES = 13_670  # Starting 0.75 s into the original capture.
@@ -23,8 +26,20 @@ def _checksum(path, file_signature):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def default_gameplay_rate(identity):
+    return "3/2" if identity == SUBWAY_ID else "1/1"
+
+
+def gameplay_choice(identity):
+    return next((game for game, reel in GAMES.items() if reel == identity), None)
+
+
 def resolve_loop(identity):
-    if identity == STOCK_ID:
+    if identity == GTA_ID:
+        path = FOOTAGE / "gta.mp4"
+    elif identity == SUBWAY_ID:
+        path = FOOTAGE / "subway.mp4"
+    elif identity == STOCK_ID:
         path = LOOP
     elif identity.startswith("tidal-run-v1:"):
         path = FOOTAGE / "tidal-run.mp4"
@@ -40,20 +55,25 @@ def resolve_loop(identity):
     return path
 
 
-def loop_identity():
-    resolve_loop(STOCK_ID)
-    return STOCK_ID
+def loop_identity(game=None):
+    identity = GAMES[game or "gta"]
+    resolve_loop(identity)
+    return identity
+
+
+REEL_FRAMES = {STOCK_ID: STOCK_FRAMES, GTA_ID: 4050, SUBWAY_ID: 9330}
 
 
 def gameplay_start_seconds(identity, source_start_us, duration_us):
-    if identity != STOCK_ID:
+    frames = REEL_FRAMES.get(identity)
+    if not frames:
         return 0
     # Pick a repeatable section that fits. Cuts longer than the reel loop from its start.
-    latest_start = max(0, (STOCK_FRAMES * 1_000_000 // REEL_FPS - duration_us) // 1_000_000)
+    latest_start = max(0, (frames * 1_000_000 // REEL_FPS - duration_us) // 1_000_000)
     return (source_start_us // 1_000_000) % (latest_start + 1)
 
 
-def accelerated_gameplay(path, input_index, start, spec, gameplay_rate, *, frame_count=None):
+def accelerated_gameplay(path, input_index, start, spec, gameplay_rate, *, frame_count=None, reel_frames=STOCK_FRAMES):
     """Build a continuous frame clock across the end of the captured reel."""
     speed = Fraction(gameplay_rate)
     output_fps = spec.frame_rate.fraction()
@@ -62,7 +82,7 @@ def accelerated_gameplay(path, input_index, start, spec, gameplay_rate, *, frame
     label = f"[{input_index}:v:0]"
     frame_count = spec.frame_count if frame_count is None else frame_count
     last_frame = start * REEL_FPS + (frame_count - 1) * REEL_FPS * speed // output_fps
-    if start and last_frame >= STOCK_FRAMES:
+    if start and last_frame >= reel_frames:
         # Looping a seeked input would restart at the seek position. Use a
         # second input at the beginning after reading the tail once.
         args += ["-stream_loop", "-1", "-i", path]

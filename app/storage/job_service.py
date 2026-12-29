@@ -267,6 +267,7 @@ class JobService:
         if manual_source_id:
             source = self.repository.get_asset(manual_source_id)
             preferences = ClipPreferences(include_gameplay=parameters.get("include_gameplay"),
+                                          gameplay=parameters.get("gameplay"),
                                           include_captions=parameters.get("include_captions"))
             parameters = {"manual_source": True, "source_asset_id": source.id, **preferences.model_dump()}
             kind, name, stages = "clips", "Uploaded video", ["prepare_source"]
@@ -392,7 +393,8 @@ class JobService:
                 plan_parameters = dict(parameters)
                 if workflow == "clip_extraction" and not style_render_retry:
                     include_gameplay = preferences.include_gameplay is not False
-                    plan_parameters.update(include_gameplay=include_gameplay, arcade_loop=loop_identity() if include_gameplay else None)
+                    plan_parameters.update(include_gameplay=include_gameplay,
+                        arcade_loop=loop_identity(preferences.gameplay) if include_gameplay else None)
                     plan_parameters["include_captions"] = (preferences.include_captions is True if manual_source_id
                                                           else preferences.include_captions is not False)
                     if manual_source_id:

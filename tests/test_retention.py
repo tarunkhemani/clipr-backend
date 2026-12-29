@@ -717,6 +717,20 @@ def test_terminal_owned_files_expire_and_unjournaled_neighbors_remain(repo, cloc
         assert connection.execute(sa.select(t.execution_paths).where(t.execution_paths.c.execution_id == execution_id)).first()
 
 
+def test_busy_sweep_records_expiry_without_repeated_writer_claims(repo, clock, monkeypatch):
+    paths = [terminal_files(repo, clock, directory=False)[1] for _ in range(3)]
+    service = RetentionService(repo, clock=clock)
+    service.sweep()
+    clock.advance(10)
+    with operation(repo, "live-operation", settings=get_settings(), clock=clock):
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "prepare", lambda *_: pytest.fail("took writer during active work"))
+            assert service.sweep().scheduled_objects == 3
+            assert all(path.exists() for path in paths)
+    assert service.sweep().expired_objects == 3
+    assert not any(path.exists() for path in paths)
+
+
 def test_active_synchronous_execution_and_shared_lease_delay_cleanup(repo, clock):
     _, old_path = terminal_files(repo, clock)
     service = RetentionService(repo, clock=clock)

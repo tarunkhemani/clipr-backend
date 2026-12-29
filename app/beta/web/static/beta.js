@@ -160,12 +160,16 @@ el("cancel").onclick = async () => {
     if (currentId === id) openJob(id);
   } catch (error) { report(error); }
 };
+el("create").addEventListener("change", () => {
+  el("game-options").hidden = !el("with-gameplay").checked;
+});
 el("create").onsubmit = async event => {
   event.preventDefault();
   el("form-error").textContent = "";
   const input = { youtube_url: el("url").value.trim(), include_gameplay: el("with-gameplay").checked,
     include_captions: el("with-captions").checked,
     max_clips: Number(el("count").value) };
+  if (input.include_gameplay) input.gameplay = el("create").elements.game.value;
   if (el("min").value) input.min_duration_seconds = Number(el("min").value);
   if (el("max").value) input.max_duration_seconds = Number(el("max").value);
   if (el("audience").value.trim()) input.audience = el("audience").value.trim();

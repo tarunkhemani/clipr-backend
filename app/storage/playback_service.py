@@ -123,7 +123,7 @@ def captured_recipe(repository, job, output_asset_id, records, path):
     return RenderRecipe(job_id=job.id, project_id=job.project_id, revision=job.revision,
         output_asset_id=output_asset_id, sequence=Sequence.model_validate(sequence), spec=captured["spec"],
         captions=captured["captions"], caption_exclusions=captured["caption_exclusions"],
-        fit=captured["fit"], crop_x=captured["crop_x"],
+        fit=captured["fit"], crop_x=captured["crop_x"], gameplay_rate=captured["gameplay_rate"],
         loop_asset_ids=sorted({mapped[i] for i in captured["loop_asset_ids"]}),
         image_asset_ids=sorted({mapped[i] for i in captured["image_asset_ids"]}),
         renderer_version=EXPORT_VERSION, dependency_versions=render_fingerprints())

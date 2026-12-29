@@ -64,12 +64,12 @@ def render_validation(path, version, *, required=None):
         return checked
 
 
-def record_render(path, sequence, paths, spec, *, captions, fit, loop_asset_ids, image_asset_ids, crop_x, caption_exclusions):
+def record_render(path, sequence, paths, spec, *, captions, fit, loop_asset_ids, image_asset_ids, crop_x, caption_exclusions, gameplay_rate="1/1"):
     records = _renders.get()
     if records is not None:
         records.setdefault(path_key(path), {}).update(sequence=sequence.model_copy(deep=True), paths=dict(paths),
             spec=spec.model_copy(deep=True), captions=captions.model_copy(deep=True) if captions else None,
-            fit=fit, loop_asset_ids=list(loop_asset_ids), image_asset_ids=list(image_asset_ids),
+            fit=fit, gameplay_rate=gameplay_rate, loop_asset_ids=list(loop_asset_ids), image_asset_ids=list(image_asset_ids),
             caption_exclusions=[area.model_copy(deep=True) for area in caption_exclusions],
             crop_x=str(crop_x).replace("\\,", ",") if crop_x is not None else None)
 
