@@ -44,6 +44,15 @@ def test_clip_mapping_keeps_ids_and_clips_only_at_edit_boundaries():
         (f"{1:032x}", 0, 10), (f"{2:032x}", 90, 200)]
 
 
+def test_the_occurrence_limit_counts_the_clip_not_the_whole_recording():
+    entries = [word(i, "word", i * 100_000, (i + 1) * 100_000) for i in range(20_001)]
+    track = track_from_entries(entries, 1_000_000, source_start_us=1_999_000_000)
+    assert [w.id for g in track.groups for w in g.words] == [e["id"] for e in entries[19_990:20_000]]
+    with pytest.raises(MediaError) as caught:
+        track_from_entries(entries, 2_000_100_000)
+    assert caught.value.code == "caption_track_too_large"
+
+
 def test_coarse_phrases_never_become_invented_words():
     track = track_from_entries([{"text": "Go, go! Dr. Singh paid $42.", "start": .2, "end": 2.9}], 3_000_000)
     assert len(track.groups) == 1 and not track.groups[0].words

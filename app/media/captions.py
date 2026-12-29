@@ -13,6 +13,7 @@ from app.media.errors import MediaError
 CAPTION_VERSION = "captions-v1"
 # The renderer works in steps of 10 ms, so a cut through a word can leave a piece too short to draw.
 SHORTEST_PIECE_US = 20_000
+MAX_OCCURRENCES = 20_000
 
 
 def seconds_us(value) -> int:
@@ -69,12 +70,10 @@ def track_from_entries(entries: list[dict], duration_us: int, *, style=None,
     style = style or CaptionStyle()
     if type(source_start_us) is not int or source_start_us < 0 or type(duration_us) is not int or duration_us <= 0:
         raise MediaError("invalid_caption_timing", "Caption intervals require positive integer microsecond duration and a nonnegative origin.", stage="captions")
-    if len(entries) > 20_000:
-        raise MediaError("caption_track_too_large", "This caption request exceeds the supported occurrence limit.", stage="captions")
     if not entries or not any(str(e.get("text", e.get("word", ""))).strip() for e in entries):
         raise MediaError("missing_captions", "Caption text and timing are unavailable.", stage="captions")
     groups, words, seen = [], [], set()
-    previous_start = -1
+    previous_start, covered = -1, 0
     try:
         for index, entry in enumerate(entries):
             start = entry["start_us"] if "start_us" in entry else seconds_us(entry["start"])
@@ -94,6 +93,10 @@ def track_from_entries(entries: list[dict], duration_us: int, *, style=None,
             left, right = max(source_start_us, start), min(source_start_us + duration_us, end)
             if left >= right:
                 continue
+            # Callers pass the whole recording's words, so only those inside the clip count.
+            covered += 1
+            if covered > MAX_OCCURRENCES:
+                raise MediaError("caption_track_too_large", "This caption request exceeds the supported occurrence limit.", stage="captions")
             mapped = Interval(start_us=left - source_start_us, end_us=right - source_start_us)
             granularity = entry.get("timing_granularity", "word" if "word" in entry else "segment")
             if granularity not in {"word", "segment"}:

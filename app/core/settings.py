@@ -108,6 +108,11 @@ class Settings:
         return self.style_clips
 
     @property
+    def uses_codex_cli(self) -> bool:
+        """The routes that can search the web and accept pictures."""
+        return self.text_provider == "codex" or (self.text_provider == "agentrouter" and self.agentrouter_transport == "codex")
+
+    @property
     def text_model(self) -> str:
         if self.text_provider == "codex":
             return self.codex_model

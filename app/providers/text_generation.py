@@ -119,16 +119,19 @@ def agentrouter_completion(settings, contents, *, temperature, max_tokens, json_
 def generate_text(contents, *, temperature, max_tokens, json_output=False, settings=None, timeout_seconds=None,
                   web_search=False, images=(), effort=None):
     settings = settings or get_settings()
-    if (web_search or images or effort) and (settings.text_provider != "agentrouter" or settings.agentrouter_transport != "codex"):
+    if (web_search or images or effort) and not settings.uses_codex_cli:
         raise ProviderError("provider_configuration",
-                            "Web search, pictures and a chosen effort are available only through AgentRouter with the Codex CLI.", stage="model")
+                            "Web search, pictures and a chosen effort are available only through the Codex CLI.", stage="model")
     if settings.text_provider == "codex":
         from app.providers.codex_text import codex_completion
 
         def generate_codex(receipt):
             limit = settings.provider_retry_timeout_seconds if timeout_seconds is None else timeout_seconds
             return TextResponse(codex_completion(settings, contents, max_tokens=max_tokens, json_output=json_output,
-                                                 timeout=retry_timeout(limit), receipt=receipt))
+                                                 timeout=retry_timeout(limit), receipt=receipt,
+                                                 **({"web_search": True} if web_search else {}),
+                                                 **({"images": images} if images else {}),
+                                                 **({"effort": effort} if effort else {})))
 
         return request_with_retry(generate_codex, "codex", settings.codex_model, stage="model",
                                   requested_input_units=len(contents), input_unit="characters", timeout_seconds=timeout_seconds)

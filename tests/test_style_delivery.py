@@ -249,8 +249,9 @@ def test_style_model_switch_reselects_saved_source_and_preserves_old_media(repo,
         answer = scripted("agentrouter", model, json["messages"][-1]["content"])
         return reply(completion(answer, {"prompt_tokens": 17, "completion_tokens": 5}))
 
-    def codex_completion(active, contents, *, max_tokens, json_output, timeout, receipt):
+    def codex_completion(active, contents, *, max_tokens, json_output, timeout, receipt, images=(), effort=None):
         assert json_output and active.codex_model == "codex-fixture"
+        assert bool(images) == (kind_of(payload(contents)) == "look")
         receipt.report(input_units=19, output_units=7, unit="tokens")
         return scripted("codex", active.codex_model, contents)
 
@@ -273,7 +274,8 @@ def test_style_model_switch_reselects_saved_source_and_preserves_old_media(repo,
         plan = worker.queue.plan_for(job.id)
         assert (plan.parameters["text_provider"], plan.parameters["text_model"]) == (provider, model)
         calls = [call for call in worker.queue.usage(job.id).calls if call.stage == "selection"]
-        assert len(calls) == 6 and {(call.provider, call.model) for call in calls} == {(provider, model)}
+        # Only the Codex CLI route also shows the model stills of the cuts.
+        assert len(calls) == (7 if provider == "codex" else 6) and {(call.provider, call.model) for call in calls} == {(provider, model)}
         assert all(call.usage is not None for call in calls)
         return worker.queue.results(job.id)["selection"].data
 

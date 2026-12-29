@@ -73,8 +73,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
         whole_transcript = settings.whole_transcript_clips
     if source_scan is None:
         source_scan = not (settings.single_pass_clips or whole_transcript)
-    # Only this route has been seen to search the web and to accept pictures.
-    cli_route = settings.text_provider == "agentrouter" and settings.agentrouter_transport == "codex"
+    cli_route = settings.uses_codex_cli
     style_passages = style_clips and style_scan and passage_shortlist and not whole_transcript
     shot_composition = settings.shot_framing_enabled if shot_composition is None else shot_composition
     result = {"schema": "1", "renderer": EXPORT_VERSION}

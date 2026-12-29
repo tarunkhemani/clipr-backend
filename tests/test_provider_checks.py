@@ -107,21 +107,28 @@ def test_codex_respects_provider_window_and_render_reserve(monkeypatch, override
     assert generate_text("test", temperature=0, max_tokens=8, settings=settings, timeout_seconds=override).text == "ok"
 
 
-@pytest.mark.parametrize("outcome", ["success", "quota", "incomplete"])
-def test_codex_uses_local_login_and_reports_completed_turns(monkeypatch, outcome):
+@pytest.mark.parametrize("outcome,model,effort", [
+    ("success", None, "low"), ("success", "gpt-6.2-sol", "medium"),
+    ("quota", None, "low"), ("incomplete", None, "low"),
+])
+def test_codex_uses_local_login_and_reports_completed_turns(monkeypatch, outcome, model, effort):
     from pathlib import Path
     from app.core.settings import load_settings
     from app.providers.codex_text import codex_completion
     from app.providers.retry import ProviderError
     from app.providers.usage import Receipt
 
-    settings = load_settings({"CLIPR_ENV_FILE": "", "CLIPR_TEXT_PROVIDER": "codex"})
+    config = {"CLIPR_ENV_FILE": "", "CLIPR_TEXT_PROVIDER": "codex"}
+    if model:
+        config["CLIPR_CODEX_MODEL"] = model
+    settings = load_settings(config)
     receipt = Receipt("codex", settings.text_model)
     monkeypatch.setenv("OPENAI_API_KEY", "test-only")
     monkeypatch.setattr("app.providers.codex_text.shutil.which", lambda _: "codex.exe")
 
     def run(args, *, cwd, env, stdin, **kwargs):
-        assert "forced_login_method=chatgpt" in args and args[args.index("--model") + 1] == "gpt-6-luna"
+        assert "forced_login_method=chatgpt" in args and args[args.index("--model") + 1] == (model or "gpt-6-luna")
+        assert f"model_reasoning_effort={effort}" in args
         assert "OPENAI_API_KEY" not in env and "--ephemeral" in args
         assert Path(cwd).is_dir() and not list(Path(cwd).iterdir())
         assert "quoted words" in stdin.read().decode() and "quoted words" not in args

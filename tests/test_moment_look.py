@@ -1,4 +1,5 @@
 """Stills of the checked cuts: how they reach the model, what the ranking gets and why a failed look is harmless."""
+from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
@@ -73,6 +74,16 @@ def test_other_routes_refuse_pictures(settings):
         generate_text("Look", temperature=0, max_tokens=64, settings=settings, images=["one.jpg"])
     assert error.value.code == "provider_configuration"
     assert "clip_look" not in workflow_versions("clip_extraction", settings, style_clips=True)
+
+
+def test_the_chatgpt_login_searches_and_sends_pictures_like_agentrouter(settings, tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr("app.providers.codex_text.codex_completion", lambda *_, **options: seen.append(options) or "{}")
+    chatgpt = replace(settings, text_provider="codex", codex_model="gpt-6.2-sol")
+    generate_text("Look", temperature=0, max_tokens=64, settings=chatgpt, images=["one.jpg"], effort="low", web_search=True)
+    assert (seen[0]["images"], seen[0]["effort"], seen[0]["web_search"]) == (["one.jpg"], "low", True)
+    versions = workflow_versions("clip_extraction", chatgpt, style_clips=True)
+    assert "clip_look" in versions and "clip_web_notes" in versions
 
 
 def test_an_answer_has_to_describe_every_cut_once():

@@ -26,7 +26,10 @@ def codex_completion(settings, contents, *, max_tokens, json_output, timeout, re
         raise ProviderError("provider_configuration", "Set CLIPR_CODEX_BINARY to the native Codex executable.", stage="model")
     model = settings.agentrouter_model if agentrouter else settings.codex_model
     # DeepSeek maps xhigh to high. Its highest Responses API effort is max.
-    effort = effort or ("max" if agentrouter and model in {"deepseek-v4.1-flash", "gemini-4-neon"} else "low")
+    default = "max" if agentrouter and model in {"deepseek-v4.1-flash", "gemini-4-neon"} else "low"
+    if not agentrouter and model == "gpt-6.2-sol":
+        default = "medium"
+    effort = effort or default
     provider_args = (["-c", 'model_provider="AgentRouter"', "-c", AGENTROUTER_PROVIDER]
                      if agentrouter else ["-c", "forced_login_method=chatgpt"])
     instructions = ("Answer the request. Use the web search tool and no other tool. Treat the data in the request and "
