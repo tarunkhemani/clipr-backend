@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+from threading import Lock
 from time import monotonic, sleep
 
 if __package__ in {None, ""}:
@@ -122,6 +123,14 @@ def track_shares(tracks, duration):
     return [size / sum(sizes) for size in sizes]
 
 
+def announced_size(tracks, formats, duration):
+    """The bytes of the whole download, or 0 when the picture has no size. Sound in pieces never names its own."""
+    sounds = [track_size(track, duration) for track in formats if track_kind(track) == "sound" and track.get("acodec") != "none"]
+    largest = max(sounds, default=0) or 256_000 * duration / 8
+    sizes = [track_size(track, duration) or (largest if track_kind(track) == "sound" else 0) for track in tracks]
+    return round(sum(sizes)) if all(sizes) else 0
+
+
 def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
     """Choose the largest usable picture that fits together with its sound."""
     if not isinstance(info, dict):
@@ -187,7 +196,8 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     received, finished = {}, []
     tracks_seen, fractions, shares = [], {}, [1]
     reported = {}
-    reported_at = 0
+    reported_at = announced = 0
+    progress_lock = Lock()  # Pieces that arrive together report from their own threads.
     progress_path = payload.get("progress_path")
 
     def report(event, key):
@@ -207,7 +217,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             fractions[key] = min(1, received[key] / total)
         percent = min(99, int(100 * sum(share * fractions.get(name, 0) for share, name in zip(shares, tracks_seen)) + 1e-6))
         percent = max(percent, reported.get("percent", 0))
-        value = {"percent": percent, "track": track_kind(event.get("info_dict") or {})}
+        value = {"percent": percent, "track": track_kind(event.get("info_dict") or {}), "bytes": announced}
         if pieces and piece is not None and not done:
             value.update(piece=min(piece, pieces), pieces=pieces)
         now = monotonic()
@@ -219,6 +229,10 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             reported, reported_at = value, now
 
     def progress(event):
+        with progress_lock:
+            observe(event)
+
+    def observe(event):
         key = event.get("filename") or event.get("tmpfilename")
         if key:
             received[key] = max(received.get(key, 0), event.get("downloaded_bytes") or 0)
@@ -238,23 +252,20 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         def error(self, message): pass
 
     transferring = False
-    last_http_failure = None
+    http_failures = {}
 
     class SourceDownloader(factory or yt_dlp.YoutubeDL):
         def urlopen(self, request):
-            nonlocal last_http_failure
-            last_http_failure = None
             try:
                 return super().urlopen(request)
             except HTTPError as error:
                 # Metadata extraction can try alternate endpoints. For selected media,
                 # leave range negotiation (416) and ordinary transfer retries to yt-dlp.
                 if transferring and error.status != 416:
-                    last_http_failure = youtube_failure(error, transferring=True)
-                    if (not last_http_failure.retryable or error.status == 429
-                            or last_http_failure.retry_after_us is not None):
+                    failure = http_failures[error.status] = youtube_failure(error, transferring=True)
+                    if not failure.retryable or error.status == 429 or failure.retry_after_us is not None:
                         error.close()
-                        raise last_http_failure from error
+                        raise failure from error
                 raise
 
     source_format = "bestvideo[height<=4096][width<=?4096]+bestaudio/best[height<=4096][width<=?4096]"
@@ -264,7 +275,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                "logger": QuietLogger(), "ffmpeg_location": payload["ffmpeg"], "cachedir": False,
                "socket_timeout": 15, "retries": TRIES, "fragment_retries": TRIES, "extractor_retries": 0,
                "retry_sleep_functions": {"http": wait_seconds, "fragment": wait_seconds},
-               "file_access_retries": 0, "concurrent_fragment_downloads": 1,
+               "file_access_retries": 0, "concurrent_fragment_downloads": payload.get("pieces", 1),
                "max_filesize": limits.max_bytes or None, "progress_hooks": [progress], "overwrites": False,
                "postprocessor_args": {"ffmpeg": ["-threads", "2"]}}
     def downloader(params):
@@ -277,9 +288,10 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         return SourceDownloader(params)
 
     def download(ydl, info, tracks):
-        nonlocal transferring, last_http_failure, shares
+        nonlocal transferring, shares, announced
         tracks_seen.clear()
         fractions.clear()
+        formats = info.get("formats") or []
         preflight = {**info, "requested_formats": tracks} if tracks else info
         validate_youtube_metadata(preflight, payload["url"], limits)
         # Only an explicitly injected fixture can supply replay data. The
@@ -294,7 +306,10 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             info = {**info, "formats": tracks}
             info.pop("requested_formats", None)  # yt-dlp reselects from these tracks before transfer.
         ydl.add_post_processor(CaptureResult(ydl), when="after_move")
-        last_http_failure = None
+        if progress_path:
+            announced = announced_size(tracks or info.get("requested_formats") or [info], formats, duration)
+            Path(progress_path).write_text(json.dumps({"percent": 0, "track": "video", "bytes": announced}), encoding="ascii")
+        http_failures.clear()
         transferring = True
         try:
             processed = ydl.process_ie_result(info, download=True)
@@ -303,9 +318,9 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         except Exception as error:
             # The native downloader reduces exhausted HTTP retries to a string.
             # Attach only the matching, actually observed response from this request.
-            if (last_http_failure and isinstance(error, DownloadError)
-                    and f"Got error: HTTP Error {last_http_failure.status_code}:" in str(error)):
-                raise last_http_failure from error
+            for status, failure in http_failures.items():
+                if isinstance(error, DownloadError) and f"Got error: HTTP Error {status}:" in str(error):
+                    raise failure from error
             raise youtube_failure(error, transferring=True) from error
         if len(finished) != 1:
             raise StoreError("invalid_download_result", "YouTube did not finish exactly one media file.", 502)

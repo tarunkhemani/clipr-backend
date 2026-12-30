@@ -23,6 +23,17 @@ from app.storage.repository import StoreError
 MAX_DOWNLOAD_RESULT_BYTES = 64 * 1024
 SOURCE_METADATA_FIELDS = ("id", "duration", "title", "live_status", "is_live", "channel", "description")
 MAX_DESCRIPTION = 5000  # YouTube's own limit.
+# After YouTube refused something or asked to slow down, videos come one piece at a time for this long.
+CAREFUL_SECONDS = 60 * 60
+_careful_until = float("-inf")
+
+
+def pieces_at_once():
+    return 1 if time.monotonic() < _careful_until else get_settings().youtube_pieces
+
+
+def refused_by_youtube(error):
+    return getattr(error, "status_code", None) in {403, 429} or error.code == "provider_verification_required"
 
 
 def canonical_youtube_url(value):
@@ -55,11 +66,22 @@ def download_with_retry(attempt, youtube_url, *, limits, started):
     def transfer(receipt):
         # A new extraction can select different tracks. Keep failed transfers out
         # of the next attempt's disk budget and keep only a completed file.
-        with attempt.store.attempt() as transfer_attempt:
-            path, info, url = download_into(transfer_attempt, youtube_url, limits=limits, started=started)
-            source = transfer_attempt.owned(path)
-            destination = source.replace(attempt.path(source.suffix.lower()))
-            return destination, info, url
+        global _careful_until
+        while True:
+            pieces = pieces_at_once()
+            try:
+                with attempt.store.attempt() as transfer_attempt:
+                    path, info, url = download_into(transfer_attempt, youtube_url, limits=limits, started=started,
+                                                    **({"pieces": pieces} if pieces > 1 else {}))
+                    source = transfer_attempt.owned(path)
+                    destination = source.replace(attempt.path(source.suffix.lower()))
+                    return destination, info, url
+            except MediaError as error:
+                if pieces == 1 or not refused_by_youtube(error):
+                    raise
+                _careful_until = time.monotonic() + CAREFUL_SECONDS
+                if getattr(error, "status_code", None) != 403:
+                    raise  # "Slow down" keeps its waiting time. The next try fetches one piece at a time.
 
     try:
         return request_with_retry(transfer, "youtube", "source-download", stage="import",
@@ -156,7 +178,7 @@ def source_validation(limits):
             "Try again or upload a smaller copy.", 408, stage="import", retryable=True) from error
 
 
-def download_into(attempt, youtube_url, *, limits=None, started=None):
+def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1):
     from app.providers.retry import ProviderError, retry_timeout
     from app.providers.usage import current_recorder
     url = canonical_youtube_url(youtube_url)
@@ -169,17 +191,17 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
     template = str(attempt.directory / (new_id() + ".%(ext)s"))
     payload = {"url": url, "output_template": template, "result_path": str(result_path),
                "ffmpeg": binary("ffmpeg"), "cookie_file": str(settings.cookie_file) if settings.cookie_file else None,
-               "limits": asdict(limits)}
+               "limits": asdict(limits), "pieces": pieces}
     recorder = current_recorder()
     progress_path = Path(attempt.path(".json")) if recorder else None
     if progress_path:
         payload["progress_path"] = str(progress_path)
     request_path.write_text(json.dumps(payload), encoding="utf-8")
     last_check = last_advance = None
-    reported_percent, reported = 0, None
+    reported_percent, reported, announced = 0, None, None
     media_sizes = {}
     def monitor():
-        nonlocal last_check, last_advance, media_sizes, reported_percent, reported
+        nonlocal last_check, last_advance, media_sizes, reported_percent, reported, announced
         now = time.monotonic()
         if last_check is not None and now - last_check < .2:
             return
@@ -192,6 +214,9 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
                 percent = value["percent"]
             except (OSError, ValueError):
                 value, percent = None, 0
+            if value and "bytes" in value and (size := value.pop("bytes")) != announced:
+                announced = size
+                recorder.reserve_download(size)  # Stops the download when the job has to wait for space.
             if value and value != reported:
                 write_pieces(recorder.repository.store.root, recorder.claim.attempt_id, value)
                 reported = value

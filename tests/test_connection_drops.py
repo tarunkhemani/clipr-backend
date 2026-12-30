@@ -1,15 +1,19 @@
 """A download that loses the internet for a while, and a web lookup that meets short faults."""
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 import gc
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
+from app.core.settings import get_settings
+from app.media import youtube
 from app.media.assets import AssetStore
 from app.media.import_limits import ImportLimits
 from app.media.probe import binary, validate_media
@@ -57,7 +61,7 @@ def pieces(folder, media, refuse):
             server.shutdown()
 
 
-def fetch(address, attempt, details=None):
+def fetch(address, attempt, details=None, **options):
     import yt_dlp
 
     class Local(yt_dlp.YoutubeDL):
@@ -68,7 +72,7 @@ def fetch(address, attempt, details=None):
                 {"format_id": "one", "url": address, "protocol": "m3u8_native", "ext": "mp4", "width": 320, "height": 180,
                  "vcodec": "h264", "acodec": "aac"}]}
     return download_source.perform({"url": URL, "output_template": str(attempt.directory / "source.%(ext)s"),
-                                    "ffmpeg": binary("ffmpeg"), "limits": asdict(ImportLimits())}, factory=Local)
+                                    "ffmpeg": binary("ffmpeg"), "limits": asdict(ImportLimits()), **options}, factory=Local)
 
 
 def test_a_download_goes_on_after_eight_seconds_without_internet(environment, media, tmp_path):
@@ -142,3 +146,71 @@ def test_the_web_lookup_gets_a_third_try_after_short_faults(monkeypatch, faults,
     notes, receipt = web_notes.look_up(context, {"title": "Office party"})
     assert len(calls) == asked and sum(waits) == waited
     assert (receipt["status"] == "found") == (len(faults) == 2) and bool(notes) == (len(faults) == 2)
+
+
+# Several pieces at once
+
+def test_four_pieces_at_once_give_the_same_file(environment, media, tmp_path):
+    busy, most, files = [], [], []
+
+    def slowly(path):
+        busy.append(path)
+        most.append(len(busy))
+        time.sleep(.05)
+        busy.remove(path)
+
+    with pieces(tmp_path, media, slowly) as (address, asked):
+        for count in (1, 4):
+            most.clear()
+            with AssetStore().attempt() as attempt:
+                progress = attempt.directory / "progress.json"
+                files.append(Path(fetch(address, attempt, pieces=count, progress_path=str(progress))["filepath"]).read_bytes())
+                assert json.loads(progress.read_text())["percent"] == 99
+            assert (max(most) > 1) == (count > 1)
+    assert files[0] == files[1] and len(files[0]) > 10_000
+
+
+def test_four_pieces_survive_a_short_drop_and_stop_at_a_refusal(environment, media, tmp_path):
+    seen = []
+
+    def once(path):
+        if path == "/video2.ts" and not seen:
+            seen.append(path)
+            return "drop"
+    with pieces(tmp_path, media, once) as (address, _), AssetStore().attempt() as attempt:
+        assert validate_media(fetch(address, attempt, pieces=4)["filepath"], required=("video", "audio"))
+    assert seen
+    for answer in (429, 403):
+        with pieces(tmp_path, media, lambda path: answer if path == "/video2.ts" else None) as (address, asked):
+            started = time.monotonic()
+            with AssetStore().attempt() as attempt:
+                with pytest.raises(ProviderError) as caught:
+                    fetch(address, attempt, pieces=4)
+                status = caught.value.status_code
+                del caught
+                gc.collect()
+        assert status == answer and asked.count("/video2.ts") == 1 and time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("status,code,again", [(429, "provider_rate_limited", True), (403, "provider_access_denied", True),
+                                               (500, "provider_unavailable", False)])
+def test_after_a_refusal_pieces_come_one_at_a_time_for_an_hour(environment, monkeypatch, status, code, again):
+    asked = []
+    monkeypatch.setattr(youtube, "_careful_until", float("-inf"))
+    monkeypatch.setattr(youtube, "get_settings", lambda: replace(get_settings(), youtube_pieces=4))
+    monkeypatch.setattr("app.providers.retry.delay_us", lambda *_, **__: 0)
+
+    def download(attempt, url, *, pieces=1, **_):
+        asked.append(pieces)
+        if len(asked) == 1:
+            raise ProviderError(code, "x", stage="import", status=status, retryable=status != 403)
+        path = Path(attempt.path(".mp4"))
+        path.write_bytes(b"x")
+        return path, {}, url
+    monkeypatch.setattr(youtube, "download_into", download)
+    with AssetStore().attempt() as attempt:
+        youtube.download_with_retry(attempt, URL, limits=ImportLimits(), started=time.monotonic())
+    assert asked == [4, 1 if again else 4]
+    assert youtube.pieces_at_once() == (1 if again else 4)
+    monkeypatch.setattr(youtube.time, "monotonic", lambda: 1e12)
+    assert youtube.pieces_at_once() == 4

@@ -73,6 +73,17 @@ def download(monkeypatch, formats, process):
     return seen
 
 
+def test_the_size_of_a_download_is_known_although_its_sound_names_none():
+    # The formats of a real video: a playlist picture with an estimate, and playlist sound without any size.
+    picture = {**PICTURE, "filesize_approx": 250_000_000}
+    silent = {key: value for key, value in SOUND.items() if key not in {"filesize", "filesize_approx", "tbr"}}
+    direct = {**silent, "filesize": 10_000_000}
+    from tools.download_source import announced_size as size
+    assert size([picture, silent], [picture, silent, direct], 600) == 260_000_000
+    assert size([picture, silent], [picture, silent], 600) == 250_000_000 + 256_000 * 600 // 8
+    assert size([{**PICTURE, "filesize": None}, direct], [direct], 600) == 0
+
+
 def test_an_early_size_estimate_does_not_complete_the_picture(environment, monkeypatch):
     # yt-dlp's estimate equals the bytes received when YouTube does not state the size of each piece.
     def pieces(hook):
@@ -87,10 +98,10 @@ def test_an_early_size_estimate_does_not_complete_the_picture(environment, monke
                                   {**PICTURE, "url": "https://example.test/v", "filesize": 900}], pieces)
     assert seen[0]["percent"] == 0
     middle = next(item for item in seen if item.get("piece") == 100)
-    assert middle == {"percent": 45, "track": "picture", "piece": 100, "pieces": 200}  # Half of 90% of the bytes.
+    assert middle == {"percent": 45, "track": "picture", "piece": 100, "pieces": 200, "bytes": 1000}  # Half of 90% of the bytes.
     percents = [item["percent"] for item in seen]
     assert percents == sorted(percents)
-    assert seen[-1] == {"percent": 91, "track": "sound"}
+    assert seen[-1] == {"percent": 91, "track": "sound", "bytes": 1000}
 
 
 @pytest.mark.parametrize("sizes", [True, False])
