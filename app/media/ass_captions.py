@@ -250,8 +250,10 @@ def render_ass(track: CaptionTrack, width: int, height: int, *, exclusions=(), l
         if big and start < end:
             following = groups[number + 1].timeline.start_us if number + 1 < len(groups) else track.duration_us
             held = max(end, _ticks(min(following, group.timeline.end_us + HOLD_US)))
-            # Reserved areas were measured for the cue's own time, so only hold a cue when none is near.
-            if not any(area.timeline.start_us < held * 10_000 and start * 10_000 < area.timeline.end_us for area in exclusions):
+            # Hold a cue only for as long as the reserved areas near it were measured, and not into the next one.
+            held = max(end, min([held, *(area.timeline.end_us // 10_000 for area in exclusions
+                                         if area.timeline.start_us < end * 10_000 and start * 10_000 < area.timeline.end_us)]))
+            if not any(end * 10_000 <= area.timeline.start_us < held * 10_000 for area in exclusions):
                 end = held
         # Keep one position through the whole cue, including across shot cuts.
         areas = [exclusion.area for exclusion in exclusions

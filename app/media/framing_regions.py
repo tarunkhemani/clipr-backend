@@ -10,6 +10,7 @@ import math
 
 from app.domain.captions import TimedCaptionArea
 from app.domain.timeline import CropKeyframe, Interval, ProtectedArea
+from app.media.big_captions import HOLD_US
 from app.media.errors import MediaError
 from app.media.framing import project_protected_area
 
@@ -82,9 +83,12 @@ def project_sequence_regions(sequence, spec, videos, captions=None, *, source_fp
             times.update(index * frame_us for index in range(first, last))
             for time_us in sorted(times):
                 project(time_us)
+            # A caption stays a moment after its last word. Near a face that it only goes around, that moment is covered too.
+            hold = HOLD_US if (region.role, region.origin, region.subject_id) == ("face", "automatic", None) and not item.panels else 0
+            following = [*(group.timeline.start_us for group in captions.groups[1:]), captions.duration_us] if captions else []
             spans = [Interval(start_us=start, end_us=end)] if captions is None else [
-                Interval(start_us=max(start, group.timeline.start_us), end_us=min(end, group.timeline.end_us))
-                for group in captions.groups if group.timeline.start_us < end and group.timeline.end_us > start]
+                Interval(start_us=max(start, group.timeline.start_us), end_us=min(end, max(group.timeline.end_us, min(group.timeline.end_us + hold, after))))
+                for group, after in zip(captions.groups, following) if group.timeline.start_us < end and group.timeline.end_us > start]
             for span in spans:
                 relevant = [project(time_us) for time_us in times if span.start_us <= time_us < span.end_us]
                 relevant.extend((project(Fraction(span.start_us)), project(Fraction(span.end_us) - 1)))

@@ -106,12 +106,19 @@ class Face:
     bold: bool
 
 
+@lru_cache(maxsize=4096)
+def _drawable(path, modified_ns, text):
+    """Whether a font has every letter. Placing captions asks this for the same words many times."""
+    from app.media.ass_captions import _supports_text, caption_font
+    return _supports_text(caption_font(REFERENCE, path), text)
+
+
 def _face(text):
     from app.core.settings import get_settings
-    from app.media.ass_captions import _supports_text, caption_font
+    from app.media.ass_captions import caption_font
     for path in (BIG_FONT, get_settings().font_path, FALLBACK_FONT):
         font = caption_font(REFERENCE, path)
-        if _supports_text(font, text):
+        if _drawable(path, path.stat().st_mtime_ns, text):
             try:
                 scale = _windows_height(str(path), path.stat().st_mtime_ns)
             except (KeyError, struct.error):
@@ -293,7 +300,7 @@ def clear_of_faces(track, width, height, canvas_height, samples):
                 continue
             seen += 1
             boxes = [layout_big(cue, option, width, height, canvas_height=canvas_height) for cue in cues]
-            hidden += any(_overlap(face, box) >= COVERED for face in faces for box in boxes)
+            hidden += any(overlap_part(face, box) >= COVERED for face in faces for box in boxes)
         return seen, hidden
 
     try:
@@ -306,7 +313,8 @@ def clear_of_faces(track, width, height, canvas_height, samples):
         return track  # The renderer reports a cue that cannot be drawn.
 
 
-def _overlap(face, box):
+def overlap_part(face, box):
+    """How much of a face is behind the text."""
     left, top, right, bottom = face
     wide = min(right, box.x + box.width) - max(left, box.x)
     tall = min(bottom, box.y + box.height) - max(top, box.y)

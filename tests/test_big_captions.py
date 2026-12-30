@@ -97,7 +97,7 @@ def test_the_hold_stops_at_the_next_cue_and_at_the_end():
 
 def test_only_cues_near_a_reserved_area_lose_their_hold():
     entries = words("Hey you.") + words("Go on.", start=2_000_000)
-    face = TimedCaptionArea(timeline=Interval(start_us=0, end_us=1_000_000), area=ProtectedArea(x=.3, y=.7, width=.4, height=.2))
+    face = TimedCaptionArea(timeline=Interval(start_us=0, end_us=550_000), area=ProtectedArea(x=.3, y=.7, width=.4, height=.2))
     ends = [{text: max(end for *_, end, _, word in dialogue(render_ass(big_track(entries, 4_000_000), 1080, 1920, exclusions=areas)) if word == text)
              for text in ("YOU", "ON")} for areas in ((), (face,))]
     assert ends[0]["ON"] == ends[1]["ON"] and ends[1]["YOU"] < ends[0]["YOU"]
