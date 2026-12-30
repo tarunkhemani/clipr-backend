@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from fractions import Fraction
 import json
+import math
 from types import SimpleNamespace
 
 import cv2
@@ -350,17 +351,34 @@ def test_many_short_shots_are_joined_and_joined_shots_stay_still():
     assert join_shortest(shots[:MAX_SHOTS]) == shots[:MAX_SHOTS]
 
 
-@pytest.mark.parametrize("width, height, rotation", [(1920, 1080, 0), (1280, 720, 0), (3840, 2160, 0), (854, 480, 0), (640, 360, 0),
-                                                     (1920, 804, 0), (1440, 1080, 0), (1000, 1000, 0), (1080, 1920, 90)])
-def test_crop_fills_the_picture_without_a_line_of_padding(width, height, rotation):
-    video = SimpleNamespace(width=width, height=height, sample_aspect_ratio=Fraction(1), rotation=rotation, display_matrix=None)
+@pytest.mark.parametrize("width, height, rotation, pixel", [
+    (1920, 1080, 0, 1), (1280, 720, 0, 1), (3840, 2160, 0, 1), (854, 480, 0, 1), (640, 360, 0, 1), (1920, 804, 0, 1), (1440, 1080, 0, 1),
+    (1000, 1000, 0, 1), (1080, 1920, 90, 1),
+    # Old formats with pixels that are not square: PAL and NTSC, wide and normal, HDV, and a tape on its side.
+    (720, 576, 0, "64/45"), (720, 576, 0, "16/11"), (720, 576, 0, "16/15"), (720, 480, 0, "32/27"), (720, 480, 0, "40/33"),
+    (704, 480, 0, "10/11"), (1440, 1080, 0, "4/3"), (720, 576, 90, "64/45")])
+def test_crop_fills_the_picture_without_a_line_of_padding(width, height, rotation, pixel):
+    video = SimpleNamespace(width=width, height=height, sample_aspect_ratio=Fraction(pixel), rotation=rotation, display_matrix=None)
+    source, sar = ((height, width), 1 / Fraction(pixel)) if rotation else ((width, height), Fraction(pixel))
     full = ExportSpec(duration_us=1_000_000)
     for target in (full, picture_spec(full, STOCK_ID)):
         geometry = framing_geometry(video, target, "fill")
+        if geometry.scaled_width <= target.width:
+            continue  # Too narrow to crop at the sides.
         part = SimpleNamespace(**dict(zip(("width", "height"), crop_size(geometry, target))))
         assert part.width <= 1 and .96 < part.height <= 1
-        source = (height, width) if rotation else (width, height)
-        assert _fixed_size(*source, Fraction(1), part, target)[2:] == (target.width, target.height)
+        assert _fixed_size(*source, sar, part, target)[2:] == (target.width, target.height)
+        # Nobody gets visibly wider or narrower by it.
+        columns, rows = math.floor(source[0] * part.width), math.floor(source[1] * part.height)
+        assert abs(Fraction(columns, rows) * sar / Fraction(target.width, target.height) - 1) < .002
+    sides = [[(.1, .3, .18, .5)], [(.8, .3, .88, .5)]]
+    for panel in halves(sides, framing_geometry(video, full, "fill"), full) or ():
+        assert _fixed_size(*source, sar, panel.crop, SimpleNamespace(width=1080, height=960))[2:] == (1080, 960)
+
+
+def test_a_hand_drawn_region_keeps_its_shape():
+    region = SimpleNamespace(width=.5, height=.5)
+    assert _fixed_size(1920, 1080, Fraction(1), region, FULL)[2:] == (1080, 606)
 
 
 def test_switch_and_earlier_plans_keep_the_previous_crop(environment, tmp_path, monkeypatch):

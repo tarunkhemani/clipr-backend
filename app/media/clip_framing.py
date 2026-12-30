@@ -524,12 +524,14 @@ def crop_size(geometry, picture):
     limit, _, height, width = full_height_width(geometry, picture)
     sar = geometry.source_sar.fraction()
     shape = Fraction(picture.width, picture.height) / (1 / sar if geometry.rotation_degrees in {90, 270} else sar)
-    for rows in range(height, height - height // 25 - 1, -1):
-        columns = rows * shape
-        if columns.denominator == 1 and columns <= width:
-            # A hair more, so that rounding down to whole pixels never loses one.
-            return tuple(min(1., math.nextafter(part, 2)) for part in (columns.numerator / width, rows / height))
-    return limit, 1.
+    # The largest exact crop, or the one closest to the shape. Old formats with pixels that are not square have no exact one.
+    options = [(abs(columns / (rows * shape) - 1), -rows, columns) for rows in range(height, height - height // 25 - 1, -1)
+               if 0 < (columns := round(rows * shape)) <= width]
+    if not options:
+        return limit, 1.
+    _, rows, columns = min(options)
+    # A hair more, so that rounding down to whole pixels never loses one.
+    return tuple(min(1., math.nextafter(part, 2)) for part in (columns / width, -rows / height))
 
 
 def far_apart(boxes, sizes, aperture):
@@ -595,8 +597,8 @@ def halves(sides, geometry, picture):
             return None
         # No closer than a normal crop would be, unless that shows somebody twice.
         rows = math.floor(min(room, max(least, smallest, float(FACES_IN_HALF * tall * height * shape))) / shape)
-        rows = next((value for value in range(rows, max(0, rows - 40), -1)
-                     if (value * shape).denominator == 1), rows)
+        # The largest exact crop, or the closest one.
+        rows = min(range(rows, max(0, rows - 40), -1), key=lambda value: value * shape % 1 / value)
         columns = math.floor(rows * shape)
         x = min(max((left + right - columns) / 2, low), high - columns)
         y = min(max((top + bottom) / 2 - eyes * rows, bottom - rows, 0), max(0, top), height - rows)
