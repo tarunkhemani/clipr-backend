@@ -3,6 +3,8 @@ import sqlite3
 import threading
 import time
 
+from sqlalchemy.exc import OperationalError
+
 from app.core.failures import failure_scope, prune
 from app.domain.base import new_id
 from app.core.observability import log_event, trace_scope
@@ -10,6 +12,7 @@ from app.media.errors import JobCancelled
 from app.media.process import process_scope
 from app.providers.usage import usage_scope
 from app.publisher.simulation import MARKER, SIMULATION_BYTES
+from app.storage.database import is_busy, patient_writes
 from app.storage.publishing_service import PublishingQueue
 from app.storage.publishing_intake import PublishingIntake
 from app.storage.publishing_staging import DEFAULT_STAGING_BYTES
@@ -47,7 +50,14 @@ class StageContext:
         return self.claim.results[name]
 
     def report_progress(self, fraction):
-        self.queue.report_progress(self.claim, fraction)
+        try:
+            with patient_writes(0):
+                self.queue.report_progress(self.claim, fraction)
+        except OperationalError as error:
+            # Progress is only for the page. A busy database must not cost a download or a clip.
+            if not is_busy(error):
+                raise
+            log_event("progress_not_saved", cause=failure_cause(error))
 
     def record_export(self, export, *, artifact=None, sidecar_artifacts=()):
         self.check()
@@ -76,6 +86,7 @@ class Worker:
         self.last_retention = None
         self._cleaner = None
         self.last_prune = None
+        self.stopping, self._stop, self._interrupt = False, threading.Event(), None
         if handler is None:
             from app.worker.workflows import execute
             handler = execute
@@ -115,14 +126,44 @@ class Worker:
                     job_id=claim.job.id, attempt_id=claim.attempt_id):
             return self._run_claim(claim)
 
+    def request_stop(self):
+        """Take no more work, and give the running step back so that the next worker can start it at once."""
+        self.stopping = True
+        self._stop.set()
+        if interrupt := self._interrupt:
+            interrupt.set()
+
+    def _hand_back(self, claim):
+        try:
+            self.queue.hand_back(claim)
+            log_event("worker_stage_handed_back", job_id=claim.job.id, attempt_id=claim.attempt_id, outcome="queued")
+        except LeaseLost:
+            pass  # The step was saved, or another worker already has it.
+        except OperationalError as error:
+            log_event("worker_hand_back_failed", job_id=claim.job.id, cause=failure_cause(error), outcome="stale")
+
     def _run_claim(self, claim):
+        with patient_writes(self.queue.settings.worker_lease_seconds):
+            return self._run_owned(claim)
+
+    def _run_owned(self, claim):
         finished, lost = threading.Event(), threading.Event()
+        self._interrupt = lost
+        if self.stopping:
+            lost.set()
 
         def renew():
-            while not finished.wait(self.queue.settings.worker_heartbeat_seconds):
+            renewed, busy = time.monotonic(), False
+            while not finished.wait(.5 if busy else self.queue.settings.worker_heartbeat_seconds):
+                asked = time.monotonic()
                 try:
                     self.queue.heartbeat(claim)
+                    renewed, busy = asked, False
                 except Exception as error:
+                    if is_busy(error) and time.monotonic() - renewed < self.queue.settings.worker_lease_seconds:
+                        # The claim is still good. Another program only holds the database for a moment.
+                        busy = True
+                        continue
                     # Fail closed: the main stage cannot publish after losing
                     # proof of ownership, including an unavailable database.
                     lost.set()
@@ -165,6 +206,9 @@ class Worker:
         finally:
             finished.set()
             heartbeat.join(timeout=self.queue.settings.worker_heartbeat_seconds + 1)
+            self._interrupt = None
+            if self.stopping and not cancelled:
+                self._hand_back(claim)
             if cancelled:
                 try:
                     self.queue.finish_cancelled(claim)
@@ -184,7 +228,7 @@ class Worker:
             finished.wait(max(1, interval - (time.monotonic() - started)))
 
     def run(self, stop=None):
-        stop = stop or threading.Event()
+        stop = self._stop = stop or self._stop
         finished = threading.Event()
         settings = self.queue.settings
         if settings.retention_enabled and settings.clip_output_retention_mode == "enforce":
@@ -193,11 +237,23 @@ class Worker:
             self._cleaner.start()
         try:
             while not stop.is_set():
-                if not self.run_once():
+                try:
+                    worked = self.run_once()
+                except OperationalError as error:
+                    if not is_busy(error):
+                        raise
+                    # A stopped worker helps nobody, and on a PC nothing starts it again.
+                    log_event("worker_database_busy", worker_id=self.worker_id, cause=failure_cause(error), outcome="waiting")
+                    worked = False
+                if not worked:
                     stop.wait(self.queue.settings.worker_poll_ms / 1000)
         finally:
             finished.set()
             if self._cleaner is not None:
                 self._cleaner.join()
                 self._cleaner = None
-            self.queue.forget_worker(self.worker_id)
+            try:
+                self.queue.forget_worker(self.worker_id)
+            except OperationalError as error:
+                if not is_busy(error):  # Its place in the list runs out by itself.
+                    raise

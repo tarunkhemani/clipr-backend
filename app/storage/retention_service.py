@@ -21,6 +21,7 @@ from app.domain.records import Asset
 from app.domain.retention import AssetLifecycle, RetentionStatus
 from app.media.errors import MediaError
 from app.storage import tables as t
+from app.storage.database import begin_writing
 from app.storage.repository import StoreError
 from app.storage.resource_service import ResourceService, time_us
 
@@ -72,7 +73,7 @@ class RetentionService:
     @contextmanager
     def transaction(self):
         with self.engine.connect() as connection:
-            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            begin_writing(connection)
             try:
                 yield connection
                 connection.commit()
@@ -505,9 +506,30 @@ class RetentionService:
                 self._event(connection, object_id, "failed", code)
         log_event("retention_blocked", code=code, cause=type(error).__name__, outcome="retained")
 
+    def _read_before_lock(self, object_id):
+        """The identity and checksum of a file that is due, read while others can still use the database.
+
+        A large file takes seconds. Under the lock only its identity is compared again.
+        """
+        with self.engine.connect() as connection:
+            entry = connection.execute(sa.select(t.retention_objects).where(
+                t.retention_objects.c.id == object_id)).mappings().one()
+            now = time_us(self.clock())
+            if (not entry["asset_id"] or entry["state"] not in {"scheduled", "deleting"}
+                    or (entry["state"] == "scheduled" and entry["expires_us"] > now)
+                    or self._eligible(entry, self._graph(connection))):
+                return None
+        path = self._path(entry["storage_key"])
+        if not path.exists():
+            return None
+        from app.storage.asset_service import sha256_file
+        identity = self._identity(path)
+        return identity, sha256_file(path)
+
     def prepare(self, object_id, owner_id):
         """Commit an irreversible plan, or adopt its expired cleaner lease."""
         try:
+            read = self._read_before_lock(object_id)
             with self.transaction() as connection:
                 entry = connection.execute(sa.select(t.retention_objects).where(
                     t.retention_objects.c.id == object_id)).mappings().one()
@@ -525,10 +547,12 @@ class RetentionService:
                 if entry["state"] == "scheduled":
                     manifest = self._manifest(entry)
                     if entry["asset_id"] and manifest["files"]:
-                        from app.storage.asset_service import sha256_file
                         asset, _ = self.repository._asset(connection, entry["asset_id"])
-                        path = self._path(entry["storage_key"])
-                        if path.stat().st_size != asset.size_bytes or sha256_file(path) != asset.sha256:
+                        if read is None:
+                            return False  # It became due a moment ago. The next sweep reads it first.
+                        identity, checksum = read
+                        if (identity != manifest["files"][entry["storage_key"]] or identity["size"] != asset.size_bytes
+                                or checksum != asset.sha256):
                             raise StoreError("retention_asset_changed", "Cleanup refuses an asset whose validated bytes changed.", 503)
                     values.update(state="deleting", manifest=manifest, prepared_us=now)
                     self._event(connection, object_id, "deleting")
@@ -543,6 +567,7 @@ class RetentionService:
     def remove(self, object_id, owner_id):
         """Unlink a bounded part of the committed manifest, then finish expiry."""
         try:
+            read = self._read_before_lock(object_id)
             with self.transaction() as connection:
                 entry = connection.execute(sa.select(t.retention_objects).where(
                     t.retention_objects.c.id == object_id)).mappings().one()
@@ -560,9 +585,10 @@ class RetentionService:
                         if expected[kind].get(key) != identity:
                             raise StoreError("retention_path_changed", "An owned file changed after cleanup was prepared; it was preserved.", 503)
                 if entry["asset_id"] and current["files"]:
-                    from app.storage.asset_service import sha256_file
                     asset, _ = self.repository._asset(connection, entry["asset_id"])
-                    if sha256_file(self._path(entry["storage_key"])) != asset.sha256:
+                    if read is None:
+                        return False
+                    if read != (current["files"][entry["storage_key"]], asset.sha256):
                         raise StoreError("retention_path_changed", "Validated bytes changed after cleanup was prepared; the file was preserved.", 503)
                 for key in list(current["files"])[:UNLINK_BATCH]:
                     path = self._path(key)

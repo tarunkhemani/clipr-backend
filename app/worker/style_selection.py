@@ -10,6 +10,7 @@ from app.domain.records import ErrorDetail
 from app.domain.style_budget import REQUEST_ENVELOPE_TOKENS, StyleBudget, StyleTokenProfile, StyleTokens, token_envelope
 from app.media.errors import JobCancelled, MediaError
 from app.providers.model_output import MAX_RESPONSE_BYTES
+from app.providers.retry import ProviderError
 from app.providers.text_generation import TextResponse, generate_text
 from app.providers.usage import selection_response_scope
 from app.storage.repository import StoreError
@@ -22,9 +23,10 @@ from app.worker.clip_prompts import StylePrompts, style_proposals
 from app.worker.contracts import StageOutput
 from app.worker.dialogue_selection import request_part, selection_request_key
 from app.worker.moment_look import look_at_moments
-from app.worker.queue import LeaseLost
+from app.worker.queue import LeaseLost, OWNER_PAUSES, USAGE_LIMIT
 from app.worker.style_review import MANIFEST_KEY as REVIEW_MANIFEST_KEY, fits, review_style, select_finalists
 from app.worker.versions import style_discovery_versions
+from app.worker.web_notes import pause
 from app.worker.whole_transcript import spread
 
 
@@ -39,6 +41,7 @@ MAX_PLANNED_REQUESTS = 12
 MAX_ACTUAL_ATTEMPTS = 16
 BATCH_FAILURES = {"invalid_model_output", "model_response_too_large", "style_scan_request_too_large", "style_token_budget"}
 EVIDENCE_REQUEST_SECONDS = 8
+BUSY_SECONDS, BUSY_SECONDS_MOST = 5, 30  # Before a busy ChatGPT is asked once more.
 LOOK_SECONDS = 180
 RANK_SECONDS = 180  # Keep time to rank after the optional look.
 SHEET_TOKENS = 1500  # A sheet of six stills, rounded up.
@@ -98,7 +101,9 @@ def checkpoint_reply(key, response, request_bytes):
 
 
 def selection_calls(context):
-    return [call for call in context.queue.usage(context.claim.job.id).calls if call.stage == "selection"]
+    # A request refused for a used-up limit did no work, so it takes nothing from the job's own budgets.
+    return [call for call in context.queue.usage(context.claim.job.id).calls
+            if call.stage == "selection" and call.error_code != USAGE_LIMIT]
 
 
 def attempts_remaining(context, calls=None):
@@ -138,18 +143,23 @@ def style_request_timeout(plan, execution, policy):
     return min(available, policy.synchronous_timeout_us / 1_000_000)
 
 
-def generate_style_text(*args, **options):
-    """Send one style request, and send it once more if the connection drops.
+def generate_style_text(context, *args, **options):
+    """Send one style request, and send it once more after a short fault.
 
     The stage retries only when nothing was ranked, so without this a dropped connection leaves
     its lines unread or its cuts unreviewed whenever the other cuts are good enough to deliver.
     """
     try:
-        return send_style_text(*args, **options)
+        return send_style_text(context, *args, **options)
     except MediaError as failure:
-        if failure.code != "provider_connection":
+        if failure.code in OWNER_PAUSES and context.queue.settings.text_provider == "codex":
+            context.chatgpt_stopped = failure  # Every further request would be refused as well.
+        busy = failure.code in {"provider_unavailable", "provider_rate_limited"} and context.queue.settings.text_provider == "codex"
+        if failure.code != "provider_connection" and not busy:
             raise
-    return send_style_text(*args, **options)
+        if busy:
+            pause(context, min(BUSY_SECONDS_MOST, max(BUSY_SECONDS, (getattr(failure, "retry_after_us", None) or 0) / 1_000_000)))
+    return send_style_text(context, *args, **options)
 
 
 def send_style_text(context, batch_key, contents, limits, *, max_tokens, review_send=None, timeout_cap=None,
@@ -177,6 +187,9 @@ def send_style_text(context, batch_key, contents, limits, *, max_tokens, review_
         if status == "invalid_unicode":
             raise MediaError("invalid_model_output", "The model returned text with invalid Unicode encoding.", stage="selection")
         raise StoreError("checkpoint_mismatch", "A saved style reply has an invalid status.", 409)
+    if stopped := getattr(context, "chatgpt_stopped", None):
+        raise ProviderError(stopped.code, str(stopped), stage="model", retryable=stopped.retryable,
+                            retry_after_us=getattr(stopped, "retry_after_us", None))
     calls = selection_calls(context)
     if attempts_remaining(context, calls) <= reserve_attempts:
         raise MediaError("provider_request_budget", "Style selection reached its provider-request limit.", stage="selection")
@@ -472,7 +485,7 @@ def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, p
     discovery_calls = [call for call in selection_calls(context) if discovery_call_ids is None or call.id in discovery_call_ids]
     data["discovery"]["provider_calls"] = [call.model_dump(mode="json") for call in discovery_calls]
     stage = next(s for s in context.claim.job.stages if s.name == "selection")
-    discovery_can_retry = error and error.retryable and len(stage.attempts) < context.claim.job.retry_policy.max_attempts
+    discovery_can_retry = error and context.queue.runs_again(context.claim.job, stage, error)
     if budget is not None:
         data["style_token_budget"] = {**manifest["token_profile"], "charged": asdict(charged_tokens(selection_calls(context))),
                                       "rank_reserve": asdict(budget.rank_reserve)}

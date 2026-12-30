@@ -257,6 +257,7 @@ def test_style_model_switch_reselects_saved_source_and_preserves_old_media(repo,
 
     monkeypatch.setattr("app.providers.text_generation.requests.post", post)
     monkeypatch.setattr("app.providers.codex_text.codex_completion", codex_completion)
+    monkeypatch.setattr("app.providers.codex_text.signed_out", lambda settings: False)
     first_settings = configure(original_config)
     first = saved_job(client, **PREFERENCES)
     path = f"/api/v1/projects/{first['project_id']}"

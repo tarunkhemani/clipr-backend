@@ -22,6 +22,7 @@ from app.media.errors import MediaError, public_error
 from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION
 from app.media.import_progress import IMPORT_CHECK_FROM, IMPORT_CHECK_SHARE, read_pieces
 from app.media.subject_tracking import SHOT_REGIONS_VERSION
+from app.providers.retry import ProviderError
 from app.storage.asset_service import AssetService, inspect_asset
 from app.storage.narration_service import NarrationService
 from app.storage.preview_service import PreviewService
@@ -29,7 +30,7 @@ from app.storage.repository import StoreError
 from app.storage.speech_service import SpeechService
 from app.worker.clip_evidence import captured_adapters, evidence_selection_hash
 from app.worker.contracts import StageOutput
-from app.worker.queue import retry_error
+from app.worker.queue import USAGE_LIMIT, counted_attempts, retry_error
 from app.storage.cache_service import CacheService
 from app.worker.versions import STYLE_SELECTOR_VERSION, planned_caption_look, planned_clip_output, planned_shot_crop, style_discovery_versions, workflow_versions
 
@@ -79,6 +80,21 @@ def clip_web_notes(context, video):
     from app.worker.web_notes import look_up
     notes, receipt = look_up(context, video)
     return {**({"web_notes": notes} if notes else {}), "web_search": receipt}
+
+
+def chatgpt_ready(context):
+    """Stop before the long steps when the clips cannot be chosen afterwards."""
+    plan, settings = context.claim.plan, context.queue.settings
+    if (plan.parameters.get("text_provider") != "codex" or "selection" not in plan.stages or not settings.check_chatgpt_login
+            or plan.parameters.get("retained_selection_job_id")):
+        return
+    from app.providers.codex_text import SIGN_IN, require_login
+    require_login(settings)
+    stage = next(s for s in context.claim.job.stages if s.name == context.claim.stage)
+    searched = context.claim.results["import"].data.get("web_search", {}) if "import" in context.claim.results else {}
+    if searched.get("error_code") == "provider_authentication" and len(stage.attempts) == 1:
+        # The program holds a login that ChatGPT just refused. After Retry the owner has seen to it.
+        raise ProviderError("provider_authentication", SIGN_IN, stage="model", retryable=True)
 
 
 def speech(context, asset_id, *, clips=False):
@@ -275,13 +291,14 @@ def select_clips(context, source, path):
                     source.metadata.duration_us, plan.versions)
             stage = next(s for s in context.claim.job.stages if s.name == "selection")
             if ("clip_style_review" in plan.versions and result.errors and not result.data["candidates"]
-                    and (not result.errors[0].retryable or len(stage.attempts) >= context.claim.job.retry_policy.max_attempts)):
+                    and not context.queue.runs_again(context.claim.job, stage, result.errors[0])):
                 from app.worker.style_delivery import PICKED_DRAFTS_VERSION, picked_drafts
                 failure = result.errors[0]
                 drafts = (picked_drafts(result.data, dialogue, options, source.metadata.duration_us, plan.versions)
                           if "style_review" in result.data else [])
                 reason = {
                     "provider_rate_limited": "The model reached its usage limit.",
+                    "provider_usage_limit": "Your ChatGPT limit is used up.",
                     "invalid_model_output": "The model returned an answer Clipr could not use.",
                 }.get(failure.code, failure.message)
                 if drafts:
@@ -668,6 +685,7 @@ def _execute(context):
         source, _ = assets.resolve(parameters["source_asset_id"])
         return StageOutput(data={"source_asset_id": source.id}, outcome="manual_ready")
     if stage == "import":
+        chatgpt_ready(context)  # Before a long download, not after it.
         if parameters.get("source_asset_id"):
             source, _ = assets.resolve(parameters["source_asset_id"])
         else:
@@ -691,6 +709,7 @@ def _execute(context):
     if stage == "transcription":
         if parameters.get("manual_source"):
             return speech(context, parameters["source_asset_id"])
+        chatgpt_ready(context)
         return speech(context, context.result("import").data["source_asset_id"], clips=True)
     if stage == "selection":
         source, path = assets.resolve(context.result("import").data["source_asset_id"])
@@ -900,8 +919,13 @@ def creation_status(queue, job):
     current = next((s for s in job.stages if s.state in {"running", "pending", "waiting_retry", "failed"}),
                    job.stages[-1] if job.stages else Stage(name="processing", input_hash=job.input_hash))
     terminal = job.state in {"completed", "partial", "failed", "cancelled"}
+    last_error = current.attempts[-1].error if current.attempts else None
+    limit_wait = (("reset" if last_error.retry_after_us else "check")
+                  if current.state == "waiting_retry" and last_error and last_error.code == USAGE_LIMIT else None)
     state = {"queued": "pending", "running": "processing", "completed": "done", "partial": "partial", "failed": "error", "cancelled": "cancelled"}[job.state]
     detail = job.errors[0].model_dump(mode="json") if job.errors else None
+    if detail and detail["code"] == USAGE_LIMIT:
+        detail["message"] += " Press Retry after it has reset. Everything done so far is saved."
     summary = (style_summary(plan, results.get("selection"), terminal, detail)
                if plan and plan.versions.get("clip_selector") == STYLE_SELECTOR_VERSION else None)
     speech = results.get("transcription")
@@ -951,6 +975,11 @@ def creation_status(queue, job):
             message += " Phrase captions are used because precise word timing was unavailable."
     elif detail:
         message = detail["message"]
+    elif limit_wait:
+        message = ("Your ChatGPT limit is used up. Clipr continues by itself when it resets. Everything done so far is saved."
+                   if limit_wait == "reset" else
+                   "Your ChatGPT limit is used up. ChatGPT did not say when it resets, so Clipr asks again every 30 minutes. "
+                   "Everything done so far is saved.")
     elif current.state == "waiting_retry":
         message = "Waiting before retrying " + current.name.replace("_", " ") + ". Completed earlier work is preserved."
     elif job.state == "queued" and not queue.status()["running"]:
@@ -968,7 +997,7 @@ def creation_status(queue, job):
         state, message = "pending", f"Waiting for {job.waiting_for} capacity. Processing will resume automatically."
     can_retry = bool(retry_error(job, current) and current.state == "failed" and current.attempts
         and current.attempts[-1].state == "failed"
-        and len(current.attempts) < (job.retry_policy.max_attempts if job.retry_policy else queue.settings.provider_retry_attempts))
+        and counted_attempts(current) < (job.retry_policy.max_attempts if job.retry_policy else queue.settings.provider_retry_attempts))
     retry_expired = can_retry and queue.retry_expired(job, current)
     progressed = progress_detail(queue, job, current, results)
     return {"job_id": job.id, "project_id": job.project_id, "revision": job.revision, "status": state,
@@ -983,6 +1012,7 @@ def creation_status(queue, job):
         "can_retry": can_retry and not retry_expired,
         **({"retry_expired": True} if retry_expired else {}),
         **({"progress_detail": progressed} if progressed else {}),
+        **({"chatgpt_wait": limit_wait} if limit_wait else {}),
         "cancel_requested_at": job.cancel_requested_at.isoformat() if job.cancel_requested_at else None,
         "download_url": data.get("download_url", ""), "script": data.get("script", ""),
         "error": detail["message"] if detail else "", "error_detail": detail, "failures": data.get("failures", []),

@@ -1,4 +1,8 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+import sqlite3
+import time
 
 from alembic import command
 from alembic.config import Config
@@ -10,6 +14,36 @@ from app.storage.tables import clip_output_links, clip_output_windows, clip_rate
 
 # Alembic's EnvironmentContext is process-global. Serialize local startup migrations.
 _migration_lock = threading.Lock()
+_patience = ContextVar("clipr_database_patience", default=0)
+
+
+def is_busy(error):
+    """Whether another process held the database. Nothing was saved and nothing is wrong with the work itself."""
+    original = getattr(error, "orig", error)
+    return isinstance(original, sqlite3.OperationalError) and (getattr(original, "sqlite_errorcode", None) or 0) & 0xFF in {
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+
+@contextmanager
+def patient_writes(seconds):
+    """A running step may wait this long for the database. Everyone else gives up after SQLite's own ten seconds."""
+    token = _patience.set(seconds)
+    try:
+        yield
+    finally:
+        _patience.reset(token)
+
+
+def begin_writing(connection):
+    deadline = time.monotonic() + _patience.get()
+    while True:
+        try:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            return
+        except sa.exc.OperationalError as error:
+            if not is_busy(error) or time.monotonic() >= deadline:
+                raise
+        time.sleep(.05)
 
 
 class Database:

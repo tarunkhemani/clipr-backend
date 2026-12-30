@@ -146,4 +146,4 @@ def test_codex_uses_local_login_and_reports_completed_turns(monkeypatch, outcome
     else:
         with pytest.raises(ProviderError) as error:
             codex_completion(settings, "quoted words", max_tokens=100, json_output=True, timeout=10, receipt=receipt)
-        assert error.value.code == ("provider_rate_limited" if outcome == "quota" else "provider_request_failed")
+        assert error.value.code == ("provider_usage_limit" if outcome == "quota" else "provider_request_failed")

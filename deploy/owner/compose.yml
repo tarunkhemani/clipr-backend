@@ -39,6 +39,7 @@ services:
   worker:
     <<: *workspace
     command: [python, -B, worker.py]
+    stop_grace_period: 45s
     environment:
       CLIPR_COOKIE_FILE: ${FREECLIP_YOUTUBE_COOKIE_FILE:-}
     volumes:

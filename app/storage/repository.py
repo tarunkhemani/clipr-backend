@@ -14,6 +14,7 @@ from app.domain.narration import Narration
 from app.domain.timeline import EditSnapshot
 from app.media.errors import MediaError
 from app.storage import tables as t
+from app.storage.database import begin_writing
 
 RATE_COLUMNS = (t.clip_rates.c.clip_rate, t.render_transforms.c.gameplay_rate)
 
@@ -40,7 +41,7 @@ class Repository:
         owned = connection is None
         with (self.engine.connect() if owned else nullcontext(connection)) as connection:
             if owned:
-                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                begin_writing(connection)
             try:
                 with storage_transaction(connection):
                     context.owner_check(connection=connection)

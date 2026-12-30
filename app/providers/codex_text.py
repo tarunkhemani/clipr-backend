@@ -1,7 +1,9 @@
 """Local text generation with the official Codex CLI and a per-call provider."""
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -17,13 +19,48 @@ AGENTROUTER_PROVIDER = (
     'env_key="CODEX_GATEWAY_API_KEY",wire_api="responses",request_max_retries=0,stream_max_retries=0,'
     'stream_idle_timeout_ms=600000}'
 )
+# Pass only environment variables needed for the CLI's native runtime and sign-in.
+# TZ keeps the time it names for a limit in this program's time zone.
+ALLOWED_ENVIRONMENT = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+                       "HOMEDRIVE", "HOMEPATH", "HOME", "TMP", "TEMP", "TMPDIR", "CODEX_HOME", "XDG_CONFIG_HOME", "TZ",
+                       "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "LANG", "LC_ALL"}
+SIGN_IN = "Clipr is signed out of ChatGPT. Sign in to Codex with ChatGPT as the user that runs the Clipr worker, then press Retry."
+
+
+def cli_environment():
+    return {name: value for name, value in os.environ.items() if name.upper() in ALLOWED_ENVIRONMENT}
+
+
+def cli_binary(settings):
+    binary = shutil.which(settings.codex_binary)
+    if not binary or (os.name == "nt" and Path(binary).suffix.lower() != ".exe"):
+        raise ProviderError("provider_configuration", "Set CLIPR_CODEX_BINARY to the native Codex executable.", stage="model")
+    return binary
+
+
+def signed_out(settings):
+    """Whether the program says that nobody is signed in. It reads its own files and asks no server.
+
+    A yes cannot promise that ChatGPT still accepts the login, and an unclear answer never stops a job.
+    """
+    try:
+        result = run_supervised([cli_binary(settings), "login", "status"], env=cli_environment(), timeout=20,
+                                monitor=check_execution, capture_limit=20_000, check=False)
+    except MediaError as error:
+        if error.code not in {"process_timeout", "process_start_failed", "binary_unavailable"}:
+            raise
+        return False
+    return bool(result.returncode) and "not logged in" in (result.stdout + result.stderr).lower()
+
+
+def require_login(settings):
+    if signed_out(settings):
+        raise ProviderError("provider_authentication", SIGN_IN, stage="model", retryable=True)
 
 
 def codex_completion(settings, contents, *, max_tokens, json_output, timeout, receipt, agentrouter=False,
                      web_search=False, images=(), effort=None):
-    binary = shutil.which(settings.codex_binary)
-    if not binary or (os.name == "nt" and Path(binary).suffix.lower() != ".exe"):
-        raise ProviderError("provider_configuration", "Set CLIPR_CODEX_BINARY to the native Codex executable.", stage="model")
+    binary = cli_binary(settings)
     model = settings.agentrouter_model if agentrouter else settings.codex_model
     # DeepSeek maps xhigh to high. Its highest Responses API effort is max.
     default = "max" if agentrouter and model in {"deepseek-v4.1-flash", "gemini-4-neon"} else "low"
@@ -50,11 +87,7 @@ def codex_completion(settings, contents, *, max_tokens, json_output, timeout, re
             raise ProviderError("provider_picture_missing", "A picture for the request is missing.", stage="model")
         args.extend(["-i", str(path)])
     args.extend(["--json", "-"])
-    # Pass only environment variables needed for the CLI's native runtime and sign-in.
-    allowed = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
-               "HOMEDRIVE", "HOMEPATH", "HOME", "TMP", "TEMP", "TMPDIR", "CODEX_HOME", "XDG_CONFIG_HOME",
-               "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "LANG", "LC_ALL"}
-    env = {name: value for name, value in os.environ.items() if name.upper() in allowed}
+    env = cli_environment()
     if agentrouter:
         if not settings.agentrouter_api_key or not model:
             raise ProviderError("provider_configuration", "Set AGENTROUTER_API_KEY and CLIPR_AGENTROUTER_MODEL.", stage="model")
@@ -79,14 +112,9 @@ def codex_completion(settings, contents, *, max_tokens, json_output, timeout, re
                                 stage="model", retryable=True) from error
 
     if result.returncode:
-        diagnostic = (result.stdout + result.stderr).lower()
         if agentrouter:
-            raise agentrouter_cli_error(diagnostic)
-        if any(term in diagnostic for term in ("usage limit", "rate limit", "rate_limit", "quota")):
-            raise ProviderError("provider_rate_limited", "The ChatGPT account reached a usage limit.", stage="model", status=429)
-        if any(term in diagnostic for term in ("login", "log in", "sign in", "unauthorized", "401")):
-            raise ProviderError("provider_authentication", "Sign in to Codex with ChatGPT as the local worker user.", stage="model")
-        raise ProviderError("provider_request_failed", "Codex could not complete the request. Check CLI version and model access.", stage="model")
+            raise agentrouter_cli_error((result.stdout + result.stderr).lower())
+        raise chatgpt_cli_error(last_error(result.stdout) or result.stderr[-2000:])
 
     answer = usage = None
     completed = searched = False
@@ -99,7 +127,7 @@ def codex_completion(settings, contents, *, max_tokens, json_output, timeout, re
         if not isinstance(event, dict) or event.get("type") == "turn.failed":
             if agentrouter:
                 raise agentrouter_cli_error(line.lower())
-            raise ProviderError("provider_request_failed", "The Codex turn failed.", stage="model")
+            raise chatgpt_cli_error(last_error(result.stdout))
         item = event.get("item")
         if event.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
             answer = item.get("text")
@@ -118,6 +146,88 @@ def codex_completion(settings, contents, *, max_tokens, json_output, timeout, re
     if agentrouter and settings.agentrouter_api_key in answer:
         raise ProviderError("provider_request_failed", "AgentRouter returned an invalid response.", stage="model")
     return answer
+
+
+def last_error(stdout):
+    """The message of the failure itself. Thread names, answers and repaired hiccups can hold any word."""
+    found = ""
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        detail = event.get("error") if event.get("type") == "turn.failed" else event if event.get("type") == "error" else None
+        message = detail.get("message") if isinstance(detail, dict) else None
+        if isinstance(message, str) and message:
+            found = message
+    return found
+
+
+RESET_CLOCK = re.compile(r"try again at (?:([a-z]{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?,? (\d{4}),? )?(\d{1,2}):(\d{2})\s*([ap]m)", re.I)
+RESET_SPAN = re.compile(r"try again in ((?:\d+(?:\.\d+)?\s*[a-z]+[\s,]*)+)", re.I)
+SPAN_PARTS = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hours?|d|days?)\b", re.I)
+
+
+def reset_after_us(message, *, now=None, margin_seconds=60):
+    """How long until the time the program names, or None when it names none. It uses local time and whole minutes."""
+    now = now or datetime.now().astimezone()
+    if match := RESET_CLOCK.search(message):
+        month, day, year, hour, minute, half = match.groups()
+        try:
+            clock = datetime.strptime(f"{hour}:{minute} {half}", "%I:%M %p")
+            until = now.replace(hour=clock.hour, minute=clock.minute, second=0, microsecond=0)
+            if month:
+                date = datetime.strptime(f"{month} {day} {year}", "%b %d %Y")
+                until = until.replace(year=date.year, month=date.month, day=date.day)
+            elif now - until > timedelta(hours=12):
+                until += timedelta(days=1)
+        except ValueError:
+            return None
+        seconds = max(0, (until - now).total_seconds())
+    elif match := RESET_SPAN.search(message):
+        units = {"ms": .001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+        seconds = 0
+        for number, unit in SPAN_PARTS.findall(match.group(1)):
+            unit = unit.lower()
+            size = .001 if unit == "ms" or unit.startswith("milli") else units[unit[0]]
+            seconds += float(number) * size
+        if not seconds:
+            return None
+    else:
+        return None
+    return round((seconds + margin_seconds) * 1_000_000)
+
+
+def chatgpt_cli_error(message):
+    """Sort the program's error message. It can hold private text, so only our own words are passed on."""
+    text = message.lower()
+
+    def contains(*terms):
+        return any(term in text for term in terms)
+
+    if contains("usage limit", "out of credits", "spend cap", "spend limit", "quota"):
+        # Not one of the short faults: the job waits for the reset instead of asking again in seconds.
+        return ProviderError("provider_usage_limit", "Your ChatGPT limit is used up.", stage="model", status=429,
+                             retryable=True, retry_after_us=reset_after_us(message))
+    if contains("content_filter", "content policy"):
+        return ProviderError("provider_content_blocked", "ChatGPT declined this content. Choose a different source.", stage="model")
+    match = re.search(r"\bstatus(?: code)?:? (\d{3})\b", text)
+    status = int(match.group(1)) if match else None
+    if status == 429 or (status is None and contains("rate limit", "too many requests")):
+        return ProviderError("provider_rate_limited", "ChatGPT is limiting requests for a moment.", stage="model", status=429,
+                             retryable=True, retry_after_us=reset_after_us(message, margin_seconds=0))
+    if (status in {408, 500, 502, 503, 504, 520, 522, 524, 529} or (status is None and contains(
+            "at capacity", "capacity unavailable", "overloaded", "high demand", "server error", "temporarily unavailable"))):
+        return ProviderError("provider_unavailable", "ChatGPT is busy or briefly unavailable.", stage="model", retryable=True)
+    if status in {401, 403} or (status is None and contains("not logged in", "log in", "login", "sign in", "unauthorized")):
+        return ProviderError("provider_authentication", SIGN_IN, stage="model", status=status, retryable=True)
+    if status is None and contains("stream disconnected", "stream closed", "error sending request", "connection", "connect error",
+                                   "timed out", "timeout", "network", "dns error"):
+        return ProviderError("provider_connection", "The connection to ChatGPT was interrupted.", stage="model", retryable=True)
+    return ProviderError("provider_request_failed", "Codex could not complete the request. Check CLI version and model access.",
+                         stage="model")
 
 
 def agentrouter_cli_error(diagnostic):

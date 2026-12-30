@@ -24,6 +24,7 @@ from app.domain.base import new_id, utc_now
 from app.domain.execution import ExecutionCall, ExecutionUsage, ResourceStatus
 from app.domain.records import Asset
 from app.storage import tables as t
+from app.storage.database import begin_writing, is_busy, patient_writes
 from app.storage.repository import StoreError
 
 _execution = ContextVar("clipr_execution", default=None)
@@ -104,7 +105,7 @@ class ResourceService:
     @contextmanager
     def transaction(self):
         with committed_logs(), self.engine.connect() as connection:
-            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            begin_writing(connection)
             try:
                 yield connection
                 connection.commit()
@@ -330,6 +331,14 @@ class ResourceService:
             if measured(self.owned_bytes, paths) > record.max_generated_bytes:
                 raise StoreError("job_storage_budget", "This job exceeded its generated-media budget. Original assets are preserved.", 413)
 
+    def extend_deadline(self, connection, job_id, duration_us):
+        """Time spent waiting for something outside Clipr does not use up the job's own time."""
+        record, _ = self._record(connection, job_id)
+        record.deadline_at += timedelta(microseconds=max(0, duration_us))
+        connection.execute(t.executions.update().where(t.executions.c.id == record.id).values(
+            deadline_us=time_us(record.deadline_at), record=record.model_dump(mode="json")))
+        return record
+
     def finish_job(self, connection, job_id, state):
         row = connection.execute(sa.select(t.executions.c.record).where(t.executions.c.job_id == job_id)).scalar_one_or_none()
         if row:
@@ -489,15 +498,18 @@ class ExecutionContext:
     def _monitor(self):
         last_heartbeat = time.monotonic()
         while not self.stopped.wait(.1):
+            asked = time.monotonic()
             try:
                 # Keep an in-flight adapter's slot occupied even after its
                 # deadline. It is released only once the adapter has unwound.
                 if time.monotonic() - last_heartbeat >= self.service.settings.worker_heartbeat_seconds:
                     self.service.heartbeat(self)
-                    last_heartbeat = time.monotonic()
+                    last_heartbeat = asked
                 if self.failure is None:
                     self.check()
             except Exception as error:
+                if is_busy(error) and time.monotonic() - last_heartbeat < self.service.settings.worker_lease_seconds:
+                    continue  # The claim is still good. Ask again.
                 with self.lock:
                     self.failure = self.failure or error
 
@@ -556,7 +568,13 @@ class ExecutionContext:
         if (generated or additional_bytes) and shutil.disk_usage(self.service.store.root).free < additional_bytes + self.service.settings.import_disk_reserve_bytes:
             self.abort(StoreError("execution_disk_capacity", "Free disk space reached the configured media reserve.", 429, retryable=True))
         if save:
-            self.service.save_statistics(self)
+            try:
+                with patient_writes(0):
+                    self.service.save_statistics(self)
+            except sa.exc.OperationalError as error:
+                # These counts are saved again shortly. The heartbeat decides whether the claim is lost.
+                if not is_busy(error):
+                    raise
 
     @contextmanager
     def capacity(self, resource, *, key="", busy_code=None):
