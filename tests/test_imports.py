@@ -316,7 +316,7 @@ def test_youtube_download_can_outlast_provider_timeout(api, media, monkeypatch, 
     get_settings.cache_clear()
     timeouts = []
 
-    def child(args, *, timeout, monitor):
+    def child(args, *, timeout, monitor, resource):
         timeouts.append(timeout)
         # A successful transport must also pass the retry wrapper's post-call check.
         time.sleep(1.1)
@@ -416,7 +416,7 @@ def test_advancing_youtube_download_survives_the_old_transfer_and_job_cutoffs(ap
     source = media / "landscape_audio.mp4"
     full_decode = asset_service.validate_media
 
-    def child(args, *, timeout, monitor):
+    def child(args, *, timeout, monitor, resource):
         nonlocal now
         assert 7100 < timeout <= 7200
         if entry != "legacy":
@@ -490,7 +490,7 @@ def test_youtube_watchdog_distinguishes_stalled_media_from_the_hard_cap(environm
     for module in (import_limits, youtube):
         monkeypatch.setattr(module, "time", clock)
 
-    def child(args, *, timeout, monitor):
+    def child(args, *, timeout, monitor, resource):
         nonlocal now
         assert 11 < timeout <= 12
         folder = Path(args[-1]).parent

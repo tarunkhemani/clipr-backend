@@ -474,9 +474,10 @@ class JobQueue:
                 attempt_id=attempt.id, worker_id=worker_id,
                 results=stage_results(row["results"]))
 
-    def _active(self, connection, claim, *, allow_cancel=False):
+    def _active(self, connection, claim, *, allow_cancel=False, results=True):
+        """Set results=False for the frequent checks: a long video's saved results are megabytes to read."""
         now = time_us(self.clock())
-        row = connection.execute(sa.select(t.job_queue).where(t.job_queue.c.job_id == claim.job.id,
+        row = connection.execute(sa.select(t.job_queue if results else t.job_queue.c.job_id).where(t.job_queue.c.job_id == claim.job.id,
             t.job_queue.c.state == "running", t.job_queue.c.worker_id == claim.worker_id,
             t.job_queue.c.attempt_id == claim.attempt_id, t.job_queue.c.lease_expires_us > now)).mappings().one_or_none()
         slot = connection.execute(sa.select(t.worker_slots.c.name).where(t.worker_slots.c.name == SLOT,
@@ -494,11 +495,11 @@ class JobQueue:
 
     def assert_active(self, claim, *, connection=None):
         with (self.engine.connect() if connection is None else nullcontext(connection)) as connection:
-            self._active(connection, claim)
+            self._active(connection, claim, results=False)
 
     def waiting(self, claim, resource):
         with self.transaction() as connection:
-            job, _, _ = self._active(connection, claim)
+            job, _, _ = self._active(connection, claim, results=False)
             if job.waiting_for != resource:
                 job.waiting_for, job.updated_at = resource, self.clock()
                 self._save(connection, job)
@@ -508,7 +509,7 @@ class JobQueue:
 
     def report_progress(self, claim, fraction):
         with self.transaction() as connection:
-            job, stage, _ = self._active(connection, claim)
+            job, stage, _ = self._active(connection, claim, results=False)
             if stage.progress < fraction < 1:
                 stage.progress, job.updated_at = fraction, self.clock()
                 self._save(connection, job)
@@ -524,7 +525,7 @@ class JobQueue:
 
     def heartbeat(self, claim):
         with self.transaction() as connection:
-            job, stage, _ = self._active(connection, claim, allow_cancel=True)
+            job, stage, _ = self._active(connection, claim, allow_cancel=True, results=False)
             now = self.clock()
             expires = now + timedelta(seconds=self.settings.worker_lease_seconds)
             stage.attempts[-1].heartbeat_at, stage.attempts[-1].lease_expires_at = now, expires

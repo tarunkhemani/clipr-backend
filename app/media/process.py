@@ -83,7 +83,7 @@ class ProcessResult:
 
 def run_process(args: Sequence[str], *, timeout: float = 120, cancel: threading.Event | None = None,
                 progress: Callable[[str], None] | None = None, capture_limit: int = 2_000_000,
-                monitor: Callable[[], None] | None = None) -> ProcessResult:
+                monitor: Callable[[], None] | None = None, resource: str = "render") -> ProcessResult:
     from app.storage.resource_service import capacity, current_execution, execution_timeout
     context = current_execution()
     def supervise():
@@ -91,7 +91,7 @@ def run_process(args: Sequence[str], *, timeout: float = 120, cancel: threading.
             context.check()
         if monitor is not None:
             monitor()
-    with capacity("render"):
+    with capacity(resource):
         if context is not None:
             context.check(force=True)
         result = run_supervised(args, timeout=execution_timeout(timeout), cancel=cancel, progress=progress,

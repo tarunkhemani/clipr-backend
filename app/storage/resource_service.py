@@ -30,6 +30,8 @@ _execution = ContextVar("clipr_execution", default=None)
 _held_capacity = ContextVar("clipr_held_capacity", default=())
 _writer_connection = ContextVar("clipr_writer_connection", default=None)
 MEDIA_DIRECTORIES = ("uploads", "downloads", "clips", "shorts", "tmp")
+# Files are counted again this often while a step runs, and always before a file is added or published.
+COUNT_SECONDS = 1.0
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -473,7 +475,7 @@ class ExecutionContext:
         self.lock, self.stopped = threading.RLock(), threading.Event()
         self.files_lock = threading.RLock()
         self.wait_lock = threading.Lock()
-        self.last_saved = self.last_global = self.last_owner = 0.0
+        self.last_saved = self.last_count = self.last_owner = float("-inf")
         self.waiters = {}
 
     def open(self):
@@ -535,14 +537,15 @@ class ExecutionContext:
             self.last_owner = now
         storage_limit = self.service.settings.local_max_storage_bytes
         with self.files_lock:
-            generated = measured(self.service.owned_bytes, paths)
-            stored = measured(self.service.stored_media_bytes) if storage_limit and (force or now - self.last_global >= .25) else self.stored_bytes
+            count = force or additional_bytes or now - self.last_count >= COUNT_SECONDS
+            if count:
+                self.generated_bytes = measured(self.service.owned_bytes, paths)
+                if storage_limit:
+                    self.stored_bytes = measured(self.service.stored_media_bytes)
+                self.last_count = time.monotonic()
+            generated, stored = self.generated_bytes, self.stored_bytes
         with self.lock:
-            self.generated_bytes = generated
             self.peak_bytes = max(self.peak_bytes, generated)
-            if force or now - self.last_global >= .25:
-                self.stored_bytes = stored
-                self.last_global = now
             save = persist and (force or now - self.last_saved >= .25)
             if save:
                 self.last_saved = now
@@ -568,7 +571,7 @@ class ExecutionContext:
         waiting = False
         try:
             while True:
-                self.check(force=True)
+                self.check(force=not waiting)
                 lease_id = self.service.acquire(self, resource, key)
                 if lease_id is not None:
                     break

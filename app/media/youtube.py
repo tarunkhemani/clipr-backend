@@ -185,7 +185,7 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
             return
         last_check = now
         limits.remaining(started)
-        limits.check_disk(attempt.directory)
+        limits.check_disk(attempt.directory, force=False)
         if progress_path:
             try:
                 value = json.loads(progress_path.read_text(encoding="ascii"))
@@ -225,7 +225,8 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
     process_error = None
     try:
         run_process([sys.executable, "-B", str(BACKEND_ROOT / "tools/download_source.py"), str(request_path)],
-                    timeout=retry_timeout(limits.remaining(started)), monitor=monitor)
+                    timeout=retry_timeout(limits.remaining(started)), monitor=monitor,
+                    resource="import")  # A long transfer must not keep previews waiting for the render place.
     except MediaError as error:
         if error.code != "process_failed":
             raise

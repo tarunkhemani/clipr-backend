@@ -146,7 +146,7 @@ def test_the_page_is_told_which_piece_and_how_much_of_the_check_is_done(api, med
         value = client.get(f"/status/{job.id}").json()
         seen.append((value["progress"], value["message"], value.get("progress_detail")))
 
-    def child(args, *, timeout, monitor):
+    def child(args, *, timeout, monitor, resource):
         payload = json.loads(Path(args[-1]).read_text())
         now = [youtube.time.monotonic()]
         monkeypatch.setattr(youtube, "time", type("Clock", (), {"monotonic": staticmethod(lambda: now[0])}))
