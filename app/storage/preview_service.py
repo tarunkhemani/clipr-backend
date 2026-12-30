@@ -9,10 +9,11 @@ from app.domain.preview import PreviewRequest
 from app.domain.records import CaptionSidecars, Export, MediaMetadata, Provenance
 from app.media.ass_captions import render_srt
 from app.media.captions import track_from_sequence
-from app.media.export import EXPORT_VERSION
+from app.media.export import EXPORT_VALIDATOR_VERSION, EXPORT_VERSION
 from app.media.preview import PREVIEW_VERSION, preview_spec, render_preview
+from app.media.render_capture import checked_render
 from app.media.versions import render_fingerprints
-from app.storage.asset_service import AssetService, CAPTION_SIDECAR_VALIDATOR_VERSION, inspect_asset, sha256_file
+from app.storage.asset_service import AssetService, CAPTION_SIDECAR_VALIDATOR_VERSION, inspect_asset, media_record, sha256_file
 from app.storage.repository import StoreError
 from app.storage.resource_service import bounded_operation, capacity
 
@@ -124,11 +125,15 @@ class PreviewService:
                 if with_sidecars:
                     ass_path = Path(attempt.path(".ass"))
                     options["capture_ass"] = ass_path.write_bytes
-                render_preview(sequence, paths, temporary, mode=request.mode, export_spec=final,
-                               captions=captions, image_asset_ids=images, **options)
-                metadata, media_type = inspect_asset(temporary)
+                with checked_render(temporary, EXPORT_VALIDATOR_VERSION) as validation:
+                    render_preview(sequence, paths, temporary, mode=request.mode, export_spec=final,
+                                   captions=captions, image_asset_ids=images, **options)
+                    checked = validation()
+                metadata, media_type = media_record(checked.metadata) if checked else inspect_asset(temporary)
                 asset = self.assets._record(temporary, metadata, media_type,
                     Provenance(origin="derived", parent_asset_ids=sorted(paths)))
+                if checked:
+                    checked.verify_hash(asset.sha256)
                 published, sidecars = [], {}
                 try:
                     self._publish(attempt, temporary, asset, paths, published)

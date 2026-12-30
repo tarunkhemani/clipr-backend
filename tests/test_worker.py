@@ -575,8 +575,8 @@ def test_automatic_clip_reuses_only_completed_validation_for_unchanged_bytes(rep
                        WorkPlan(workflow="clip_extraction", stages=["render"]))
     source = repo.asset_path(original.id)[1]
     directory = repo.store.root / "clips" / job.id
-    decodes, count_frames = [], []
-    decode, count, extract = probe.run_process, export.run_process, clipper.extract_clip
+    decodes, extract = [], clipper.extract_clip
+    decode = probe.run_process
     validate_export = export.validate_export
 
     def observe_decode(args, **kwargs):
@@ -584,17 +584,13 @@ def test_automatic_clip_reuses_only_completed_validation_for_unchanged_bytes(rep
             decodes.append(args)
         return decode(args, **kwargs)
 
-    def observe_count(args, **kwargs):
-        if "-count_frames" in args:
-            count_frames.append(args)
-        return count(args, **kwargs)
-
-    def verify_export(*args):
-        validate_export(*args)
+    def verify_export(media, pictures, *args):
+        validate_export(media, pictures, *args)
         if fault == "interrupted_validation":
             raise MediaError("validation_interrupted", "Fixture interrupted export checks.", stage="validation")
         if fault == "changed_during_validation":
-            change_file_without_changing_size_or_mtime(args[0])
+            made, = (repo.store.root / "tmp").glob("*/*.mp4")
+            change_file_without_changing_size_or_mtime(made)
 
     def alter(path):
         if fault.endswith("_changed"):
@@ -623,12 +619,11 @@ def test_automatic_clip_reuses_only_completed_validation_for_unchanged_bytes(rep
             return clip_results(context, [item])
 
     monkeypatch.setattr(probe, "run_process", observe_decode)
-    monkeypatch.setattr(export, "run_process", observe_count)
     monkeypatch.setattr(export, "validate_export", verify_export)
     monkeypatch.setattr(clipper, "extract_clip", after_validation)
     assert Worker(repo, handler=render).run_once()
     job = repo.get_job(job.id)
-    assert len(decodes) == len(count_frames) == 1
+    assert len(decodes) == 1  # It also counts the pictures.
     if fault in {"none", "silent"}:
         assert job.state == "completed"
         asset, path = AssetService(repo).resolve(repo.resolve_alias("clip", job.id, 1))

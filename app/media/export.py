@@ -6,7 +6,6 @@ heads/tails. Audio retains its timestamps and fills uncovered intervals with
 silence. Neither -shortest nor timestamp shifting determines the edit duration.
 """
 from fractions import Fraction
-import json
 import math
 from pathlib import Path
 
@@ -21,8 +20,7 @@ from app.media.arcade_split import (REEL_FRAMES, STOCK_CREDIT, STOCK_ID, acceler
                                   resolve_loop, source_panel_height)
 from app.media.errors import MediaError
 from app.media.framing import framing_filters, layout_mode, panel_filters, project_protected_area, reserved_panels
-from app.media.probe import MediaStream, binary, probe_media, validate_image
-from app.media.process import run_process
+from app.media.probe import MediaStream, probe_media, validate_image
 from app.media.render import render_media
 from app.media.speech_audio import measured_audio_origin
 from app.media.versions import reel_export_enabled
@@ -30,6 +28,9 @@ from app.media.versions import reel_export_enabled
 LEGACY_EXPORT_VERSION = "ass-original-export-v4"
 EXPORT_VERSION = "ass-original-export-v5"
 EXPORT_VALIDATOR_VERSION = "decode-frame-count-export-v1"
+SEEK_EARLY_US = 2_000_000
+# Every packet in these files carries its own time, so a jump lands exactly. MP3 and raw AAC only estimate it.
+TIMED_FORMATS = {"mov", "matroska"}
 
 
 def fail(code, message):
@@ -60,7 +61,7 @@ def _video_clock(video, offset, rate):
     return [f"settb=expr=1/{denominator}", f"setpts=PTS-({offset * denominator})"]
 
 
-def validate_export(path, media, spec, has_audio, clip_rate=NORMAL_RATE):
+def validate_export(media, pictures, spec, has_audio, clip_rate=NORMAL_RATE):
     video, audio, rate = media.video, media.audio, spec.frame_rate.fraction()
     clock = OutputClock(spec, clip_rate)
     if (video.width, video.height, video.codec, video.pixel_format) != (spec.width, spec.height, "h264", "yuv420p"):
@@ -70,13 +71,9 @@ def validate_export(path, media, spec, has_audio, clip_rate=NORMAL_RATE):
     expected_duration = Fraction(clock.frame_count * 1_000_000, 1) / rate
     if video.duration_us is None or abs(video.duration_us - expected_duration) > 2:
         raise fail("export_video_timing", "Encoded video duration does not match its frame grid.")
-    counted = run_process([binary("ffprobe"), "-v", "error", "-threads", "2", "-select_streams", "v:0", "-count_frames",
-                          "-show_entries", "stream=nb_read_frames", "-of", "json", str(path)], timeout=600)
-    try:
-        count = int(json.loads(counted.stdout)["streams"][0]["nb_read_frames"])
-    except (ValueError, KeyError, IndexError, TypeError) as error:
-        raise fail("export_video_timing", "Encoded video frame count could not be verified.") from error
-    if count != clock.frame_count:
+    if pictures is None:
+        raise fail("export_video_timing", "Encoded video frame count could not be verified.")
+    if pictures != clock.frame_count:
         raise fail("export_video_timing", "Encoded video is missing expected timeline frames.")
     if has_audio:
         if not audio or (audio.codec, audio.sample_rate, audio.channels) != ("aac", spec.sample_rate, spec.channels):
@@ -144,8 +141,13 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
             seek_us = interval.start_us
             if media.video.duration_us is not None and media.video.start_us is not None:
                 seek_us = min(seek_us, media.video.start_us - media.start_us + media.video.duration_us)
-            if seek_us > 2_000_000:
-                args.extend(["-ss", seconds_text(seek_us - 2_000_000), "-noaccurate_seek"])
+            if seek_us > SEEK_EARLY_US:
+                args.extend(["-ss", seconds_text(seek_us - SEEK_EARLY_US), "-noaccurate_seek"])
+        elif kind == "audio" and media.video and media.start_us is not None and TIMED_FORMATS & set(media.format_name.split(",")):
+            # The same jump for sound. The early start lets the decoder and the resampler settle;
+            # the kept timestamps decide the exact sample. A jump after the last sound gives silence.
+            if interval.start_us > SEEK_EARLY_US:
+                args.extend(["-ss", seconds_text(interval.start_us - SEEK_EARLY_US), "-noaccurate_seek"])
         args.extend(["-i", path])
         inputs.append(path)
         return index, media, media_origin(path, media)
@@ -301,7 +303,7 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
         from app.media.render_capture import captures_clip_validation, record_render
         result = render_media(options, output_path, inputs=inputs, required=("video", "audio") if audio_labels else ("video",),
                             timeout=600, cancel=cancel, progress=progress, use_job_deadline=True,
-                            validate=lambda path, media: validate_export(path, media, spec, bool(audio_labels), clip_rate),
+                            validate=lambda path, media, pictures: validate_export(media, pictures, spec, bool(audio_labels), clip_rate),
                             validation_version=EXPORT_VALIDATOR_VERSION if captures_clip_validation() else None)
         if capture_ass is not None and output_captions is not None:
             capture_ass(subtitle.read_bytes())

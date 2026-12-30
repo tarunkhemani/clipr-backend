@@ -155,6 +155,7 @@ class Attempt:
 @contextmanager
 def staged_output(output_path, *, inputs=(), required=("video",), image=False, cancel=None, validate=None,
                   validation_version=None):
+    """`validate` gets the path, the metadata and the number of pictures, all from one decode of the file."""
     from app.media.probe import validate_media, validate_image
     store = AssetStore()
     destination = store.output(output_path, inputs=inputs)
@@ -166,9 +167,11 @@ def staged_output(output_path, *, inputs=(), required=("video",), image=False, c
         def validator(path):
             nonlocal checked
             before = sha256_file(path) if validation_version else None
-            metadata = validate_image(path) if image else validate_media(path, required=required)
+            pictures = [] if validate is not None and not image else None
+            metadata = validate_image(path) if image else validate_media(
+                path, required=required, **({} if pictures is None else {"pictures": pictures}))
             if validate is not None:
-                validate(path, metadata)
+                validate(path, metadata, pictures[0] if pictures else None)
             if before is not None:
                 from app.media.render_capture import RenderValidation
                 checked = RenderValidation(validation_version, required, before, metadata)

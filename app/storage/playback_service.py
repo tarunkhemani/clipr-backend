@@ -18,15 +18,15 @@ from app.domain.records import MediaMetadata, Provenance
 from app.domain.timeline import BIG_LOOK, Sequence
 from app.media.arcade_split import picture_spec
 from app.media.captions import entries_from_transcript, track_from_entries, track_from_sequence
-from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION, render_sequence
+from app.media.export import EXPORT_VALIDATOR_VERSION, EXPORT_VERSION, LEGACY_EXPORT_VERSION, render_sequence
 from app.media.frames import extract_source_frame
 from app.media.framing import resized_crop_x
 from app.media.preview import preview_spec
 from app.media.probe import probe_media
-from app.media.render_capture import path_key
+from app.media.render_capture import checked_render, path_key
 from app.media.versions import render_fingerprints
 from app.storage import tables as t
-from app.storage.asset_service import AssetService, PLAYBACK_VALIDATOR_VERSION, inspect_asset, sha256_file
+from app.storage.asset_service import AssetService, PLAYBACK_VALIDATOR_VERSION, inspect_asset, media_record, sha256_file
 from app.storage.repository import StoreError
 from app.storage.resource_service import bounded_operation, capacity, check_execution
 from app.storage.retention_service import assert_output_current
@@ -300,10 +300,12 @@ class PlaybackService:
         recipe = self._recipe(job, asset_id)
         return self._prepared(recipe) or self._manifest(recipe)
 
-    def _publish_media(self, attempt, temporary, *, parents, image=False):
-        metadata, media_type = inspect_asset(temporary, image=image)
+    def _publish_media(self, attempt, temporary, *, parents, image=False, checked=None):
+        metadata, media_type = media_record(checked.metadata) if checked else inspect_asset(temporary, image=image)
         asset = self.assets._record(temporary, metadata, media_type,
             Provenance(origin="derived", parent_asset_ids=sorted(parents)))
+        if checked:
+            checked.verify_hash(asset.sha256)
         destination = self.store.root / "clips" / f"{asset.id}{Path(temporary).suffix}"
         def validate(path):
             if sha256_file(path) != asset.sha256:
@@ -343,19 +345,24 @@ class PlaybackService:
                         picture_spec(recipe.spec, sequence.arcade_loop), picture_spec(spec, sequence.arcade_loop))
                 with self.store.attempt() as attempt:
                     temporary = attempt.path(".mp4")
-                    render_sequence(sequence, paths, temporary, spec=spec, captions=None, fit=recipe.fit,
-                        loop_asset_ids=recipe.loop_asset_ids, image_asset_ids=recipe.image_asset_ids, crop_x=crop_x,
-                        clip_rate=recipe.clip_rate, gameplay_rate=recipe.gameplay_rate)
-                    clean = self._publish_media(attempt, temporary, parents=source_ids(recipe.sequence))
+                    with checked_render(temporary, EXPORT_VALIDATOR_VERSION) as validation:
+                        render_sequence(sequence, paths, temporary, spec=spec, captions=None, fit=recipe.fit,
+                            loop_asset_ids=recipe.loop_asset_ids, image_asset_ids=recipe.image_asset_ids, crop_x=crop_x,
+                            clip_rate=recipe.clip_rate, gameplay_rate=recipe.gameplay_rate)
+                        checked = validation()
+                    clean = self._publish_media(attempt, temporary, parents=source_ids(recipe.sequence), checked=checked)
                     published.append(clean)
                     captioned_id = None
                     if has_captioned_preview(recipe):
                         temporary = attempt.path(".mp4")
-                        render_sequence(sequence, paths, temporary, spec=spec, captions=recipe.captions, fit=recipe.fit,
-                            loop_asset_ids=recipe.loop_asset_ids, image_asset_ids=recipe.image_asset_ids, crop_x=crop_x,
-                            caption_exclusions=recipe.caption_exclusions, caption_canvas=(recipe.spec.width, recipe.spec.height),
-                            clip_rate=recipe.clip_rate, gameplay_rate=recipe.gameplay_rate)
-                        captioned = self._publish_media(attempt, temporary, parents=source_ids(recipe.sequence) | {recipe.output_asset_id})
+                        with checked_render(temporary, EXPORT_VALIDATOR_VERSION) as validation:
+                            render_sequence(sequence, paths, temporary, spec=spec, captions=recipe.captions, fit=recipe.fit,
+                                loop_asset_ids=recipe.loop_asset_ids, image_asset_ids=recipe.image_asset_ids, crop_x=crop_x,
+                                caption_exclusions=recipe.caption_exclusions, caption_canvas=(recipe.spec.width, recipe.spec.height),
+                                clip_rate=recipe.clip_rate, gameplay_rate=recipe.gameplay_rate)
+                            checked = validation()
+                        captioned = self._publish_media(attempt, temporary, checked=checked,
+                                                        parents=source_ids(recipe.sequence) | {recipe.output_asset_id})
                         published.append(captioned)
                         captioned_id = captioned[0].id
                     thumbnails = []
