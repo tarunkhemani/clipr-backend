@@ -1,6 +1,7 @@
 """Strict, bounded model response contracts and a separately capped repair request."""
 import json
 import math
+import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -14,12 +15,23 @@ from app.storage.resource_service import check_execution
 
 OUTPUT_VERSION = "strict-model-output-v1"
 MAX_RESPONSE_BYTES = 64 * 1024
+SPARE_ENDING = re.compile(r"[\s\]}]*")
 Text = Annotated[str, Field(min_length=1, max_length=2000)]
 Number = Annotated[float, Field(ge=0, le=86_400, allow_inf_nan=False)]
 
 
 class ModelOutputRuleError(ValueError):
     """An application-authored validation hint safe for the provider and the UI."""
+
+
+def model_json(raw):
+    """Read strict JSON, and forgive closing brackets too many at its end. They add nothing and leave nothing out."""
+    try:
+        return strict_json(raw)
+    except json.JSONDecodeError as error:
+        if error.msg != "Extra data" or not SPARE_ENDING.fullmatch(raw, error.pos):
+            raise
+        return strict_json(raw[:error.pos])
 
 
 class ClipDetails(BaseModel):

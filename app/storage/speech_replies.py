@@ -15,6 +15,7 @@ from app.domain.hashing import digest
 from app.media.errors import MediaError
 
 FOLDER = "speech-replies"
+WEB_NOTES_FOLDER = "web-notes"  # What a search found about a video, kept in the same way.
 MAX_TOTAL_BYTES = 256 * 1024 * 1024  # About a thousand hours of speech.
 NAME = re.compile(r"[0-9a-f]{64}\.json\.gz")
 
@@ -25,11 +26,11 @@ def reply_key(sound_sha256, provider, *, language=None):
 
 
 class SpeechReplies:
-    def __init__(self, store, days):
-        self.store, self.days = store, days
+    def __init__(self, store, days, folder=FOLDER):
+        self.store, self.days, self.folder = store, days, folder
 
     def _path(self, key):
-        return self.store.check(self.store.root / FOLDER / f"{key}.json.gz")
+        return self.store.check(self.store.root / self.folder / f"{key}.json.gz")
 
     def find(self, key, max_bytes):
         if not self.days:
@@ -64,11 +65,11 @@ class SpeechReplies:
                     pass
 
 
-def prune_replies(root, days, *, now=None):
+def prune_replies(root, days, folder=FOLDER, *, now=None):
     """Remove replies older than `days`, and the oldest ones when they take too much room. Other files stay."""
     now, total = now or time.time(), 0
     try:
-        entries = [(entry.stat(follow_symlinks=False), entry) for entry in os.scandir(Path(root) / FOLDER)
+        entries = [(entry.stat(follow_symlinks=False), entry) for entry in os.scandir(Path(root) / folder)
                    if entry.is_file(follow_symlinks=False) and (NAME.fullmatch(entry.name) or re.fullmatch(r"[0-9a-f]{32}\.tmp", entry.name))]
         for info, entry in sorted(entries, key=lambda item: -item[0].st_mtime):
             old = now - info.st_mtime > (3600 if entry.name.endswith(".tmp") else days * 86_400)

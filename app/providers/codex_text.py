@@ -200,6 +200,10 @@ def reset_after_us(message, *, now=None, margin_seconds=60):
     return round((seconds + margin_seconds) * 1_000_000)
 
 
+MODEL_REFUSED = ("Your ChatGPT plan does not offer the chosen model. Set CLIPR_CODEX_MODEL to a model that `codex` lists, "
+                 "then restart Clipr.")
+
+
 def chatgpt_cli_error(message):
     """Sort the program's error message. It can hold private text, so only our own words are passed on."""
     text = message.lower()
@@ -213,6 +217,9 @@ def chatgpt_cli_error(message):
                              retryable=True, retry_after_us=reset_after_us(message))
     if contains("content_filter", "content policy"):
         return ProviderError("provider_content_blocked", "ChatGPT declined this content. Choose a different source.", stage="model")
+    if "model" in text and contains("is not supported", "does not exist", "model_not_found", "do not have access"):
+        # Which models a ChatGPT login may use depends on its plan, and can change.
+        return ProviderError("provider_model_unavailable", MODEL_REFUSED, stage="model")
     match = re.search(r"\bstatus(?: code)?:? (\d{3})\b", text)
     status = int(match.group(1)) if match else None
     if status == 429 or (status is None and contains("rate limit", "too many requests")):

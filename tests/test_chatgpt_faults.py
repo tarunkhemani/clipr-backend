@@ -47,7 +47,7 @@ def test_a_short_fault_may_be_tried_again(monkeypatch, message, code, returncode
 @pytest.mark.parametrize("message,code", [
     ("unexpected status 401 Unauthorized: Missing bearer", "provider_authentication"),
     ("Your access token could not be refreshed. Please log out and sign in again.", "provider_authentication"),
-    ("unexpected status 400 Bad Request: the model is not supported when using Codex with a ChatGPT account", "provider_request_failed"),
+    ("unexpected status 400 Bad Request: the model is not supported when using Codex with a ChatGPT account", "provider_model_unavailable"),
     ("stream disconnected before completion: Incomplete response returned, reason: content_filter", "provider_content_blocked"),
     ("something new", "provider_request_failed"),
 ])

@@ -5,7 +5,7 @@ import time
 
 from sqlalchemy.exc import OperationalError
 
-from app.storage.speech_replies import prune_replies
+from app.storage.speech_replies import WEB_NOTES_FOLDER, prune_replies
 from app.core.failures import failure_scope, prune
 from app.domain.base import new_id
 from app.core.observability import log_event, trace_scope
@@ -103,6 +103,7 @@ class Worker:
             if self.queue.settings.failure_details_days:
                 prune(self.queue.repository.store.root, self.queue.settings.failure_details_days)
             prune_replies(self.queue.repository.store.root, self.queue.settings.keep_transcripts_days)
+            prune_replies(self.queue.repository.store.root, self.queue.settings.keep_web_notes_days, WEB_NOTES_FOLDER)
 
     def run_once(self):
         self.queue.touch_worker(self.worker_id)

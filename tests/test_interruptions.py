@@ -240,6 +240,10 @@ def test_a_login_refused_by_chatgpt_stops_before_transcription_but_only_once(mon
         chatgpt_ready(context(1, "provider_authentication"))
     assert caught.value.code == "provider_authentication"
     chatgpt_ready(context(2, "provider_authentication"))
+    with pytest.raises(ProviderError) as caught:  # Every request would be refused, so nothing is transcribed first.
+        chatgpt_ready(context(1, "provider_model_unavailable"))
+    assert caught.value.code == "provider_model_unavailable" and "CLIPR_CODEX_MODEL" in str(caught.value)
+    chatgpt_ready(context(2, "provider_model_unavailable"))
     chatgpt_ready(context(1, "provider_usage_limit"))  # The transcript is made while the limit resets.
 
 

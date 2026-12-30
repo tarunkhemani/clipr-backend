@@ -141,11 +141,47 @@ def test_the_web_lookup_gets_a_third_try_after_short_faults(monkeypatch, faults,
 
     monkeypatch.setattr(web_notes, "generate_text", answer)
     monkeypatch.setattr(web_notes, "pause", lambda _, seconds: waits.append(seconds))
-    context = SimpleNamespace(check=lambda: None, claim=SimpleNamespace(job=SimpleNamespace(id="x")), queue=SimpleNamespace(
-        settings=None, resources=SimpleNamespace(remaining_provider_requests=lambda _: 99)))
+    context = SimpleNamespace(check=lambda: None, claim=SimpleNamespace(job=SimpleNamespace(id="x")),
+        repository=SimpleNamespace(store=None), queue=SimpleNamespace(settings=SimpleNamespace(keep_web_notes_days=0),
+        resources=SimpleNamespace(remaining_provider_requests=lambda _: 99)))
     notes, receipt = web_notes.look_up(context, {"title": "Office party"})
     assert len(calls) == asked and sum(waits) == waited
     assert (receipt["status"] == "found") == (len(faults) == 2) and bool(notes) == (len(faults) == 2)
+
+
+def test_a_second_job_on_the_same_video_does_not_search_again(monkeypatch, tmp_path):
+    import os
+    import time as clock
+    from app.media.assets import AssetStore as Store
+    from app.storage.speech_replies import WEB_NOTES_FOLDER, prune_replies
+    calls = []
+    monkeypatch.setattr(web_notes, "generate_text", lambda contents, **_: calls.append(contents) or SimpleNamespace(
+        text='{"notes":["Maya hosts the show."]}' if "party" in contents else '{"notes":[]}'))
+
+    def look(title, days=3):
+        context = SimpleNamespace(check=lambda: None, claim=SimpleNamespace(job=SimpleNamespace(id="x")),
+            repository=SimpleNamespace(store=Store(tmp_path)), queue=SimpleNamespace(
+                settings=SimpleNamespace(keep_web_notes_days=days), resources=SimpleNamespace(remaining_provider_requests=lambda _: 99)))
+        return web_notes.look_up(context, {"title": title})
+
+    found = ["Maya hosts the show."]
+    assert look("Office party") == (found, {"status": "found"})
+    assert look("Office party") == (found, {"status": "found", "reused": True}) and len(calls) == 1
+    assert look("Office party", days=0)[1] == {"status": "found"} and look("Garden party")[0] == found and len(calls) == 3
+    look("Lunch"), look("Lunch")  # Nothing found is not kept.
+    assert len(calls) == 5
+    folder = tmp_path / WEB_NOTES_FOLDER
+    saved = list(folder.iterdir())
+    assert len(saved) == 2
+    saved[0].write_bytes(b"broken")
+    look("Office party"), look("Garden party")
+    assert len(calls) == 6
+    for path in folder.iterdir():
+        os.utime(path, (clock.time() - 4 * 86400,) * 2)
+    look("Office party")
+    assert len(calls) == 7
+    prune_replies(tmp_path, 3, WEB_NOTES_FOLDER)
+    assert len(list(folder.iterdir())) == 1
 
 
 # Several pieces at once

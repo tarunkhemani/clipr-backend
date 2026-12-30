@@ -81,6 +81,14 @@ class Settings:
     failure_details_days: int = 14
     # Parts of one video that are transcribed at the same time.
     transcription_requests: int = 2
+    # Compare every moment that was found, and check only the winners. False compares at most 12, as before.
+    clip_compare_all: bool = True
+    # Tell the finder when each line starts, and complete a cut that is slightly too short.
+    clip_line_times: bool = True
+    # How many parts of a transcript ChatGPT reads at the same time.
+    selection_requests: int = 2
+    # How long what a web search found about a video is reused. 0 searches for every job.
+    keep_web_notes_days: int = 3
     # Groq's replies are used again when the same sound comes back within this many days. 0 keeps nothing.
     keep_transcripts_days: int = 30
     provider_retry_attempts: int = 3
@@ -306,6 +314,10 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         failure_details_days=bounded("CLIPR_FAILURE_DETAILS_DAYS", Settings.failure_details_days, 0, 90),
         chatgpt_wait_hours=bounded("CLIPR_CHATGPT_WAIT_HOURS", Settings.chatgpt_wait_hours, 0, 168),
         check_chatgpt_login=boolean("CLIPR_CHECK_CHATGPT_LOGIN", Settings.check_chatgpt_login),
+        clip_compare_all=boolean("CLIPR_CLIP_COMPARE_ALL", Settings.clip_compare_all),
+        clip_line_times=boolean("CLIPR_CLIP_LINE_TIMES", Settings.clip_line_times),
+        selection_requests=bounded("CLIPR_SELECTION_REQUESTS", Settings.selection_requests, 1, 2),
+        keep_web_notes_days=bounded("CLIPR_KEEP_WEB_NOTES_DAYS", Settings.keep_web_notes_days, 0, 30),
         transcription_requests=bounded("CLIPR_TRANSCRIPTION_REQUESTS", Settings.transcription_requests, 1, 4),
         keep_transcripts_days=bounded("CLIPR_KEEP_TRANSCRIPTS_DAYS", Settings.keep_transcripts_days, 0, 90),
         provider_retry_attempts=bounded("CLIPR_PROVIDER_RETRY_ATTEMPTS", 3, 1, 5),
