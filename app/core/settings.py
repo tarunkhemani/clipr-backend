@@ -51,6 +51,7 @@ class Settings:
     clip_shot_crop: bool = True
     clip_fast_encode: bool = True
     clip_even_loudness: bool = True
+    join_shots: bool = True
     provider_concurrency: int = 2
     scene_concurrency: int = 3
     job_timeout_seconds: int = 30 * 60
@@ -264,6 +265,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         clip_shot_crop=boolean("CLIPR_CLIP_SHOT_CROP", True),
         clip_fast_encode=boolean("CLIPR_CLIP_FAST_ENCODE", True),
         clip_even_loudness=boolean("CLIPR_CLIP_EVEN_LOUDNESS", True),
+        join_shots=boolean("CLIPR_JOIN_SHOTS", True),
         provider_concurrency=positive("CLIPR_PROVIDER_CONCURRENCY", 2),
         scene_concurrency=positive("CLIPR_SCENE_CONCURRENCY", 3),
         job_timeout_seconds=job_timeout,
