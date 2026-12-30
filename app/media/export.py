@@ -416,7 +416,8 @@ def layout_item(layout, asset_id, source_start_us):
                         framing=layout["framing"], crop=layout["crop"], panels=layout.get("panels", []),
                         framing_review=layout.get("review"),
                         protected_regions=[FramingRegion(timeline=whole, box=face, role="face", origin="automatic")
-                                           for face in layout.get("faces", ())])
+                                           for face in layout.get("faces", ())] + [
+                                           FramingRegion.model_validate(region) for region in layout.get("beside", ())])
 
 
 def render_source(video_path, output_path, spec: ExportSpec, *, source_start_us=0, audio_path=None,

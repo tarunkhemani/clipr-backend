@@ -36,7 +36,10 @@ WEB_NOTES_VERSION = "web-notes-v1"
 MOMENT_LOOK_VERSION = "moment-look-v1"
 EARLIER_SHOT_CROP_VERSION = "shot-crop-v1"  # One crop for each shot, and photos count as people.
 TWO_SIDES_CROP_VERSION = "shot-crop-v2"  # Misses cuts in dark scenes.
-SHOT_CROP_VERSION = "shot-crop-v3"
+DARK_CUTS_CROP_VERSION = "shot-crop-v3"  # Somebody who sits still can count as a photo.
+SHOT_CROP_VERSION = "shot-crop-v4"
+OWN_SUBTITLES_VERSION = "trim-own-subtitles-v1"
+CAPTIONS_BESIDE_FACES_VERSION = "captions-beside-faces-v1"
 CLIP_ENCODING_VERSION = "veryfast-crf16-v1"
 STYLE_DISCOVERY_VERSION_FIELDS = (
     "dialogue_boundaries", "clip_selector", "clip_scan", "clip_prompt", "clip_response", "clip_phrase_review",
@@ -60,7 +63,8 @@ def planned_shot_crop(plan):
 
 def planned_clip_output(plan):
     """How a job's clips are compressed and levelled. Earlier jobs named neither and keep the earlier way."""
-    return {"fast_encode": "clip_encoding" in plan.versions, "even_loudness": "clip_loudness" in plan.versions}
+    return {"fast_encode": "clip_encoding" in plan.versions, "even_loudness": "clip_loudness" in plan.versions,
+            "trim_subtitles": "clip_own_subtitles" in plan.versions, "beside_faces": "clip_caption_faces" in plan.versions}
 
 
 def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_evidence=True, source_scan=None,
@@ -69,7 +73,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                       independent_review=True, audience_ranking=True, shot_analysis=None, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True, big_captions=True,
-                      shot_crop=None, fast_encode=None, even_loudness=None,
+                      shot_crop=None, fast_encode=None, even_loudness=None, trim_subtitles=None, beside_faces=None,
                       background=True, fan_viewer=True, web_notes=None, moment_look=None,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
@@ -99,7 +103,12 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             if settings.clip_shot_crop if shot_crop is None else shot_crop:
                 # A submitted job names its own version.
                 result["clip_shot_crop"] = (shot_crop if isinstance(shot_crop, str)
-                                            else SHOT_CROP_VERSION if settings.clip_dark_cuts else TWO_SIDES_CROP_VERSION)
+                                            else TWO_SIDES_CROP_VERSION if not settings.clip_dark_cuts
+                                            else SHOT_CROP_VERSION if settings.clip_still_people else DARK_CUTS_CROP_VERSION)
+                if settings.clip_trim_subtitles if trim_subtitles is None else trim_subtitles:
+                    result["clip_own_subtitles"] = OWN_SUBTITLES_VERSION
+                if big_captions and (settings.clip_captions_beside_faces if beside_faces is None else beside_faces):
+                    result["clip_caption_faces"] = CAPTIONS_BESIDE_FACES_VERSION
         if settings.clip_fast_encode if fast_encode is None else fast_encode:
             result["clip_encoding"] = CLIP_ENCODING_VERSION
         if settings.clip_even_loudness if even_loudness is None else even_loudness:

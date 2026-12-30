@@ -85,7 +85,7 @@ def process_all_clips(video_path: str, clips_data: list, segments: list, output_
 def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: str, unique_id: str,
                add_captions: bool = True, *, clip_numbers=None, layouts=None, fit_caption_band=True,
                fill_frame=True, arcade_loop="bundled", caption_look="classic", shot_crop=False,
-               fast_encode=False, even_loudness=False):
+               fast_encode=False, even_loudness=False, trim_subtitles=False, beside_faces=False):
     from app.media.ass_captions import left_out_captions
     from app.media.export import EXPORT_VALIDATOR_VERSION
     from app.media.render_capture import relocated_render, render_validation
@@ -142,18 +142,24 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                     from app.domain.export import ExportSpec
                     from app.media.big_captions import clear_of_faces
                     from app.media.captions import seconds_us
-                    from app.media.clip_framing import crowded_halves, plan_clip_framing
+                    from app.media.clip_framing import crowded_halves, marked_items, plan_clip_framing
                     from app.media.export import layout_item
-                    from app.worker.versions import EARLIER_SHOT_CROP_VERSION, SHOT_CROP_VERSION
+                    from app.worker.versions import DARK_CUTS_CROP_VERSION, EARLIER_SHOT_CROP_VERSION, SHOT_CROP_VERSION
                     start_us, full = seconds_us(start), ExportSpec(duration_us=seconds_us(end) - seconds_us(start))
                     canvas = picture_spec(full, arcade_loop)
                     planned = plan_clip_framing(video_path, start_us, canvas, metadata=metadata,
                                                 both_sides=shot_crop != EARLIER_SHOT_CROP_VERSION,
-                                                dark_cuts=shot_crop in (True, SHOT_CROP_VERSION))
+                                                dark_cuts=shot_crop in (True, SHOT_CROP_VERSION, DARK_CUTS_CROP_VERSION),
+                                                still_people=shot_crop in (True, SHOT_CROP_VERSION), trim_subtitles=trim_subtitles,
+                                                # Gameplay can be switched on or off later, and the other picture has its own best crop.
+                                                other=picture_spec(full, not arcade_loop),
+                                                narrow=beside_faces and track is not None)
                     if planned:
                         layouts_by_shot, faces = planned
-                        item["shot_people"] = [{"source": layout["source"], "people": layout["people"]}
-                                               for layout in layouts_by_shot if layout.get("people")]
+                        item["shot_people"] = [{"source": layout["source"], "people": layout.get("people", []),
+                                                **{key: layout.get("instead", layout)[key] for key in ("marks",) if key in layout.get("instead", layout)},
+                                                **{key: layout[key] for key in ("other", "kept") if key in layout}}
+                                               for layout in layouts_by_shot]
                         framing_options = {**({"arcade_loop": arcade_loop} if arcade_loop else {}), "shot_layouts": layouts_by_shot}
                         if track is not None:
                             track = clear_of_faces(track, canvas.width, canvas.height, full.height, faces)
@@ -161,6 +167,11 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                             items = [layout_item(layout, asset_id, start_us) for layout in layouts_by_shot]
                             for number in crowded_halves(items, track, metadata.video, canvas, full.height):
                                 layouts_by_shot[number] = layouts_by_shot[number]["instead"]
+                            if beside_faces:
+                                items = [layout_item(layout, asset_id, start_us) for layout in layouts_by_shot]
+                                for layout, shown in zip(layouts_by_shot, marked_items(items, item["shot_people"], track, metadata.video, canvas, full.height)):
+                                    if not shown.panels:
+                                        layout["beside"] = [region.model_dump() for region in shown.protected_regions]
                 if fast_encode:
                     from app.domain.export import NEW_CLIP_ENCODING, ExportSpec
                     from app.media.captions import seconds_us

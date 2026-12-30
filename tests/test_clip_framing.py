@@ -27,7 +27,7 @@ from app.media.process import run_process
 from app.media.render_capture import capture_renders, path_key
 from app.storage.asset_service import AssetService
 from app.worker.runtime import Worker
-from app.worker.versions import EARLIER_SHOT_CROP_VERSION, SHOT_CROP_VERSION, TWO_SIDES_CROP_VERSION, workflow_versions
+from app.worker.versions import DARK_CUTS_CROP_VERSION, EARLIER_SHOT_CROP_VERSION, SHOT_CROP_VERSION, TWO_SIDES_CROP_VERSION, workflow_versions
 from test_dialogue import URL
 from test_dialogue_discovery import long_payload
 from test_dialogue_ranking import saved_job
@@ -389,7 +389,7 @@ def test_switch_and_earlier_plans_keep_the_previous_crop(environment, tmp_path, 
     get_settings.cache_clear()
     assert not get_settings().clip_shot_crop
     new, old = (workflow_versions("clip_extraction", settings) for settings in (on, off))
-    assert new.pop("clip_shot_crop") == SHOT_CROP_VERSION and new == old
+    assert new.pop("clip_shot_crop") == SHOT_CROP_VERSION and new.pop("clip_own_subtitles") and new.pop("clip_caption_faces") and new == old
     assert workflow_versions("clip_extraction", replace(on, clip_dark_cuts=False))["clip_shot_crop"] == TWO_SIDES_CROP_VERSION
     assert workflow_versions("clip_extraction", on, shot_crop=TWO_SIDES_CROP_VERSION)["clip_shot_crop"] == TWO_SIDES_CROP_VERSION
     # Jobs from session 9 are still accepted, and keep one crop for each shot.
@@ -790,3 +790,230 @@ def test_longer_clip_has_no_black_bars_and_any_person_can_be_chosen(repo, tmp_pa
         assert switched.status_code == 200, switched.text
         assert "fit" not in [item["framing"] for item in client.get(review, params=identity).json()["sequence"]["items"]]
         opened()
+
+
+def test_somebody_who_sits_still_is_not_a_photo(monkeypatch):
+    monkeypatch.setattr(clip_framing, "same_picture", lambda old, new: .995)
+    person = with_pictures((.3, True))
+    alive, = steady_people(person)
+    assert clip_framing.is_photo(alive, person.patches)
+    person.bodies = [[.996]] * len(person.samples)  # The face keeps still, but not the shoulders and hands.
+    assert not clip_framing.is_photo(alive, person.patches, person.bodies)
+    assert living(person, [alive]) == [alive] and living(person, [alive], still_people=False) == []
+    person.bodies = [[.999]] * len(person.samples)
+    assert clip_framing.is_photo(alive, person.patches, person.bodies)
+    monkeypatch.setattr(clip_framing, "same_picture", lambda old, new: .9995)
+    person.bodies = [[.7]] * len(person.samples)  # A face cut out for a graphic, with something moving below it.
+    assert clip_framing.is_photo(alive, person.patches, person.bodies)
+
+
+def test_the_picture_below_a_face_tells_whether_it_moves():
+    rng = np.random.default_rng(3)
+    old = cv2.GaussianBlur(rng.integers(0, 255, (360, 640), np.uint8), (0, 0), 3)
+    small, moved = (.4, .3, .45, .4), old.copy()
+    moved[150:200, 270:300] = moved[150:200, 262:292]
+    assert clip_framing.below_face(old, old, small) > .999 > clip_framing.STILL_BODY > clip_framing.below_face(old, moved, small)
+    assert clip_framing.below_face(old, np.roll(old, 6, axis=1), small) > .999  # Only the camera moved.
+    assert clip_framing.below_face(old, old, (.4, .3, .5, .6)) is None
+
+
+def subtitled(background, text, faces=(40,), *, line=332):
+    """A picture with a subtitle of its own near the bottom."""
+    image = picture(background, faces[0])
+    for x in faces[1:]:
+        image[100:100 + FACE[1], x:x + FACE[0]] = (20, 20, 230)
+    (wide, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, .7, 1)
+    for color, thick in (((0, 0, 0), 5), ((255, 255, 255), 2)):
+        cv2.putText(image, text, ((WIDTH - wide) // 2, line), cv2.FONT_HERSHEY_DUPLEX, .7, color, thick, cv2.LINE_AA)
+    return image
+
+
+LINES = "THE STAFF OPENED", "A NEW READING ROOM", "TO VISITORS", "ON MONDAY MORNING", "AND IT WAS FULL", "BY NOON"
+
+
+def subtitles_in(images):
+    from app.media.own_subtitles import subtitle_rows, text_lines
+    large = (cv2.resize(image, (1280, 720), interpolation=cv2.INTER_CUBIC) for image in images)
+    return subtitle_rows([text_lines(image) for image in large])
+
+
+def test_only_changing_centred_lines_count_as_the_videos_own_subtitles():
+    top, bottom = subtitles_in([subtitled(0, line) for line in LINES for _ in range(4)])
+    assert 305 / HEIGHT < top < 318 / HEIGHT and 332 / HEIGHT < bottom < 345 / HEIGHT
+    assert subtitles_in([subtitled(0, "CHANNEL NEWS")] * 24) is None  # A logo or a sign.
+    assert subtitles_in([subtitled(0, line) for line in LINES] + [picture(0, 40)] * 24) is None  # Too rare.
+    # A logo that is sometimes read only in part, as in a small video.
+    assert subtitles_in([subtitled(0, text) for text in ["CHANNEL NEWS"] * 4 + ["NEWS"] + ["CHANNEL NEWS"] * 4 + ["CHANNEL"] for _ in range(3)]) is None
+    assert subtitles_in([picture(0, 40)] * 24) is None
+
+
+@pytest.mark.parametrize("gameplay", [False, True])
+def test_the_crop_leaves_out_the_videos_own_subtitles(environment, tmp_path, monkeypatch, boxes, gameplay):
+    monkeypatch.setattr(clip_framing, "is_photo", lambda *args: False)
+    source = film(tmp_path / "subtitled.mp4", [subtitled(0, line, (290,)) for line in LINES for _ in range(20)])
+    options = dict(shot_crop=True, arcade_loop=STOCK_ID if gameplay else None, size=dict(width=540, height=960, preset="ultrafast"))
+    for trim in (True, False):
+        path, recipe = render(source, environment.directory("clips"), 0, 4_000_000, monkeypatch, trim_subtitles=trim, **options)
+        crop, = recipe["sequence"].items[0].crop
+        assert (crop.y + crop.height < 318 / HEIGHT) == trim
+        if trim:
+            assert crop.x <= 290 / WIDTH and crop.x + crop.width >= 350 / WIDTH and crop.y + crop.height > 300 / HEIGHT
+        frame = rgb(path)[10].reshape(960, 540, 3).astype(int)
+        part = frame[:picture_spec(ExportSpec(width=540, height=960, duration_us=1), gameplay).height]
+        assert (part[-len(part) // 8:].min(axis=2) > 200).any() != trim  # White letters.
+        if trim:  # No dark line at the edges.
+            assert part[:, 0].max(axis=1).min() > 20 and part[:, -1].max(axis=1).min() > 20 and part[-1].max(axis=1).min() > 20
+
+
+def test_captions_go_around_faces_in_single_shots(environment, tmp_path, monkeypatch, boxes):
+    from app.media.big_captions import COVERED, layout_big, overlap_part
+    monkeypatch.setattr(clip_framing, "is_photo", lambda *args: False)
+
+    def crowd(background, *rows):
+        image = picture(background)
+        for row in rows:
+            image[row:row + 26, 300:326] = (20, 20, 230)
+        return image
+
+    # Nobody, then a small face just where the captions are, then faces nearly everywhere.
+    images = [picture(0)] * 60 + [crowd(1, 200)] * 60 + [crowd(2, *range(40, 340, 38))] * 60
+    source = film(tmp_path / "crowd.mp4", images)
+    words = [{"start": index * .5, "end": index * .5 + .45, "text": "word"} for index in range(12)]
+    size = dict(width=1080, height=1920, preset="ultrafast")
+    places = {}
+    for beside in (False, True):
+        with monkeypatch.context() as patch:
+            path, recipe = render(source, environment.directory("clips"), 0, 6_000_000, patch, size=size, shot_crop=True, add_captions=True,
+                                  segments=words, beside_faces=beside)
+        items, track = recipe["sequence"].items, recipe["captions"]
+        assert track.style.position == "bottom" and [len(item.protected_regions) for item in items[:2]] == [0, int(beside)]
+        areas = clip_framing.project_sequence_regions(recipe["sequence"], ExportSpec(**size, duration_us=6_000_000),
+                                                      {items[0].asset_id: SimpleNamespace(width=WIDTH, height=HEIGHT, sample_aspect_ratio=Fraction(1), rotation=0, display_matrix=None)}, track)
+        places[beside] = [layout_big(group, track, 1080, 1920, timed_areas=[area.area for area in areas if area.timeline.start_us < group.timeline.end_us
+                                                                            and group.timeline.start_us < area.timeline.end_us]) for group in track.groups]
+    second = [number for number, group in enumerate(track.groups) if 2_000_000 <= group.timeline.start_us < 4_000_000]
+    face_box = 300 / WIDTH, 200 / 360 * 1920, 326 / WIDTH, 226 / 360 * 1920
+    left = items[1].crop[0]
+    face_box = ((face_box[0] - left.x) / left.width * 1080, face_box[1], (face_box[2] - left.x) / left.width * 1080, face_box[3])
+    assert all(overlap_part(face_box, places[False][number]) >= COVERED for number in second)
+    assert all(overlap_part(face_box, places[True][number]) < .02 for number in second)
+    assert places[True][0] == places[False][0] and all(box.font_size >= .8 * 124 for box in places[True])
+
+
+def test_captions_avoid_faces_in_vertical_videos(environment, tmp_path, monkeypatch, boxes):
+    monkeypatch.setattr(clip_framing, "is_photo", lambda *args: False)
+    image = cv2.rotate(picture(0), cv2.ROTATE_90_CLOCKWISE)  # 360 x 640
+    image[380:500, 120:220] = (20, 20, 230)
+    raw = tmp_path / "vertical.bgr"
+    np.repeat(image[None], 120, axis=0).tofile(raw)
+    source = tmp_path / "vertical.mp4"
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "360x640", "-r", "30", "-i", str(raw),
+                 "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p", "-threads", "2", str(source)])
+    words = [{"start": index * .5, "end": index * .5 + .45, "text": "word"} for index in range(8)]
+    made = {}
+    for beside in (False, True):
+        with monkeypatch.context() as patch:
+            made[beside] = render(source, environment.directory("clips"), 0, 4_000_000, patch, size=dict(width=540, height=960, preset="ultrafast"),
+                                  shot_crop=True, add_captions=True, segments=words, beside_faces=beside)
+    assert [made[beside][1]["captions"].style.position for beside in (False, True)] == ["bottom", "top"]
+    first, second = (rgb(made[beside][0])[5].reshape(960, 540, 3).astype(int) for beside in (False, True))
+    assert np.abs(first[720:] - second[720:]).max() < 12  # The picture itself is the same.
+
+
+def test_each_switch_has_its_own_version(environment):
+    on = get_settings()
+    versions = workflow_versions("clip_extraction", on)
+    assert versions["clip_shot_crop"] == SHOT_CROP_VERSION and {"clip_own_subtitles", "clip_caption_faces"} <= versions.keys()
+    assert workflow_versions("clip_extraction", replace(on, clip_still_people=False))["clip_shot_crop"] == DARK_CUTS_CROP_VERSION
+    off = workflow_versions("clip_extraction", replace(on, clip_trim_subtitles=False, clip_captions_beside_faces=False))
+    assert not {"clip_own_subtitles", "clip_caption_faces"} & off.keys()
+    assert workflow_versions("clip_extraction", on, trim_subtitles=False, beside_faces=False) == off  # Jobs from before.
+
+
+@pytest.mark.parametrize("gameplay", [True, False])
+def test_switching_gameplay_uses_the_crop_planned_for_that_picture(repo, tmp_path, monkeypatch, boxes, gameplay):
+    """Two people fit side by side above gameplay. Without it, the middle between them shows neither."""
+    monkeypatch.setattr(clip_framing, "is_photo", lambda *args: False)
+    image = picture(0, 170)
+    image[100:100 + FACE[1], 390:390 + FACE[0]] = (20, 20, 230)
+    image[100:100 + 40, 390:390 + 60] = image[0, 0]  # The second face is smaller.
+    with clip_server(repo, tmp_path, monkeypatch, [image] * 210) as client:
+        made = {}
+        for wanted in (gameplay, not gameplay):
+            submitted = saved_job(client, max_clips=1, min_duration_seconds=1, max_duration_seconds=6, include_gameplay=wanted)
+            job = finish(Worker(repo), submitted["id"])
+            assert job.state == "completed", job.errors
+            clip, = client.get(f"/status/{job.id}").json()["clips"]
+            identity = {"revision": job.revision, "output_asset_id": clip["asset_id"]}
+            planned = client.get(f"/api/v1/jobs/{job.id}/outputs/{clip['asset_id']}/playback", params={"revision": job.revision}).json()["sequence"]["items"]
+            made[wanted] = client.get(f"/api/v1/jobs/{job.id}/clip-review", params=identity).json(), job, clip, identity, planned
+        view, job, clip, identity, _ = made[gameplay]
+        switched = client.post(f"/api/v1/jobs/{job.id}/outputs/{clip['asset_id']}/options",
+                               json={"expected_revision": view["current_revision"], "include_gameplay": not gameplay})
+        assert switched.status_code == 200, switched.text
+        now = client.get(f"/api/v1/jobs/{job.id}/clip-review", params=identity).json()["sequence"]["items"]
+        for item, planned in zip(now, made[not gameplay][4], strict=True):
+            assert all(item.get(key) == planned.get(key) for key in ("framing", "crop", "panels"))
+
+
+def test_edits_keep_captions_off_faces_and_the_videos_own_subtitles_out(repo, tmp_path, monkeypatch, boxes):
+    monkeypatch.setattr(clip_framing, "is_photo", lambda *args: False)
+
+    def frame(number):
+        image = subtitled(0, LINES[number // 12 % len(LINES)], (560,))
+        image[100:100 + FACE[1], 560:560 + FACE[0]] = image[0, 0]
+        image[188:212, 300:326] = (20, 20, 230)  # A small face where the captions are.
+        return image
+
+    with clip_server(repo, tmp_path, monkeypatch, [frame(number) for number in range(240)]) as client:
+        submitted = saved_job(client, max_clips=1, min_duration_seconds=1, max_duration_seconds=6, include_gameplay=False)
+        job = finish(Worker(repo), submitted["id"])
+        assert job.state == "completed", job.errors
+        clip, = client.get(f"/status/{job.id}").json()["clips"]
+        outputs, identity = f"/api/v1/jobs/{job.id}/outputs/{clip['asset_id']}", {"revision": job.revision, "output_asset_id": clip["asset_id"]}
+        review = f"/api/v1/jobs/{job.id}/clip-review"
+        item, = client.get(outputs + "/playback", params={"revision": job.revision}).json()["sequence"]["items"]
+
+        def clean(item, marks=1):
+            assert len(item.get("protected_regions", [])) == marks and item["framing"] == "manual"
+            assert all(key["y"] + key["height"] < 318 / HEIGHT for key in item["crop"])
+
+        def current():
+            return client.get(review, params=identity).json()
+
+        def cut(start, end, **changes):
+            response = client.post(review + "/sequence", json={**identity, "expected_revision": current()["current_revision"],
+                                                               "interval": {"start_us": start, "end_us": end}, **changes})
+            assert response.status_code == 200, response.text
+            return response.json()["sequence"]["items"]
+
+        clean(item)
+        trimmed, = cut(1_500_000, 5_000_000)
+        clean(trimmed)
+        assert trimmed["protected_regions"][0]["timeline"] == {"start_us": 0, "end_us": 3_500_000}
+        longer = cut(400_000, 7_000_000)
+        assert [part["source"]["start_us"] for part in longer] == [400_000, 1_000_000, 6_000_000]
+        for part, marks in zip(longer, (0, 1, 0)):
+            clean(part, marks)
+        # Captions placed by hand stay there.
+        assert not any(part.get("protected_regions") for part in cut(1_000_000, 6_000_000, caption_style={**current()["sequence"]["caption_style"], "size": 90}))
+
+        def switch(gameplay):
+            response = client.post(outputs + "/options", json={"expected_revision": current()["current_revision"], "include_gameplay": gameplay})
+            assert response.status_code == 200, response.text
+            return current()["sequence"]["items"][0]
+
+        for gameplay in (True, False):
+            clean(switch(gameplay), 0)
+        view = client.get(outputs + "/framing", params={"revision": job.revision, "cut_id": current()["cut_id"]}).json()
+
+        def correct(override):
+            view = client.get(outputs + "/framing", params={"revision": job.revision, "cut_id": current()["cut_id"]}).json()
+            saved = client.post(outputs + "/framing", json={"revision": job.revision, "expected_revision": view["current_revision"], "recipe_hash": view["recipe_hash"],
+                "cut_id": view["cut_id"], "item_id": view["sequence"]["items"][0]["id"], "override": override, "save_id": new_id()})
+            assert saved.status_code == 200, saved.text
+            return saved.json()["sequence"]["items"][0]
+
+        clean(correct({"mode": "subject", "subject_id": view["subjects"][0]["subject_id"]}), 0)
+        assert correct({"mode": "fill"})["framing"] == "fill"
+        assert correct(None)["crop"] == item["crop"]

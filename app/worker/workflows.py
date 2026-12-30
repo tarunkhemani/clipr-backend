@@ -143,7 +143,7 @@ def selection_identity(plan, source, analysis, dialogue, options, ranking_settin
     selection_versions = {key: value for key, value in plan.versions.items()
                           if key not in {"shot_detection", "subject_tracking", "shot_composition", "shot_regions",
                                          "shot_caption_clearance", "shot_panels", "transcript_framing", "fit_caption_band", "clip_framing",
-                                         "clip_shot_crop", "clip_encoding", "clip_loudness", "caption_fallback", "caption_look"}}
+                                         "clip_shot_crop", "clip_encoding", "clip_loudness", "clip_own_subtitles", "clip_caption_faces", "caption_fallback", "caption_look"}}
     if "clip_scan" in plan.versions:
         selection_versions = style_discovery_versions(plan.versions)
     elif selection_versions.get("renderer") == EXPORT_VERSION:
