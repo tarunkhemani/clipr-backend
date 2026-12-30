@@ -12,14 +12,15 @@ import main
 from app.core.settings import get_settings
 from app.domain.dialogue_discovery import wire
 from app.media.errors import MediaError
-from app.media.moment_frames import frame_times, moment_sheet
-from app.media.probe import probe_media
+from app.media.moment_frames import LABEL_HEIGHT, frame_times, moment_sheet
+from app.media.probe import binary, probe_media
+from app.media.process import run_process
 from app.providers.model_output import ModelOutputRuleError
 from app.providers.text_generation import generate_text
 from app.storage.asset_service import AssetService
 from app.worker import style_selection
 from app.worker.clip_prompts import LOOK, LOOK_RANKING
-from app.worker.moment_look import seen_by_cut
+from app.worker.moment_look import seen_by_cut, seen_by_label
 from app.worker.runtime import Worker
 from app.worker.versions import workflow_versions
 from app.worker.workflows import style_render_candidates
@@ -31,6 +32,9 @@ from test_style_delivery import PREFERENCES, enabled, saved_context
 from test_style_review import kind_of, scripted_reviews
 from test_style_selection import payload, stored_parts
 from test_worker import finish, repo
+
+
+pytestmark = pytest.mark.usefixtures("earlier_selection")
 
 
 def test_sheet_holds_six_labelled_stills_from_inside_the_moment(repo, enabled, tmp_path):
@@ -45,6 +49,43 @@ def test_sheet_holds_six_labelled_stills_from_inside_the_moment(repo, enabled, t
     # Past the end there is nothing to show, and no file for the model.
     assert moment_sheet(path, video, video.duration_us + 10**6, video.duration_us + 2 * 10**6, 2, tmp_path / "none.jpg") == 0
     assert not (tmp_path / "none.jpg").exists()
+
+
+def red_stills(sheet):
+    """How many stills on a sheet show the red shot."""
+    with Image.open(sheet) as image:
+        image = image.convert("RGB")
+        width, height = image.width // 3, 270 + LABEL_HEIGHT
+        middles = [image.getpixel((width * column + width // 2, height * row + LABEL_HEIGHT + 135))
+                   for row in range(image.height // height) for column in range(3)]
+    return sum(red > 150 and blue < 90 for red, _, blue in middles)
+
+
+@pytest.mark.parametrize("start,length", [(10.4, .7), (16.2, .5), (3.1, 1.2), (23.3, .7)])
+def test_a_quick_reaction_in_another_shot_gets_a_still(tmp_path, start, length):
+    source = tmp_path / "source.mp4"
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=blue:s=640x360:r=30:d=26", "-f", "lavfi", "-i",
+                 "color=red:s=640x360:r=30:d=26", "-filter_complex",
+                 f"[0][1]overlay=enable='between(t,{start + 1},{start + 1 + length})',noise=alls=8:allf=t", "-c:v", "libx264",
+                 "-preset", "ultrafast", str(source)], timeout=60)
+    media, before, after = probe_media(source), tmp_path / "before.jpg", tmp_path / "after.jpg"
+    assert moment_sheet(source, media, 1_000_000, 25_000_000, 1, before) == 6 and not red_stills(before)
+    assert moment_sheet(source, media, 1_000_000, 25_000_000, 1, after, reactions=True) == 9 and red_stills(after)
+    assert not list(tmp_path.glob("*.mjpeg"))
+
+
+def test_an_unreadable_moment_falls_back_to_even_stills(repo, enabled, tmp_path, monkeypatch):
+    _, path = AssetService(repo).resolve(enabled[1].id)
+    monkeypatch.setattr("app.media.moment_frames.small_frames", lambda *_: [])
+    assert moment_sheet(path, probe_media(path), 8_000_000, 20_000_000, 1, tmp_path / "sheet.jpg", reactions=True) == 6
+
+
+def test_one_missing_description_costs_only_that_cut():
+    aliases = {"K1": "a" * 32, "K2": "b" * 32}
+    found = seen_by_label(wire([{"cut_id": "K2", "seen": " A  crowd "}, {"cut_id": "K1", "seen": ""}, {"cut_id": "K9", "seen": "x"}]), aliases)
+    assert found == {"b" * 32: "A crowd"} and seen_by_label(wire(found), aliases) == found
+    with pytest.raises(ModelOutputRuleError):
+        seen_by_label("[]", aliases)
 
 
 def test_pictures_reach_the_cli_as_full_paths(cli, monkeypatch, tmp_path):
@@ -107,7 +148,7 @@ def look_job(repo, enabled, monkeypatch):
     active = get_settings()
     monkeypatch.setattr(main, "settings", active)
 
-    def setup(look=None, plan=workflow_versions):
+    def setup(look=None, plan=workflow_versions, answer=scripted_reviews):
         monkeypatch.setattr("app.storage.job_service.workflow_versions", plan)
         job_id = saved_job(client, **PREFERENCES)["id"]
         worker, calls = Worker(repo), []
@@ -121,7 +162,7 @@ def look_job(repo, enabled, monkeypatch):
                 if look:
                     return look(contents)
             manifest = stored_parts(worker, job_id)[style_selection.MANIFEST_KEY]["data"]
-            return events({"type": "agent_message", "text": scripted_reviews(contents, manifest)})
+            return events({"type": "agent_message", "text": answer(contents, manifest)})
 
         which = shutil.which
         monkeypatch.setattr(shutil, "which", lambda name, *a, **kw: name if name == active.codex_binary else which(name, *a, **kw))
