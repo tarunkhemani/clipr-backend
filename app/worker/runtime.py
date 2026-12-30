@@ -3,6 +3,7 @@ import sqlite3
 import threading
 import time
 
+from app.core.failures import failure_scope, prune
 from app.domain.base import new_id
 from app.core.observability import log_event, trace_scope
 from app.media.errors import JobCancelled
@@ -74,10 +75,18 @@ class Worker:
         self.intake = PublishingIntake(self.queue)
         self.last_retention = None
         self._cleaner = None
+        self.last_prune = None
         if handler is None:
             from app.worker.workflows import execute
             handler = execute
         self.handler = handler
+
+    def _prune_failures(self):
+        now = time.monotonic()
+        if self.last_prune is None or now - self.last_prune >= 3600:
+            self.last_prune = now
+            if self.queue.settings.failure_details_days:
+                prune(self.queue.repository.store.root, self.queue.settings.failure_details_days)
 
     def run_once(self):
         self.queue.touch_worker(self.worker_id)
@@ -91,6 +100,7 @@ class Worker:
             log_event("publishing_intake_failed", worker_id=self.worker_id, outcome="failed", cause=failure_cause(error))
         claim = self.queue.claim(self.worker_id)
         if claim is None:
+            self._prune_failures()
             now = time.monotonic()
             if self._cleaner is None and (self.last_retention is None or
                     now - self.last_retention >= self.queue.settings.retention_interval_seconds):
@@ -100,7 +110,9 @@ class Worker:
         stage = next(s for s in claim.job.stages if s.name == claim.stage)
         with trace_scope(stage.attempts[-1].trace_id or claim.attempt_id, job_id=claim.job.id,
                 project_id=claim.job.project_id, revision=claim.job.revision, stage=claim.stage,
-                attempt_id=claim.attempt_id, worker_id=claim.worker_id):
+                attempt_id=claim.attempt_id, worker_id=claim.worker_id), \
+                failure_scope(self.queue.repository.store.root, self.queue.settings.failure_details_days,
+                    job_id=claim.job.id, attempt_id=claim.attempt_id):
             return self._run_claim(claim)
 
     def _run_claim(self, claim):

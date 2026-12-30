@@ -547,7 +547,10 @@ def export_captions(export_id: Id, format: CaptionSidecarFormat, repo: Repo):
 def install_errors(application):
     @application.exception_handler(MediaError)
     async def media_error(request, error):
+        from app.core.failures import chain, record_failure
         from app.core.observability import log_event
+        if getattr(error, "status", 422) >= 500 or any(getattr(item, "diagnostics", "") for item in chain(error)):
+            record_failure(error, stage=error.stage)
         log_event("api_operation_failed", trace_id=error.trace_id, stage=error.stage, code=error.code, outcome="failed")
         body = ErrorResponse(error=error.public(), current_revision=getattr(error, "current_revision", None))
         return JSONResponse(status_code=getattr(error, "status", 422), content=body.model_dump(mode="json"))
@@ -556,7 +559,9 @@ def install_errors(application):
     @application.exception_handler(OSError)
     async def storage_failure(request, error):
         detail = MediaError("storage_unavailable", "Local storage could not complete this operation. Check diagnostics before retrying.", stage="storage", retryable=True)
+        from app.core.failures import record_failure
         from app.core.observability import log_event
+        record_failure(error, stage=detail.stage, trace_id=detail.trace_id)
         log_event("api_storage_failed", trace_id=detail.trace_id, stage=detail.stage, code=detail.code,
                   cause=type(error).__name__, outcome="failed")
         return JSONResponse(status_code=503, content=ErrorResponse(error=detail.public()).model_dump(mode="json"))

@@ -66,6 +66,7 @@ class Settings:
     retention_grace_seconds: int = 24 * 60 * 60
     retention_interval_seconds: int = 60
     retention_batch_size: int = 50
+    failure_details_days: int = 14
     provider_retry_attempts: int = 3
     provider_retry_base_ms: int = 1000
     provider_retry_max_delay_seconds: int = 30
@@ -267,6 +268,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         retention_grace_seconds=positive("CLIPR_RETENTION_GRACE_SECONDS", 24 * 60 * 60),
         retention_interval_seconds=positive("CLIPR_RETENTION_INTERVAL_SECONDS", 60),
         retention_batch_size=bounded("CLIPR_RETENTION_BATCH_SIZE", 50, 1, 500),
+        failure_details_days=bounded("CLIPR_FAILURE_DETAILS_DAYS", Settings.failure_details_days, 0, 90),
         provider_retry_attempts=bounded("CLIPR_PROVIDER_RETRY_ATTEMPTS", 3, 1, 5),
         provider_retry_base_ms=retry_base,
         provider_retry_max_delay_seconds=retry_delay,

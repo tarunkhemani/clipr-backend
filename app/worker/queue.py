@@ -869,8 +869,10 @@ class JobQueue:
                 and getattr(original, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY):
             limit = (claim.job.retry_policy or RetryPolicy.configured(self.settings)).max_attempts
             stage = next(s for s in claim.job.stages if s.name == claim.stage)
-            error = MediaError("render_database_busy", "The database was busy while saving render progress.",
-                               stage="render", retryable=len(stage.attempts) < limit)
+            busy = MediaError("render_database_busy", "The database was busy while saving render progress.",
+                              stage="render", retryable=len(stage.attempts) < limit)
+            busy.__cause__ = error
+            error = busy
         detail = ErrorDetail(**public_error(error, claim.stage))
         with self.transaction() as connection:
             job, stage, row = self._active(connection, claim)

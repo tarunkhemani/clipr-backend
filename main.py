@@ -10,6 +10,7 @@ from app.api.uploads import import_slot, offload, receive_upload, upload_body
 from app.api.v1 import artifact_response, install_errors, router as project_router
 from app.core.capabilities import inspect_capabilities
 from app.core.settings import get_settings, initialize_storage
+from app.core.failures import failure_scope, record_failure
 from app.core.observability import configure_logging, log_event, trace_scope
 from app.domain.base import Id, new_id
 from app.domain.narration import VOICES
@@ -85,8 +86,12 @@ app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
 @app.middleware("http")
 async def request_trace(request, call_next):
     trace_id = new_id()
-    with trace_scope(trace_id):
-        response = await call_next(request)
+    with trace_scope(trace_id), failure_scope(settings.data_dir, settings.failure_details_days):
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            record_failure(error, stage="api")
+            raise
         response.headers["X-Clipr-Trace-ID"] = trace_id
         return response
 

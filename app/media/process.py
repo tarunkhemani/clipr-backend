@@ -113,6 +113,7 @@ def run_supervised(args: Sequence[str], *, timeout: float = 120, cancel: threadi
     process = job = None
     threads = []
     tails = [bytearray(), bytearray()]
+    stopped = None
     try:
         if os.name == "nt":
             job = _WindowsJob()
@@ -152,7 +153,8 @@ def run_supervised(args: Sequence[str], *, timeout: float = 120, cancel: threadi
             if cancel is not None and cancel.is_set():
                 raise MediaError("process_cancelled", "Media processing was cancelled.")
             if time.monotonic() - start >= timeout:
-                raise MediaError("process_timeout", "Media processing exceeded its time limit.", retryable=True)
+                stopped = MediaError("process_timeout", "Media processing exceeded its time limit.", retryable=True)
+                raise stopped
             try:
                 process.wait(timeout=min(0.05, timeout))
             except subprocess.TimeoutExpired:
@@ -177,6 +179,8 @@ def run_supervised(args: Sequence[str], *, timeout: float = 120, cancel: threadi
             for stream in (process.stdout, process.stderr):
                 if stream:
                     stream.close()
+        if stopped is not None:
+            stopped.diagnostics = tails[1][-8000:].decode("utf-8", errors="replace")
     result = ProcessResult(process.returncode, tails[0].decode("utf-8", errors="replace"), tails[1].decode("utf-8", errors="replace"), time.monotonic() - start)
     if check and result.returncode:
         raise MediaError("process_failed", "The media process failed.", diagnostics=result.stderr[-8000:])
