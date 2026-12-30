@@ -293,6 +293,23 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1):
         raise StoreError("invalid_download_result", "YouTube did not produce a complete media file.", 502) from error
 
 
+def read_details(attempt, youtube_url, *, timeout=60):
+    """Ask YouTube about a video without downloading it."""
+    settings = get_settings()
+    request_path, result_path = Path(attempt.path(".json")), Path(attempt.path(".json"))
+    request_path.write_text(json.dumps({"url": canonical_youtube_url(youtube_url), "details_only": True, "result_path": str(result_path),
+        "output_template": str(attempt.directory / "details"), "ffmpeg": binary("ffmpeg"),
+        "cookie_file": str(settings.cookie_file) if settings.cookie_file and settings.cookie_file.is_file() else None,
+        "limits": asdict(ImportLimits.configured(youtube=True))}), encoding="utf-8")
+    run_process([sys.executable, "-B", str(BACKEND_ROOT / "tools/download_source.py"), str(request_path)], timeout=timeout, resource="import")
+    try:
+        if result_path.stat().st_size > MAX_DOWNLOAD_RESULT_BYTES:
+            raise ValueError
+        return json.loads(result_path.read_text(encoding="utf-8"))["metadata"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise MediaError("invalid_download_result", "YouTube did not return this video's details.", stage="import") from error
+
+
 def download_video(youtube_url, output_dir=None):
     """Compatibility adapter; versioned API additionally persists the asset."""
     from app.storage.asset_service import inspect_import, sha256_file

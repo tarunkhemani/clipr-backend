@@ -349,6 +349,9 @@ def perform(payload, factory=None, *, synthetic_replay=False):
 
     with downloader(options) as ydl:
         info = video_details(ydl)
+        if payload.get("details_only"):
+            return {"metadata": {key: info[key][:MAX_DESCRIPTION] for key in ("title", "channel", "description")
+                                 if isinstance(info.get(key), str)}}
         tracks = source_formats(info, limits.max_bytes, full_hd_only=limits.full_hd_only)
         try:
             return download(ydl, info, tracks)

@@ -375,6 +375,20 @@ class AssetService:
                             return self.publish_import(attempt, prepared)
             raise
 
+    def fetch_details(self, youtube_url):
+        """Title, channel and description of a video that is already here. Without them the job goes on."""
+        from app.media.youtube import read_details
+        try:
+            with self.store.attempt() as attempt:
+                info = read_details(attempt, youtube_url)
+        except MediaError as error:
+            if error.code == "process_cancelled":
+                raise
+            from app.core.observability import log_event
+            log_event("youtube_details_unavailable", stage="import", code=error.code, outcome="skipped")
+            return None
+        return video_background(info.get("title"), info.get("channel"), info.get("description"))
+
     def _save_replay_fixture(self, attempt, asset, replay):
         if (not isinstance(replay, ReplaySeries) or asset.metadata.duration_us != replay.duration_us
                 or asset.provenance.source_identity != f"https://www.youtube.com/watch?v={replay.video_id}"):
