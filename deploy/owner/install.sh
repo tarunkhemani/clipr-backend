@@ -46,6 +46,7 @@ if [[ ! -s $site/index.html ]]; then
     test -s "$staging/index.html"
     mv -T "$staging" "$site"
 fi
+bash "$release_dir/keep_assets.sh" /opt/freeclip/sites "$frontend_rev"
 echo 'Configuring owner access and persistent media'
 install -d -m 0750 -o 10001 -g 10001 /var/lib/freeclip/media
 install -d -m 0700 -o 10001 -g 10001 /var/lib/freeclip/worker-codex
