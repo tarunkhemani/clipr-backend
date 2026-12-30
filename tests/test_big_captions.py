@@ -11,7 +11,7 @@ from app.domain.captions import TimedCaptionArea
 from app.domain.clip_review import ClipReviewEdit
 from app.domain.export import ExportSpec
 from app.domain.timeline import CaptionStyle, Interval, ProtectedArea, caption_style_for
-from app.media.ass_captions import layout_group, render_ass, render_srt
+from app.media.ass_captions import layout_group, left_out_captions, render_ass, render_srt
 from app.media.big_captions import HOLD_US, clear_of_faces, shown
 from app.media.captions import captions_for_fit_clip, fit_clip_phrases, reflow_fit_captions, track_from_entries
 from app.media.arcade_split import STOCK_ID, picture_spec
@@ -127,13 +127,41 @@ def test_long_edited_phrase_shrinks_without_a_guessed_highlight():
     assert error.value.code == "caption_layout_overflow"
 
 
-def test_hindi_uses_the_bundled_fallback_and_unknown_characters_are_reported():
+def test_hindi_uses_the_bundled_fallback():
     track = big_track(words("यह बहुत मज़ेदार clip है।"))
     ass = render_ass(track, 1080, 1920)
     assert "\\fnNoto Sans Devanagari" in ass and "मज़ेदार" in ass and "।" not in ass
-    with pytest.raises(MediaError) as error:
-        render_ass(big_track(words("龍 go")), 1080, 1920)
-    assert error.value.code == "caption_glyph_unavailable"
+
+
+@pytest.mark.parametrize("look", ["big-yellow", "classic"])
+@pytest.mark.parametrize("letters", ["یہ بہت اچھا", "இது நல்ல", "ইহা ভাল", "ਇਹ ਚੰਗਾ", "это хорошо", "これはいい"])
+def test_a_missing_letter_costs_one_caption_and_never_the_clip(look, letters):
+    entries = [*words("hello there friend."), *words(f"{letters}.", 2_000_000), *words("good morning friend.", 4_000_000)]
+    track = track_from_entries(entries, 10_000_000, style=caption_style_for(look))
+    ass = render_ass(track, 1080, 1920)
+    assert "hello" in ass.lower() and "morning" in ass.lower() and not any(letter in ass for letter in letters.split())
+    assert left_out_captions(track) == sum(any(word.text.strip(".") in letters for word in group.words) for group in track.groups) > 0
+    # The saved words stay complete, for editing and for the subtitle file.
+    assert all(letter in render_srt(track) for letter in letters.split())
+    assert fit_clip_phrases(track).groups == track.groups
+
+
+@pytest.mark.parametrize("look", ["big-yellow", "classic"])
+def test_signs_without_a_font_are_left_out_of_their_caption(look):
+    track = track_from_entries(words("♪ hello♪ 😀 world 👍🏽"), 10_000_000, style=caption_style_for(look))
+    ass = render_ass(track, 1080, 1920)
+    assert "hello" in ass.lower() and "world" in ass.lower() and not set("♪😀👍🏽") & set(ass)
+    assert left_out_captions(track) == 0
+    only = track_from_entries(words("♪ ♪"), 10_000_000, style=caption_style_for(look))
+    assert "Dialogue" not in render_ass(only, 1080, 1920) and left_out_captions(only) == 0
+
+
+def test_hindi_keeps_its_letters_when_a_sign_is_left_out():
+    track = big_track(words("यह ♪ मज़ेदार ₹500"))
+    ass = render_ass(track, 1080, 1920)
+    assert "मज़ेदार" in ass and "₹500" in ass and "♪" not in ass
+    # Leaving out the sign for money would change the meaning, so such a caption is left out completely.
+    assert "500" not in render_ass(big_track(words("only ⨋500")), 1080, 1920)
 
 
 def test_literal_ass_commands_are_text():

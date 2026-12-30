@@ -421,6 +421,7 @@ def clip_results(context, processed, *, shot_analysis=None):
                     **({"draft_review": clip["draft_review"]} if "draft_review" in clip else {}),
                     **({"needs_media": True} if clip.get("needs_media") is True else {}),
                     **({"seen": clip["seen"]} if "seen" in clip else {}),
+                    **({"captions_left_out": clip["captions_left_out"]} if "captions_left_out" in clip else {}),
                     **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})}
                 asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"], card, shot_analysis,
                                          saved_recipe=clip.get("saved_recipe"))

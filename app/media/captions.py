@@ -141,13 +141,13 @@ def fit_clip_phrases(track, width=1080, height=1920):
     """Shrink the type until every cue fits, keeping its measured intervals."""
     if track.style.look == BIG_LOOK:
         return track  # Each cue shrinks on its own when it is drawn.
-    from app.media.ass_captions import layout_group
+    from app.media.ass_captions import drawable_groups, layout_group
     styles = [track.style, *(track.style.model_copy(update={"size": size, "max_lines": 4, "chars_per_line": 100})
                              for size in (64, 54, 46, 38, 32))]
     for style in styles:
         candidate = track.model_copy(update={"style": style})
         try:
-            for group in candidate.groups:
+            for group in drawable_groups(candidate):
                 layout_group(group, candidate, width, height)
             return candidate
         except MediaError as error:
@@ -157,18 +157,21 @@ def fit_clip_phrases(track, width=1080, height=1920):
 
 def captions_below_picture(track, width, height, picture_bottom):
     """Use the lower matte when every cue fits there at phone-readable size."""
-    from app.media.ass_captions import layout_group
+    from app.media.ass_captions import drawable_groups, layout_group
 
+    groups = drawable_groups(track)
+    if not groups:
+        return track
     style = track.style.model_copy(update={"size": max(track.style.size, 88), "chars_per_line": 40, "max_lines": 4})
     candidate = track.model_copy(update={"style": style})
     scale = width / 1080
     try:
-        block_height = max(layout_group(group, candidate, width, height).height for group in track.groups)
+        block_height = max(layout_group(group, candidate, width, height).height for group in groups)
         margin = min(1000, int((height - picture_bottom - block_height) / scale) - 8)
         if margin >= track.style.margin_bottom:
             style = style.model_copy(update={"position": "bottom", "margin_bottom": margin})
             candidate = track.model_copy(update={"style": style})
-            if all(layout_group(group, candidate, width, height).y >= picture_bottom for group in track.groups):
+            if all(layout_group(group, candidate, width, height).y >= picture_bottom for group in groups):
                 return candidate
     except MediaError as error:
         if error.code not in {"caption_layout_overflow", "caption_safe_area_unavailable"}:

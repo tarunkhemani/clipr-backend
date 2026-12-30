@@ -282,12 +282,13 @@ def clear_of_faces(track, width, height, canvas_height, samples):
     default = caption_style_for(BIG_LOOK)
     if track.style != default:
         return track
+    from app.media.ass_captions import drawable_groups
     raised = track.model_copy(update={"style": default.model_copy(update={"position": "top"})})
 
     def covered(option):
         seen = hidden = 0
         for time_us, faces in samples:
-            cues = [g for g in option.groups if g.timeline.start_us < time_us + 1_000_000 and g.timeline.end_us > time_us - 1_000_000]
+            cues = [g for g in drawable_groups(option) if g.timeline.start_us < time_us + 1_000_000 and g.timeline.end_us > time_us - 1_000_000]
             if not cues:
                 continue
             seen += 1

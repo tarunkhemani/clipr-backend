@@ -17,6 +17,7 @@ from app.domain.playback import (PLAYBACK_VERSION, PlaybackManifest, PlaybackSou
 from app.domain.records import MediaMetadata, Provenance
 from app.domain.timeline import BIG_LOOK, Sequence
 from app.media.arcade_split import picture_spec
+from app.media.ass_captions import left_out_note
 from app.media.captions import entries_from_transcript, track_from_entries, track_from_sequence
 from app.media.export import EXPORT_VALIDATOR_VERSION, EXPORT_VERSION, LEGACY_EXPORT_VERSION, render_sequence
 from app.media.frames import extract_source_frame
@@ -244,6 +245,8 @@ class PlaybackService:
             warnings.append("No timed transcript was saved for this output.")
         elif any(not group.words for group in captions.groups):
             warnings.append("Some text uses phrase timing. Select a phrase to seek to its measured start.")
+        if recipe.captions and (note := left_out_note(recipe.captions)):
+            warnings.append(note)
         sources = [PlaybackSource(asset_id=aid, kind=(asset := self.repository.get_asset(aid)).metadata.kind,
             duration_us=asset.metadata.duration_us, availability=asset.availability) for aid in sorted(source_ids(recipe.sequence))]
         return PlaybackManifest(job_id=recipe.job_id, project_id=recipe.project_id, revision=recipe.revision,

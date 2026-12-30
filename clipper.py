@@ -85,6 +85,7 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                add_captions: bool = True, *, clip_numbers=None, layouts=None, fit_caption_band=True,
                fill_frame=True, arcade_loop="bundled", caption_look="classic", shot_crop=False):
     from app.media.export import EXPORT_VALIDATOR_VERSION
+    from app.media.ass_captions import left_out_captions
     from app.media.render_capture import relocated_render, render_validation
     from app.storage.resource_service import check_execution
     # A job passes its captured identity or None for a clip-only render.
@@ -166,6 +167,8 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
             relocated_render(rendered, final_path, keep_validation=checked is not None)
             result = {**item, "duration": duration, "output_path": final_path,
                       "filename": os.path.basename(final_path), "status": "success"}
+            if track is not None and (left_out := left_out_captions(track)):
+                result["captions_left_out"] = left_out
         except Exception as error:
             detail = public_error(error, "clip_render")
             result = {**item, "output_path": None, "filename": None, "status": "error",

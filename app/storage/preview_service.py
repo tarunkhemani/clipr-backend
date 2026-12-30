@@ -7,7 +7,7 @@ from app.domain.hashing import digest
 from app.domain.output_transform import OutputClock, retime_captions
 from app.domain.preview import PreviewRequest
 from app.domain.records import CaptionSidecars, Export, MediaMetadata, Provenance
-from app.media.ass_captions import render_srt
+from app.media.ass_captions import left_out_note, render_srt
 from app.media.captions import track_from_sequence
 from app.media.export import EXPORT_VALIDATOR_VERSION, EXPORT_VERSION
 from app.media.preview import PREVIEW_VERSION, preview_spec, render_preview
@@ -80,6 +80,8 @@ class PreviewService:
             if asset.metadata.kind == "image":
                 images.add(asset_id)
         captions, warnings = track_from_sequence(sequence, revision.snapshot.transcripts)
+        if captions and (note := left_out_note(captions)):
+            warnings = [*warnings, note]
         if sequence.captured_clip:
             from app.storage.framing_service import captured_render_options
             captured_render_options(self.repository, sequence)
