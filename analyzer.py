@@ -3,6 +3,7 @@ import json
 import re
 import time
 from bisect import bisect_left
+from functools import lru_cache
 from itertools import groupby
 from app.providers.text_generation import generate_text
 from app.providers.model_output import ModelOutputRuleError, clip_choices, validated_generate
@@ -247,6 +248,7 @@ HOOK_PATTERNS = [
 ]
 
 
+@lru_cache(maxsize=16384)  # Thousands of windows open with the same line.
 def score_hook(first_sentence: str) -> float:
     """Score the opening sentence of a clip for viral potential."""
     text  = first_sentence.lower().strip()
@@ -300,6 +302,7 @@ WEAK_ENDINGS = [
 ]
 
 
+@lru_cache(maxsize=16384)
 def score_ending(last_sentence: str) -> float:
     """Score the closing sentence of a clip."""
     text  = last_sentence.lower().strip()
