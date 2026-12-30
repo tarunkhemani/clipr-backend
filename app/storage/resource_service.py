@@ -42,6 +42,21 @@ def current_execution():
     return _execution.get()
 
 
+def measured(function, *args, patience=2.0):
+    """Windows refuses access to a file for a moment while it is being deleted or scanned.
+
+    That says nothing about the job, so ask again. A lasting refusal is still an error.
+    """
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            return function(*args)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.02)
+
+
 @contextmanager
 def storage_transaction(connection):
     token = _writer_connection.set(connection)
@@ -310,7 +325,7 @@ class ResourceService:
         if storage and record.max_generated_bytes:
             paths = {r["path"]: r["directory"] for r in connection.execute(sa.select(t.execution_paths).where(
                 t.execution_paths.c.execution_id == record.id)).mappings()}
-            if self.owned_bytes(paths) > record.max_generated_bytes:
+            if measured(self.owned_bytes, paths) > record.max_generated_bytes:
                 raise StoreError("job_storage_budget", "This job exceeded its generated-media budget. Original assets are preserved.", 413)
 
     def finish_job(self, connection, job_id, state):
@@ -520,8 +535,8 @@ class ExecutionContext:
             self.last_owner = now
         storage_limit = self.service.settings.local_max_storage_bytes
         with self.files_lock:
-            generated = self.service.owned_bytes(paths)
-            stored = self.service.stored_media_bytes() if storage_limit and (force or now - self.last_global >= .25) else self.stored_bytes
+            generated = measured(self.service.owned_bytes, paths)
+            stored = measured(self.service.stored_media_bytes) if storage_limit and (force or now - self.last_global >= .25) else self.stored_bytes
         with self.lock:
             self.generated_bytes = generated
             self.peak_bytes = max(self.peak_bytes, generated)
@@ -590,7 +605,7 @@ class ExecutionContext:
         if self.monitor:
             self.monitor.join(timeout=self.service.settings.worker_heartbeat_seconds + 1)
         with self.files_lock:
-            self.generated_bytes = self.service.owned_bytes(self.paths.copy())
+            self.generated_bytes = measured(self.service.owned_bytes, self.paths.copy())
         self.service.close(self, failed or self.failure is not None)
 
 

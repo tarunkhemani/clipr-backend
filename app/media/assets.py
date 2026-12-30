@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import threading
+import time
 import uuid
 
 from app.core.settings import get_settings
@@ -43,17 +44,20 @@ class AssetStore:
         path = Path(path).absolute()
         if ".." in path.parts or not path.is_relative_to(self.root):
             raise MediaError("unsafe_storage_path", "The media path is outside application storage.", stage="storage")
-        # Refuse junctions/reparse points as well as symlinks, including ancestors.
-        for part in (*reversed(path.parents), path):
-            try:
-                info = part.lstat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                raise MediaError("unsafe_storage_path", "Linked storage paths are not supported.", stage="storage")
-        if not path.resolve().is_relative_to(self.root.resolve()):
-            raise MediaError("unsafe_storage_path", "The media path is outside application storage.", stage="storage")
-        return path
+        for attempt in range(5):
+            # Refuse junctions/reparse points as well as symlinks, including ancestors.
+            for part in (*reversed(path.parents), path):
+                try:
+                    info = part.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise MediaError("unsafe_storage_path", "Linked storage paths are not supported.", stage="storage")
+            if path.resolve().is_relative_to(self.root.resolve()):
+                return path
+            # Windows briefly reports another location for a file that is being deleted. Do the whole check again.
+            time.sleep(.01)
+        raise MediaError("unsafe_storage_path", "The media path is outside application storage.", stage="storage")
 
     def output(self, path, *, inputs=()) -> Path:
         path = self.check(path)

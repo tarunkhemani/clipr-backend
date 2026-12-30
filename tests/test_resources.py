@@ -389,6 +389,37 @@ def test_generated_byte_budget_includes_published_checkpoints_across_stages(repo
     assert queue.usage(job.id).execution.peak_generated_bytes == 1100
 
 
+@pytest.mark.parametrize("lasting", [False, True])
+def test_a_file_that_is_briefly_unreadable_does_not_end_a_job(repo, monkeypatch, lasting):
+    """Windows answers "access denied" for a moment while another program or thread deletes a file."""
+    from app.storage import resource_service
+    settings = replace(get_settings(), local_max_storage_bytes=64 * 1024**3)
+    queue, job = queued(repo, queue=JobQueue(repo, settings=settings))
+    real, refused = resource_service.os.scandir, []
+
+    def scandir(path):
+        if armed.is_set() and (lasting or len(refused) < 3):
+            refused.append(path)
+            raise PermissionError(13, "Access is denied", str(path))
+        return real(path)
+    armed = threading.Event()
+    monkeypatch.setattr(resource_service.os, "scandir", scandir)
+
+    def handler(context):
+        armed.set()
+        wait_for(lambda: len(refused) >= 3)
+        time.sleep(.3)
+        return StageOutput(data={"saved": True})
+    worker = Worker(repo, settings=settings, handler=handler)
+    assert worker.run_once()
+    armed.clear()
+    finished = repo.get_job(job.id)
+    assert finished.state == ("failed" if lasting else "completed"), finished.errors
+    if lasting:
+        saved, = (repo.store.root / "failures").glob("*.json")
+        assert "Access is denied" in saved.read_text("utf8")
+
+
 def test_unregistered_and_temporary_media_count_toward_instance_storage(repo):
     orphan = repo.store.root / "uploads" / "unregistered.bin"
     orphan.write_bytes(b"x" * 4096)
