@@ -1,11 +1,15 @@
 """Validated import/publication and database-only artifact resolution."""
+from collections import OrderedDict
 import os
+import threading
 import time
+from time import monotonic, sleep, time_ns
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import sqlalchemy as sa
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.core.settings import get_settings
 from app.domain.base import new_id, utc_now
 from app.domain.clip_evidence import ADAPTER_VERSIONS, EvidenceFixture, EvidenceSource
 from app.domain.records import Asset, MediaMetadata, Provenance
@@ -13,7 +17,7 @@ from app.domain.replay import ReplaySeries, replay_peaks
 from app.domain.video_background import video_background
 from app.media.assets import sha256_file
 from app.media.errors import MediaError
-from app.media.probe import probe_media, validate_image, validate_media
+from app.media.probe import LIGHT_CHECK_FROM_US, check_media, probe_media, validate_image, validate_media
 from app.media.import_limits import ImportLimits
 from app.storage.repository import StoreError
 from app.storage import tables as t
@@ -21,12 +25,15 @@ from app.storage.resource_service import bounded_operation
 
 MAX_IMPORT_BYTES = 512 * 1024 * 1024
 VALIDATOR_VERSION = "probe-decode-sha256-v1"
+# All packets and sound were read, but only samples of the picture were decoded.
+LIGHT_VALIDATOR_VERSION = "packets-sound-samples-sha256-v1"
+SOURCE_VALIDATORS = (VALIDATOR_VERSION, LIGHT_VALIDATOR_VERSION)
 FRAME_MAP_VALIDATOR_VERSION = "frame-map-schema-sha256-v1"
 RAW_SPEECH_VALIDATOR_VERSION = "provider-body-sha256-v1"
 PLAYBACK_VALIDATOR_VERSION = "playback-schema-sha256-v1"
 SHOT_MAP_VALIDATOR_VERSION = "shot-map-schema-sha256-v1"
 CAPTION_SIDECAR_VALIDATOR_VERSION = "caption-sidecar-sha256-v1"
-ASSET_VALIDATORS = {VALIDATOR_VERSION, FRAME_MAP_VALIDATOR_VERSION, RAW_SPEECH_VALIDATOR_VERSION,
+ASSET_VALIDATORS = {*SOURCE_VALIDATORS, FRAME_MAP_VALIDATOR_VERSION, RAW_SPEECH_VALIDATOR_VERSION,
                     PLAYBACK_VALIDATOR_VERSION, SHOT_MAP_VALIDATOR_VERSION, CAPTION_SIDECAR_VALIDATOR_VERSION}
 IMPORT_FORMATS = ("mov", "matroska", "avi", "mp3", "wav", "flac", "ogg", "aac")
 
@@ -40,7 +47,8 @@ class PreparedImport:
     started: float
 
 
-def inspect_asset(path, *, image=False, require_audio=False, limits=None, started=None):
+def inspect_asset(path, *, image=False, require_audio=False, limits=None, started=None, checks=None):
+    """Pass a list as `checks` to allow the light check. It receives the version of the check that was done."""
     if image:
         from PIL import Image
         width, height = validate_image(path)
@@ -59,19 +67,29 @@ def inspect_asset(path, *, image=False, require_audio=False, limits=None, starte
         from app.media.import_progress import IMPORT_CHECK_FROM, IMPORT_CHECK_SHARE
         from app.providers.usage import current_recorder
         recorder = current_recorder()
-        progress = None
+        light = (checks is not None and get_settings().import_check == "light" and probe.video
+                 and probe.duration_us > LIGHT_CHECK_FROM_US)
+        progress, done, share = None, 0, 50 if light else 100  # The other half shows a full check, if one follows.
         if recorder and recorder.claim.stage == "import":
             last_percent = 0
             def progress(line):
                 nonlocal last_percent
                 key, _, value = line.strip().partition("=")
                 if key == "out_time_us" and value.isdecimal():
-                    percent = min(100, int(value) * 100 // probe.duration_us)
+                    percent = done + share * min(probe.duration_us, int(value)) // probe.duration_us
                     if percent >= last_percent + 2:
                         recorder.report_progress(IMPORT_CHECK_FROM + IMPORT_CHECK_SHARE * percent / 100)
                         last_percent = percent
-        validate_media(path, required=required, allowed_formats=IMPORT_FORMATS, metadata=probe, timeout=limits.remaining(started),
-                       **({"progress": progress} if progress else {}))
+        options = {"required": required, "allowed_formats": IMPORT_FORMATS, "metadata": probe,
+                   **({"progress": progress} if progress else {})}
+        if light and check_media(path, timeout=limits.remaining(started), **options):
+            checks.append(LIGHT_VALIDATOR_VERSION)
+        else:
+            if light:
+                from app.core.observability import log_event
+                log_event("import_full_check", stage="import", outcome="started")
+                done = 50
+            validate_media(path, timeout=limits.remaining(started), **options)
     else:
         probe = validate_media(path, required=required)
     return media_record(probe)
@@ -110,7 +128,7 @@ def media_record(probe):
     return metadata, media_type
 
 
-def inspect_import(path, limits, started):
+def inspect_import(path, limits, started, checks=None):
     """Only content selects the decoder; extension/MIME never select a format."""
     from PIL import Image, UnidentifiedImageError
     try:
@@ -128,7 +146,7 @@ def inspect_import(path, limits, started):
         metadata, media_type = inspect_asset(path, image=True)
         suffix = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}[image_format]
     else:
-        metadata, media_type = inspect_asset(path, limits=limits, started=started)
+        metadata, media_type = inspect_asset(path, limits=limits, started=started, checks=checks)
         formats = set(metadata.format_name.split(","))
         suffix = next((extension for kind, extension in (("mp4", ".mp4"), ("matroska", ".mkv"),
             ("avi", ".avi"), ("mp3", ".mp3"), ("wav", ".wav"), ("flac", ".flac"), ("ogg", ".ogg"), ("aac", ".aac")) if kind in formats), None)
@@ -157,19 +175,69 @@ def _file_signature(path, info):
             if not ctypes.windll.kernel32.GetFileInformationByHandleEx(
                     handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
                 return None
-        changed = basic[3]
+        if basic[3] <= 0:
+            return None  # This disk does not record changes.
+        changed = (basic[3] - 116_444_736_000_000_000) * 100  # From 100 ns since 1601 to ns since 1970.
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
+
+
+class FileChecks:
+    """Files whose checksum was read and that have not changed since: same place, size, times and identity."""
+    KEEP, SECONDS = 4096, 6 * 60 * 60  # Reading again now and then still finds a silent disk fault.
+    SETTLE_NS, WAIT_FROM_BYTES = 100_000_000, 16 * 1024 * 1024
+
+    def __init__(self):
+        self._known, self._lock = OrderedDict(), threading.Lock()
+        self._reading = [threading.Lock() for _ in range(16)]  # Two requests for one long video read it once.
+
+    def matches(self, path, expected, info):
+        with self._reading[hash(str(path)) % len(self._reading)]:
+            with self._lock:
+                known = self._known.get(str(path))
+            if (known and known[0] == expected and monotonic() - known[2] < self.SECONDS
+                    and known[1] == _file_signature(path, info)):
+                return True
+            return self.read(path, info) == expected
+
+    def read(self, path, info=None):
+        """The checksum of the file now, or None when the file changed while it was read."""
+        path = Path(path)
+        info = info or path.stat()
+        signature = _file_signature(path, info)
+        if signature is None:
+            return sha256_file(path)
+        # Clocks move in steps, so a second change right after the first can carry the same time.
+        # Wait that long for a big file. A small one is just read again next time.
+        young = self.SETTLE_NS - (time_ns() - signature[-1])
+        if 0 < young <= self.SETTLE_NS and info.st_size >= self.WAIT_FROM_BYTES:
+            sleep(young / 1e9)
+            young = 0
+        checksum = sha256_file(path)
+        if _file_signature(path, path.stat()) != signature:
+            return None
+        if young <= 0:
+            with self._lock:
+                self._known[str(path)] = checksum, signature, monotonic()
+                self._known.move_to_end(str(path))
+                while len(self._known) > self.KEEP:
+                    self._known.popitem(last=False)
+        return checksum
+
+
+_process_checks = FileChecks()
 
 
 class AssetService:
     def __init__(self, repository, *, reuse_checkpoint_hashes=False):
         self.repository, self.store = repository, repository.store
-        self._checkpoint_hashes = {} if reuse_checkpoint_hashes else None
+        # One memory for the whole program. Switched off, only a walk through saved checkpoints remembers.
+        self._checks = _process_checks if get_settings().reuse_file_checks else FileChecks() if reuse_checkpoint_hashes else None
         self.video_details = None  # What YouTube said about the last video this service downloaded.
 
     def _record(self, path, metadata, media_type, provenance, *, validator_version=VALIDATOR_VERSION):
         now = utc_now()
-        return Asset(id=new_id(), sha256=sha256_file(path), size_bytes=Path(path).stat().st_size,
+        checksum = (self._checks.read(path) if self._checks else None) or sha256_file(path)
+        return Asset(id=new_id(), sha256=checksum, size_bytes=Path(path).stat().st_size,
                      metadata=metadata, media_type=media_type, provenance=provenance, created_at=now,
                      validated_at=now, validator_version=validator_version,
                      retain_original=provenance.origin != "derived")
@@ -212,18 +280,20 @@ class AssetService:
         limits.check_bytes(temporary.stat().st_size)
         if not temporary.stat().st_size:
             raise StoreError("empty_upload", "The uploaded file is empty.")
-        metadata, media_type, suffix = inspect_import(temporary, limits, started)
+        checks = []
+        metadata, media_type, suffix = inspect_import(temporary, limits, started, checks)
         if require_video and metadata.kind != "video":
             raise StoreError("no_video", "Choose a file containing a video stream.")
         name = filename.replace("\\", "/").rsplit("/", 1)[-1][:255] if filename else None
-        asset = self._record(temporary, metadata, media_type, provenance or Provenance(origin="upload", original_name=name))
+        asset = self._record(temporary, metadata, media_type, provenance or Provenance(origin="upload", original_name=name),
+                             validator_version=checks[0] if checks else VALIDATOR_VERSION)
         return PreparedImport(temporary, asset, suffix, limits, started)
 
     def publish_import(self, attempt, prepared, *, connection=None):
         temporary, asset, limits, started = prepared.temporary, prepared.asset, prepared.limits, prepared.started
         destination = self.import_destination(prepared)
         def validate(path):
-            if sha256_file(path) != asset.sha256:
+            if not self._matches_hash(path, asset.sha256, path.stat()):
                 raise StoreError("asset_changed", "Import changed during validation.", 409)
             limits.remaining(started)
         self.store.publish(attempt, temporary, destination, validate=validate)
@@ -335,7 +405,7 @@ class AssetService:
                         assets.c.record["provenance"]["provider"].as_string() == "youtube",
                         assets.c.record["provenance"]["origin"].as_string() == "provider",
                         assets.c.record["metadata"]["kind"].as_string() == "video",
-                        assets.c.record["validator_version"].as_string() == VALIDATOR_VERSION)
+                        assets.c.record["validator_version"].as_string().in_(SOURCE_VALIDATORS))
                  .order_by(assets.c.record["created_at"].as_string().desc()))
         with self.repository.engine.connect() as connection:
             candidates = connection.execute(query).scalars().all()
@@ -382,19 +452,7 @@ class AssetService:
         return asset, self.store.check(path)
 
     def _matches_hash(self, path, expected, info):
-        verified = self._checkpoint_hashes
-        if verified is None:
-            return sha256_file(path) == expected
-        key = path, expected
-        signature = _file_signature(path, info)
-        if signature is None:
-            return sha256_file(path) == expected
-        if verified.get(key) == signature:
-            return True
-        if sha256_file(path) != expected or _file_signature(path, path.stat()) != signature:
-            return False
-        verified[key] = signature
-        return True
+        return self._checks.matches(path, expected, info) if self._checks else sha256_file(path) == expected
 
     def discard_unregistered_asset(self, asset, path):
         """A lost commit acknowledgement cannot authorize deleting a checkpoint."""

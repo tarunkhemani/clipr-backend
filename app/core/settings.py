@@ -44,6 +44,8 @@ class Settings:
     youtube_validation_timeout_seconds: int = 2 * 60 * 60
     import_disk_reserve_bytes: int = 256 * 1024 * 1024
     import_concurrency: int = 2
+    import_check: str = "light"
+    reuse_file_checks: bool = True
     render_concurrency: int = 1
     shot_framing_enabled: bool = False
     clip_shot_crop: bool = True
@@ -187,6 +189,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         style_token_profile = S10_PROFILE if budget_profile == "s10" else None
     else:
         raise ValueError("CLIPR_STYLE_CLIP_TOKEN_PROFILE must be legacy, s10 or local")
+    import_check = value("CLIPR_IMPORT_CHECK", Settings.import_check).lower()
+    if import_check not in {"light", "full"}:
+        raise ValueError("CLIPR_IMPORT_CHECK must be light or full")
     origins = tuple(origin.strip().rstrip("/") for origin in value("CLIPR_CORS_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173").split(",") if origin.strip())
     if "*" in origins:
         raise ValueError("CLIPR_CORS_ORIGINS must list explicit origins")
@@ -250,6 +255,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         youtube_validation_timeout_seconds=validation_timeout,
         import_disk_reserve_bytes=positive("CLIPR_IMPORT_DISK_RESERVE_BYTES", 256 * 1024 * 1024),
         import_concurrency=positive("CLIPR_IMPORT_CONCURRENCY", 2),
+        import_check=import_check,
+        reuse_file_checks=boolean("CLIPR_REUSE_FILE_CHECKS", Settings.reuse_file_checks),
         render_concurrency=positive("CLIPR_RENDER_CONCURRENCY", 1),
         shot_framing_enabled=boolean("CLIPR_SHOT_FRAMING_ENABLED", False),
         clip_shot_crop=boolean("CLIPR_CLIP_SHOT_CROP", True),

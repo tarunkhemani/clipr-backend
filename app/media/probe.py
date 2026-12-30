@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import time
 
 from app.core.settings import media_binary
 from app.media.errors import MediaError
@@ -181,6 +182,97 @@ def validate_media(path: str | Path, *, required: tuple[str, ...] = ("video",), 
             raise MediaError("media_decode_failed", "The media file could not be fully decoded.", stage="validation") from error
         raise
     return metadata
+
+
+LIGHT_CHECK_FROM_US = 120_000_000  # Shorter files are decoded completely: it takes seconds.
+SAMPLE_US = 3_000_000
+SAMPLES = 5
+
+
+class _Doubt(Exception):
+    """The light check cannot vouch for this file, so the full check decides."""
+
+
+class _PacketWalk:
+    """Reads FFmpeg's framecrc lines: where each track ends, and how many pictures each sample should have."""
+    def __init__(self, metadata, progress):
+        self.duration_us, self.progress = metadata.duration_us, progress
+        last = max(0, metadata.duration_us - SAMPLE_US)
+        self.samples = [last * index // (SAMPLES - 1) for index in range(SAMPLES)]
+        self.expected = [0] * SAMPLES
+        self.bases, self.kinds, self.ends, self.reported = {}, {}, {}, 0
+
+    def line(self, text):
+        if text.startswith("#"):
+            key, _, value = text[1:].partition(":")
+            name, _, index = key.partition(" ")
+            if name == "tb":
+                self.bases[int(index)] = Fraction(value.strip()) * 1_000_000
+            elif name == "media_type":
+                self.kinds[int(index)] = value.strip()
+            return
+        fields = text.split(",", 4)
+        if len(fields) != 5:
+            return
+        index, dts, pts, duration = map(int, fields[:4])
+        base = self.bases[index]
+        # AVI gives some pictures no display time.
+        at = int((pts if pts > -(1 << 62) else dts) * base)
+        end = at + int(duration * base)
+        if end > self.ends.get(index, 0):
+            self.ends[index] = end
+            if self.progress and end - self.reported >= 1_000_000:
+                self.reported = end
+                self.progress(f"out_time_us={end}")
+        if index == 0:
+            for sample, start in enumerate(self.samples):
+                if start <= at < start + SAMPLE_US:
+                    self.expected[sample] += 1
+
+
+def check_media(path: str | Path, *, required: tuple[str, ...] = (), timeout: float = 300,
+                allowed_formats: tuple[str, ...] = (), metadata: MediaProbe, progress=None) -> bool:
+    """Read every packet, decode all sound and a few seconds of picture. False when it is not sure.
+
+    Any message from FFmpeg, a track that ends early or late, and missing pictures all count as not sure.
+    """
+    metadata.require(*required)
+    deadline = time.monotonic() + timeout
+    source = str(Path(path).resolve())
+    restrictions = ["-protocol_whitelist", "file,pipe", "-format_whitelist", ",".join(allowed_formats)] if allowed_formats else []
+    command = [binary("ffmpeg"), "-v", "error", "-nostdin", *restrictions]
+
+    def remaining():
+        # A used-up budget must end as the timeout it is, not as a doubt.
+        return max(.001, deadline - time.monotonic())
+
+    walk = _PacketWalk(metadata, progress)
+    tracks = [metadata.video, *(stream for stream in metadata.streams if stream.kind == "audio")]
+    try:
+        read = run_process([*command, "-xerror", "-err_detect", "explode", "-i", source,
+                            *(part for stream in tracks for part in ("-map", f"0:{stream.index}")),
+                            "-c:v", "copy", "-f", "framecrc", "-"], timeout=remaining(), progress=walk.line, capture_limit=8192)
+        if read.stderr.strip() or walk.kinds.get(0) != "video":
+            raise _Doubt
+        slack = max(2_000_000, metadata.duration_us // 100)
+        for index, stream in enumerate(tracks):
+            if abs(walk.ends.get(index, 0) - (stream.duration_us or metadata.duration_us)) > slack:
+                raise _Doubt
+        for start, expected in zip(walk.samples, walk.expected):
+            # Not strict: a jump into the middle can start with pictures that refer to earlier ones.
+            found = run_process([*command, "-threads", str(min(8, os.cpu_count() or 1)), "-ss", f"{start / 1_000_000:.6f}",
+                                 "-t", str(SAMPLE_US // 1_000_000), "-i", source, "-map", f"0:{metadata.video.index}",
+                                 "-fps_mode", "passthrough", "-f", "framecrc", "-"], timeout=min(60, remaining()))
+            pictures = sum(line.startswith("0,") for line in found.stdout.splitlines())
+            if not pictures or 2 * pictures < expected:
+                raise _Doubt
+    except _Doubt:
+        return False
+    except MediaError as error:
+        if error.code == "process_failed" or (error.code == "process_timeout" and time.monotonic() < deadline):
+            return False
+        raise
+    return True
 
 
 def validate_image(path: str | Path) -> tuple[int, int]:
