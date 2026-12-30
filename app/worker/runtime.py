@@ -59,6 +59,9 @@ class StageContext:
                 raise
             log_event("progress_not_saved", cause=failure_cause(error))
 
+    def reserve_download(self, size_bytes):
+        self.queue.reserve_download(self.claim, size_bytes)
+
     def record_export(self, export, *, artifact=None, sidecar_artifacts=()):
         self.check()
         return self.queue.record_export(self.claim, export, artifact=artifact, sidecar_artifacts=sidecar_artifacts)

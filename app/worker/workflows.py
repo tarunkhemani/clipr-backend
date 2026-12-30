@@ -23,6 +23,7 @@ from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION
 from app.media.import_progress import IMPORT_CHECK_FROM, IMPORT_CHECK_SHARE, read_pieces
 from app.media.subject_tracking import SHOT_REGIONS_VERSION
 from app.providers.retry import ProviderError
+from app.storage.admission_service import STORAGE_WAIT, gigabytes
 from app.storage.asset_service import AssetService, inspect_asset
 from app.storage.narration_service import NarrationService
 from app.storage.preview_service import PreviewService
@@ -993,6 +994,13 @@ def creation_status(queue, job):
             message = "Downloading video from YouTube."
     else:
         message = ("Queued for " if job.state == "queued" else "Processing ") + current.name.replace("_", " ") + "."
+    waiting_for = job.waiting_for
+    if job.state == "queued" and not job.cancel_requested_at and queue.waiting_for_space(job.id):
+        waiting_for, message = "storage", "Waiting for free space. The job starts by itself when there is room."
+        if last_error and last_error.code == STORAGE_WAIT:  # YouTube has named the size.
+            message = message.replace(" The job", f" This video needs about {gigabytes(queue.admission.needed_bytes(job.id))} while it downloads. The job", 1)
+    elif message == f"Queued for {current.name.replace('_', ' ')}." and (ahead := queue.jobs_ahead(job.id)):
+        message = f"In line. {ahead} other job{'s go' if ahead > 1 else ' goes'} first, then this one starts by itself."
     if job.waiting_for and not job.cancel_requested_at:
         state, message = "pending", f"Waiting for {job.waiting_for} capacity. Processing will resume automatically."
     can_retry = bool(retry_error(job, current) and current.state == "failed" and current.attempts
@@ -1006,7 +1014,7 @@ def creation_status(queue, job):
         "progress": 100 if terminal and job.state in {"completed", "partial"} else int(100 * sum(
             1 if s.state == "completed" else s.progress if s.state == "running" else 0 for s in job.stages) / max(1, len(job.stages))),
         "message": message, "stage": current.name, "clips": data.get("clips", []),
-        "waiting_for": job.waiting_for,
+        "waiting_for": waiting_for,
         "retry_at": current.retry_at.isoformat() if current.retry_at else None,
         "retry_attempt_id": current.attempts[-1].id if current.attempts else None,
         "can_retry": can_retry and not retry_expired,

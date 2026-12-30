@@ -97,7 +97,7 @@ def test_concurrent_creation_admits_one_project_job_and_reservation_even_when_qu
 
 @pytest.mark.parametrize("source", ["remote", "manual", "captioned", "automatic"])
 def test_headroom_before_clip_creation(repo, media, monkeypatch, source):
-    settings = replace(get_settings(), clip_output_retention_mode="enforce", local_job_reserve_bytes=256,
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", local_job_reserve_bytes=256, reserve_by_work=False,
                        youtube_max_bytes=512, job_max_bytes=1024, import_disk_reserve_bytes=100)
     service = JobService(repo, settings=settings)
     parameters = {"url": URL}

@@ -475,9 +475,8 @@ def test_intake_runs_next_link_with_publisher_stopped(repo, offline, tmp_path, m
                 clock.now += timedelta(seconds=1)
                 running = repo.get_job(claim_context.claim.job.id)
                 assert running.state == "running"
-                assert worker.queue.usage(running.id).admission.estimate.storage_bytes == 13 * gib
-                rejected = client.post(f"/api/v1/projects/{b_project}/creations", json=b_body)
-                assert rejected.status_code == 429 and rejected.json()["error"]["code"] == "job_storage_limit"
+                # The original is attached, so nothing is downloaded and little room is reserved.
+                assert worker.queue.usage(running.id).admission.estimate.storage_bytes == settings.local_job_reserve_bytes
                 barrier = Barrier(2)
 
                 def concurrent_submit():
@@ -538,8 +537,7 @@ def test_intake_runs_next_link_with_publisher_stopped(repo, offline, tmp_path, m
         assert all(row["platform"] == "instagram" and row["published_us"] is None for row in reservations)
 
     (tmp_path / "intake.json").write_text(json.dumps(dict(
-        simulated=True, publisher_started=False, capacity=dict(reservation_gib=13, media_budget_gib=20,
-            direct_submission_error="job_storage_limit"),
+        simulated=True, publisher_started=False, capacity=dict(reservation_gib=.5, media_budget_gib=20),
         first=dict(job_id=first.id, sequence=a.sequence, accepted=a.accepted_at.isoformat(),
                    started=first.stages[0].attempts[0].started_at.isoformat(), finished=first_finished.isoformat()),
         second=dict(job_id=second.id, sequence=b.sequence, accepted=b.accepted_at.isoformat(),

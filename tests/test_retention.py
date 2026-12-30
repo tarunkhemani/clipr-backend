@@ -422,7 +422,7 @@ def test_output_window_exclusions(repo, clock, outcome):
     ("export", "story", 256), ("analysis", "clips", 256),
 ])
 def test_headroom_scope(repo, clock, mode, workflow, kind, baseline):
-    settings = replace(get_settings(), clip_output_retention_mode=mode, local_job_reserve_bytes=256,
+    settings = replace(get_settings(), clip_output_retention_mode=mode, local_job_reserve_bytes=256, reserve_by_work=False,
                        youtube_max_bytes=512, job_max_bytes=1024)
     queue = JobQueue(repo, settings=settings, clock=clock)
     project = repo.create_project(ProjectCreate(name="Scope", kind=kind))
@@ -443,7 +443,7 @@ def test_headroom_scope(repo, clock, mode, workflow, kind, baseline):
 
 @pytest.mark.parametrize("limit,code", [("disk", "job_disk_capacity"), ("quota", "job_storage_limit")])
 def test_headroom_after_output_reclamation(repo, clock, monkeypatch, limit, code):
-    settings = replace(get_settings(), clip_output_retention_mode="enforce", local_job_reserve_bytes=256,
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", local_job_reserve_bytes=256, reserve_by_work=False,
                        youtube_max_bytes=512, job_max_bytes=1024, import_disk_reserve_bytes=100,
                        local_max_storage_bytes=1024 if limit == "quota" else 0)
     queue = JobQueue(repo, settings=settings, clock=clock)
@@ -478,7 +478,7 @@ def test_headroom_after_output_reclamation(repo, clock, monkeypatch, limit, code
 
 @pytest.mark.parametrize("first", ["job", "direct"])
 def test_headroom_shared_by_direct_and_queued_work(repo, clock, monkeypatch, first):
-    settings = replace(get_settings(), clip_output_retention_mode="enforce", local_job_reserve_bytes=256,
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", local_job_reserve_bytes=256, reserve_by_work=False,
                        youtube_max_bytes=512, job_max_bytes=1024, import_disk_reserve_bytes=100)
     disk = SimpleNamespace(free=2147)
     monkeypatch.setattr("app.storage.admission_service.shutil.disk_usage", lambda _: disk)

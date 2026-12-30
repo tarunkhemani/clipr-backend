@@ -351,13 +351,15 @@ class JobService:
         if source is not None and source.metadata.kind != "video":
             message = "Choose a file containing a video stream." if file_id else "Choose a video background."
             raise StoreError("no_video", message)
+        download = workflow == "clip_extraction" and source is None and bool(parameters.get("url"))
         estimate = self.queue.admission.estimate("analysis" if manual_source_id and "transcription" in stages else workflow,
                                                  source_duration_us=source.metadata.duration_us if source else None,
-                                                 local_only=bool(manual_source_id and "transcription" not in stages))
+                                                 local_only=bool(manual_source_id and "transcription" not in stages),
+                                                 download=download)
         if workflow == "clip_extraction":
             # This path admits before publication and passes admission_checked
             # to the queue, including for manual cuts with transcription.
-            estimate = self.queue.admission.for_clip_output(estimate)
+            estimate = self.queue.admission.for_clip_output(estimate, download=download)
         versions = {} if manual_source_id else workflow_versions(workflow, self.settings)
         if retry_plan:
             previous_versions = retry_plan.versions
@@ -389,7 +391,8 @@ class JobService:
                         raise StoreError("draft_kind_mismatch", "This creation tool belongs to another project type.")
                     if not instagram:
                         previous = self.repository._revision(connection, project_id).snapshot
-                self.queue.admission.check(connection, estimate, self.queue.clock(), additional_input_bytes=source.size_bytes if prepared else 0)
+                self.queue.admission.check(connection, estimate, self.queue.clock(), additional_input_bytes=source.size_bytes if prepared else 0,
+                                           whole=intake_sequence is not None)
                 plan_parameters = dict(parameters)
                 if workflow == "clip_extraction" and not style_render_retry:
                     include_gameplay = preferences.include_gameplay is not False

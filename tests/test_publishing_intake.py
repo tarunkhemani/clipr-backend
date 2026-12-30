@@ -65,7 +65,7 @@ def intake(repo, monkeypatch):
 def test_storage_pressure_preserves_order_and_job_clock(repo, intake, monkeypatch):
     bind(repo)
     clock = intake.queue.clock
-    monkeypatch.setattr(ResourceService, "stored_media_bytes", lambda _: 8 * GIB)
+    monkeypatch.setattr(ResourceService, "stored_media_bytes", lambda _: 20 * GIB)
     a = intake.enqueue("owner", *simulate(repo, "a"))
     b = intake.enqueue("owner", *simulate(repo, "b"))
     assert intake.promote_next() is None
@@ -156,7 +156,7 @@ def test_cancel_during_source_validation_fences_the_job(repo, intake, monkeypatc
 def test_bounded_wait_releases_tail(repo, intake, monkeypatch):
     bind(repo)
     monkeypatch.setattr(publishing_intake, "MAX_CAPACITY_CHECKS", 1)
-    monkeypatch.setattr(ResourceService, "stored_media_bytes", lambda _: 8 * GIB)
+    monkeypatch.setattr(ResourceService, "stored_media_bytes", lambda _: 20 * GIB)
     a = intake.enqueue("owner", *simulate(repo, "first"))
     b = intake.enqueue("owner", *simulate(repo, "second"))
     assert intake.promote_next() is None
@@ -211,3 +211,25 @@ def test_upgrade_copy_of_0019_keeps_jobs_and_rollback_preserves_intake(tmp_path)
         assert intake.get("owner", queued.sequence) == queued
         with copied.engine.connect() as connection:
             assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+
+
+def test_a_link_keeps_its_place_before_links_added_later(repo, intake):
+    bind(repo)
+    clock, jobs = intake.queue.clock, JobService(repo, settings=intake.queue.settings)
+    jobs.queue.clock = clock
+
+    def direct(name):
+        clock.now += timedelta(seconds=1)
+        return jobs.submit_creation("clip_extraction", {"url": MISSING_URL}, idempotency_key=name)
+    first = direct("first")
+    clock.now += timedelta(seconds=1)
+    link = intake.enqueue("owner", *simulate(repo, "instagram"))
+    later = direct("later")
+    assert intake.promote_next() is None  # The first job came before it.
+    claim = intake.queue.claim(new_id())
+    assert claim.job.id == first.id and intake.promote_next() is None
+    intake.queue.fail(claim, StoreError("x", "x"))
+    clock.now += timedelta(minutes=1)
+    promoted = intake.promote_next()
+    assert promoted == intake.get("owner", link.sequence).job_id
+    assert intake.queue.claim(new_id()).job.id == promoted and repo.get_job(later.id).state == "queued"

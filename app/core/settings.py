@@ -46,6 +46,8 @@ class Settings:
     import_concurrency: int = 2
     import_check: str = "light"
     reuse_file_checks: bool = True
+    # Pieces of a YouTube video that are fetched at the same time.
+    youtube_pieces: int = 1
     render_concurrency: int = 1
     shot_framing_enabled: bool = False
     clip_shot_crop: bool = True
@@ -90,6 +92,8 @@ class Settings:
     local_max_reserved_seconds: int = 12 * 60 * 60
     local_job_reserve_seconds: int = 30 * 60
     local_job_reserve_bytes: int = 512 * 1024 * 1024
+    # Reserve space for what a job is about to do. False reserves the largest amount for every job, as before.
+    reserve_by_work: bool = True
     local_daily_job_limit: int = 0
     local_spend_limit_microunits: int = 0
     local_job_cost_reserve_microunits: int = 0
@@ -268,6 +272,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         import_concurrency=positive("CLIPR_IMPORT_CONCURRENCY", 2),
         import_check=import_check,
         reuse_file_checks=boolean("CLIPR_REUSE_FILE_CHECKS", Settings.reuse_file_checks),
+        youtube_pieces=bounded("CLIPR_YOUTUBE_PIECES", Settings.youtube_pieces, 1, 8),
         render_concurrency=positive("CLIPR_RENDER_CONCURRENCY", 1),
         shot_framing_enabled=boolean("CLIPR_SHOT_FRAMING_ENABLED", False),
         clip_shot_crop=boolean("CLIPR_CLIP_SHOT_CROP", True),
@@ -307,6 +312,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         local_max_reserved_seconds=positive("CLIPR_LOCAL_MAX_RESERVED_SECONDS", 12 * 60 * 60),
         local_job_reserve_seconds=positive("CLIPR_LOCAL_JOB_RESERVE_SECONDS", 30 * 60),
         local_job_reserve_bytes=positive("CLIPR_LOCAL_JOB_RESERVE_BYTES", 512 * 1024 * 1024),
+        reserve_by_work=boolean("CLIPR_RESERVE_BY_WORK", Settings.reserve_by_work),
         local_daily_job_limit=nonnegative("CLIPR_LOCAL_DAILY_JOB_LIMIT"),
         local_spend_limit_microunits=nonnegative("CLIPR_LOCAL_SPEND_LIMIT_MICROUNITS"),
         local_job_cost_reserve_microunits=nonnegative("CLIPR_LOCAL_JOB_COST_RESERVE_MICROUNITS"),

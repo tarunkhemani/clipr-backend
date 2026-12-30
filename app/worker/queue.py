@@ -18,7 +18,7 @@ from app.media.errors import JobCancelled, MediaError
 from app.providers.retry import automatic, delay_us
 from app.storage import tables as t
 from app.storage.asset_service import AssetService
-from app.storage.admission_service import AdmissionService
+from app.storage.admission_service import AdmissionService, SPACE_ERRORS, STORAGE_WAIT, downloads
 from app.storage.database import begin_writing
 from app.storage.publishing_service import capture_batch
 from app.storage.repository import StoreError
@@ -35,8 +35,11 @@ USAGE_LIMIT = "provider_usage_limit"
 WORKER_STOPPED = "worker_stopped"
 # When a used-up limit names no time, ask again this often.
 LIMIT_CHECK_US = 30 * 60 * 1_000_000
+# A download without enough free space looks again this often, for at most a day.
+SPACE_CHECK_US = 10 * 1_000_000
+SPACE_WAIT_US = 24 * 3600 * 1_000_000
 # Only the owner can end these, so the job's clock stands still until Retry.
-OWNER_PAUSES = {USAGE_LIMIT, "provider_authentication"}
+OWNER_PAUSES = {USAGE_LIMIT, "provider_authentication", *SPACE_ERRORS}
 
 
 def stage_results(values):
@@ -49,8 +52,8 @@ def time_us(value):
 
 
 def counted_attempts(stage):
-    """Attempts that say something about the step. Waiting for a limit or restarting the worker does not."""
-    return sum(attempt.error is None or attempt.error.code not in {USAGE_LIMIT, WORKER_STOPPED} for attempt in stage.attempts)
+    """Attempts that say something about the step. Waiting for a limit or for space, or restarting the worker, does not."""
+    return sum(attempt.error is None or attempt.error.code not in {USAGE_LIMIT, WORKER_STOPPED, STORAGE_WAIT} for attempt in stage.attempts)
 
 
 def limit_waited_us(stage):
@@ -91,6 +94,7 @@ class JobQueue:
         self.settings, self.clock = settings or get_settings(), clock
         self.admission = AdmissionService(repository, self.settings)
         self.resources = ResourceService(repository, self.settings, lambda: self.clock())
+        self._space_checked = {}
 
     @contextmanager
     def transaction(self):
@@ -213,12 +217,12 @@ class JobQueue:
                     raise StoreError("idempotency_conflict", "This submission key already identifies different inputs.", 409)
                 return job
             now = self.clock()
-            estimate = estimate or self.admission.estimate(plan.workflow)
+            estimate = estimate or self.admission.estimate(plan.workflow, download=downloads(plan))
             mode = self.settings.clip_output_retention_mode
             capture_window = (mode != "off" and request.kind in OUTPUT_WORKFLOWS
                               and self.repository._project(connection, request.project_id).kind == "clips")
             if capture_window:
-                estimate = self.admission.for_clip_output(estimate)
+                estimate = self.admission.for_clip_output(estimate, download=downloads(plan))
             if not admission_checked:
                 self.admission.check(connection, estimate, now)
             stages, previous = [], input_hash
@@ -471,6 +475,8 @@ class JobQueue:
             for row in rows:
                 job = self._job(connection, row["job_id"])
                 plan = WorkPlan.model_validate(row["payload"])
+                if not self._has_space(connection, job, plan, now):
+                    continue
                 self.resources.ensure_job(connection, job, now, plan=plan)
                 try:
                     self.resources.check_job(connection, job.id)
@@ -502,6 +508,69 @@ class JobQueue:
             return Claim(job=job, plan=plan, stage=stage.name,
                 attempt_id=attempt.id, worker_id=worker_id,
                 results=stage_results(row["results"]))
+
+    def _has_space(self, connection, job, plan, now):
+        """Whether a download may start. It waits in line otherwise, and its own time does not run."""
+        step = next((s for s in job.stages if s.state in {"pending", "waiting_retry"}), None)
+        if not (self.settings.reserve_by_work and downloads(plan) and step and step.name == "import"):
+            return True
+        last = step.attempts[-1] if step.attempts else None
+        known = bool(last and last.error and last.error.code == STORAGE_WAIT)
+        if (checked := self._space_checked.get(job.id)) and 0 <= time_us(now) - checked < SPACE_CHECK_US:
+            return False
+        if self.admission.starts(connection, job.id, now, known=known):
+            self._space_checked.pop(job.id, None)
+            if known:
+                self.resources.extend_deadline(connection, job.id, max(0, time_us(now) - time_us(last.finished_at)))
+            return True
+        self._space_checked[job.id] = time_us(now)
+        since = self.waiting_for_space(job.id, connection=connection)
+        if since is None:
+            self._event(connection, job.id, "waiting", "Waiting for free space.", stage="import")
+        elif time_us(now) - time_us(since) >= SPACE_WAIT_US:
+            self._space_checked.pop(job.id, None)
+            self._no_space(connection, job, step, now)
+        return False
+
+    def waiting_for_space(self, job_id, *, connection=None):
+        """Since when a job in line has been waiting for free space, or None."""
+        with (self.engine.connect() if connection is None else nullcontext(connection)) as connection:
+            last = connection.execute(sa.select(t.job_events.c.record).where(t.job_events.c.job_id == job_id)
+                                      .order_by(t.job_events.c.id.desc()).limit(1)).scalar_one_or_none()
+        # A running step waits for its turn with the same kind of event, but such a job is not in line.
+        return datetime.fromisoformat(last["created_at"]) if last and last["kind"] == "waiting" else None
+
+    def _no_space(self, connection, job, step, now):
+        detail = ErrorDetail(**MediaError("job_storage_limit", "There was not enough free space for this video for a whole day. "
+            "Delete videos or projects you no longer need, then press Retry.", stage="import", retryable=True).public())
+        if not step.attempts:  # Retry needs an attempt that it can repeat.
+            self.resources.ensure_job(connection, job, now)
+            step.attempts.append(Attempt(id=new_id(), trace_id=new_id(), number=1, state="failed", worker_id=new_id(),
+                started_at=now, heartbeat_at=now, lease_expires_at=now))
+        attempt = step.attempts[-1]
+        if attempt.finished_at:
+            self.resources.extend_deadline(connection, job.id, max(0, time_us(now) - time_us(attempt.finished_at)))
+        attempt.state, attempt.finished_at, attempt.error = "failed", now, detail
+        step.state, job.state, job.errors, job.updated_at = "failed", "failed", [detail], now
+        self._save(connection, job)
+        self._clear_lease(connection, job.id, "failed")
+        self._event(connection, job.id, "failed", "Not enough free space.", stage=step.name, attempt_id=attempt.id, error=detail)
+
+    def reserve_download(self, claim, size_bytes):
+        """Reserve what this video really needs, or say that the job has to wait for it."""
+        with self.transaction() as connection:
+            self._active(connection, claim, results=False)
+            error = self.admission.reserve_download(connection, claim.job.id, size_bytes, self.clock())
+        if error is not None:  # After the size was saved, so that YouTube is not asked again.
+            raise error
+
+    def jobs_ahead(self, job_id):
+        with self.engine.connect() as connection:
+            own = connection.execute(sa.select(t.job_queue.c.enqueued_us).where(t.job_queue.c.job_id == job_id)).scalar_one_or_none()
+            return 0 if own is None else connection.execute(sa.select(sa.func.count()).select_from(t.job_queue).where(
+                t.job_queue.c.state.in_(["queued", "running"]), t.job_queue.c.job_id != job_id,
+                sa.or_(t.job_queue.c.enqueued_us < own, t.job_queue.c.state == "running",
+                       sa.and_(t.job_queue.c.enqueued_us == own, t.job_queue.c.job_id < job_id)))).scalar_one()
 
     def _active(self, connection, claim, *, allow_cancel=False, results=True):
         """Set results=False for the frequent checks: a long video's saved results are megabytes to read."""
@@ -695,6 +764,8 @@ class JobQueue:
 
     def runs_again(self, job, stage, error):
         """Whether this running step will be repeated by itself after the failure."""
+        if error.code == STORAGE_WAIT:
+            return True
         if error.code == USAGE_LIMIT:
             return self.limit_wait_us(stage, error) is not None
         policy = job.retry_policy or RetryPolicy.configured(self.settings)
@@ -729,6 +800,17 @@ class JobQueue:
     def _schedule_retry(self, connection, job, stage, details, now, lease_expires_us):
         if details and details[0].code == USAGE_LIMIT:
             return self._wait_for_limit(connection, job, stage, details, now, lease_expires_us)
+        if details and details[0].code == STORAGE_WAIT:
+            # Back in line. The next claim looks at the free space, and YouTube is not asked again before that.
+            stage.state, stage.progress = "pending", 0
+            job.state, job.updated_at, job.errors = "queued", now, []
+            self._save(connection, job)
+            self._clear_lease(connection, job.id, "queued")
+            self._event(connection, job.id, "waiting", "Waiting for free space.", stage=stage.name,
+                        attempt_id=stage.attempts[-1].id, error=details[0])
+            if time_us(self.clock()) >= lease_expires_us:
+                raise LeaseLost()
+            return True
         policy = job.retry_policy or RetryPolicy.configured(self.settings)
         busy = (job.kind == "clip_extraction" and stage.name == "render" and len(details) == 1
                 and details[0].code == "render_database_busy" and details[0].retryable)
