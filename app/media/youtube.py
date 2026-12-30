@@ -15,6 +15,7 @@ from app.domain.youtube import youtube_video_id
 from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
+from app.media.import_progress import IMPORT_CHECK_FROM, write_pieces
 from app.media.process import run_process
 from app.media.probe import binary
 from app.storage.repository import StoreError
@@ -103,7 +104,7 @@ def download_commons_copy(attempt, url, limits, started):
                 received += len(chunk)
                 percent = 100 * received // source.size_bytes
                 if recorder and percent >= reported_percent + 2:
-                    recorder.report_progress(0.7 * percent / 100)
+                    recorder.report_progress(IMPORT_CHECK_FROM * percent / 100)
                     reported_percent = percent
 
             with attempt.store.attempt() as scratch:
@@ -140,7 +141,7 @@ def source_validation(limits):
     from app.storage.resource_service import current_execution
     from app.providers.usage import current_recorder
     if recorder := current_recorder():
-        recorder.report_progress(0.7)
+        recorder.report_progress(IMPORT_CHECK_FROM)
     limits = replace(limits, timeout_seconds=get_settings().youtube_validation_timeout_seconds)
     try:
         yield limits, time.monotonic()
@@ -175,10 +176,10 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
         payload["progress_path"] = str(progress_path)
     request_path.write_text(json.dumps(payload), encoding="utf-8")
     last_check = last_advance = None
-    reported_percent = 0
+    reported_percent, reported = 0, None
     media_sizes = {}
     def monitor():
-        nonlocal last_check, last_advance, media_sizes, reported_percent
+        nonlocal last_check, last_advance, media_sizes, reported_percent, reported
         now = time.monotonic()
         if last_check is not None and now - last_check < .2:
             return
@@ -187,11 +188,15 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
         limits.check_disk(attempt.directory)
         if progress_path:
             try:
-                percent = int(progress_path.read_text(encoding="ascii"))
-            except (FileNotFoundError, ValueError):
-                percent = 0
+                value = json.loads(progress_path.read_text(encoding="ascii"))
+                percent = value["percent"]
+            except (OSError, ValueError):
+                value, percent = None, 0
+            if value and value != reported:
+                write_pieces(recorder.repository.store.root, recorder.claim.attempt_id, value)
+                reported = value
             if reported_percent < percent < 100:
-                recorder.report_progress(0.7 * percent / 100)
+                recorder.report_progress(IMPORT_CHECK_FROM * percent / 100)
                 reported_percent = percent
         # Streams plus the merged file can coexist. The child's progress hook
         # separately enforces the sum of received stream bytes.

@@ -355,7 +355,7 @@ def test_completed_youtube_transfer_leaves_a_full_validation_budget(api, media, 
     monkeypatch.setenv("CLIPR_YOUTUBE_VALIDATION_TIMEOUT_SECONDS", "1200")
     monkeypatch.setenv("CLIPR_JOB_TIMEOUT_SECONDS", "2400")
     get_settings.cache_clear()
-    now = time.monotonic()
+    now = float(int(time.monotonic()))  # Whole seconds, so that 600 - 400 is exactly 200.
     phase_clock = SimpleNamespace(monotonic=lambda: now)
     for module in (youtube, import_limits, asset_service):
         monkeypatch.setattr(module, "time", phase_clock)
@@ -435,11 +435,12 @@ def test_advancing_youtube_download_survives_the_old_transfer_and_job_cutoffs(ap
             with path.open("ab") as output:
                 output.write(b"x" * (1024 if index < 10 else 1))
             if entry == "worker" and index == 3:
-                Path(payload["progress_path"]).write_text("50")
+                Path(payload["progress_path"]).write_text('{"percent": 50}')
             monitor()
             if entry == "worker" and index == 3:
                 status = client.get(f"/status/{job.id}").json()
                 assert status["progress"] == 8 and status["message"] == "Downloading video from YouTube."
+                assert status["progress_detail"] == "50% downloaded"
         path = folder / "final.mp4"
         shutil.copyfile(source, path)
         Path(payload["result_path"]).write_text(json.dumps({"filepath": str(path), "metadata": INFO}))

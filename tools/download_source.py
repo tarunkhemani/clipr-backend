@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+from time import monotonic
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -87,6 +88,28 @@ def picture_encoding(track):
             track.get("dynamic_range") or "SDR", premium)
 
 
+def track_size(track, duration):
+    for field in ("filesize", "filesize_approx", "tbr"):
+        value = track.get(field)
+        if isinstance(value, (int, float)) and value > 0:
+            return value * 1000 * duration / 8 if field == "tbr" else value
+    return 0
+
+
+def track_kind(track):
+    if track.get("vcodec") == "none":
+        return "sound"
+    return "picture" if track.get("acodec") == "none" else "video"
+
+
+def track_shares(tracks, duration):
+    """Each track's part of the whole download, from its size or from what is usual."""
+    sizes = [track_size(track, duration) for track in tracks]
+    if not all(sizes):
+        sizes = [1 if track_kind(track) == "sound" else 9 for track in tracks]
+    return [size / sum(sizes) for size in sizes]
+
+
 def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
     """Choose the largest usable picture that fits together with its sound."""
     if not isinstance(info, dict):
@@ -97,11 +120,7 @@ def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
         return None
 
     def size(track):
-        for field in ("filesize", "filesize_approx", "tbr"):
-            value = track.get(field)
-            if isinstance(value, (int, float)) and value > 0:
-                return value * 1000 * duration / 8 if field == "tbr" else value
-        return 0
+        return track_size(track, duration)
 
     ranked = [f for f in reversed(formats) if f.get("vcodec") != "images" and not f.get("has_drm")]
     if full_hd_only:
@@ -154,27 +173,46 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     limits = ImportLimits(**payload["limits"])
     directory = Path(payload["output_template"]).parent
     received, finished = {}, []
-    fractions = {}
-    track_count, reported_percent = 1, 0
+    tracks_seen, fractions, shares = [], {}, [1]
+    reported = {}
+    reported_at = 0
     progress_path = payload.get("progress_path")
+
+    def report(event, key):
+        nonlocal reported, reported_at
+        if key not in tracks_seen:
+            tracks_seen.append(key)  # yt-dlp fetches the chosen tracks one after another.
+        piece, pieces = event.get("fragment_index"), event.get("fragment_count")
+        total = event.get("total_bytes") or event.get("total_bytes_estimate")
+        done = event.get("status") == "finished"
+        if done:
+            fractions[key] = 1
+        elif pieces and piece is not None:
+            # Count pieces first. When their sizes are not stated, yt-dlp's
+            # estimate equals the bytes received, which looks like a finished file.
+            fractions[key] = min(1, piece / pieces)
+        elif total and total > 0:
+            fractions[key] = min(1, received[key] / total)
+        percent = min(99, int(100 * sum(share * fractions.get(name, 0) for share, name in zip(shares, tracks_seen)) + 1e-6))
+        percent = max(percent, reported.get("percent", 0))
+        value = {"percent": percent, "track": track_kind(event.get("info_dict") or {})}
+        if pieces and piece is not None and not done:
+            value.update(piece=min(piece, pieces), pieces=pieces)
+        now = monotonic()
+        if value != reported and (not reported or done or now - reported_at >= 1):
+            try:
+                Path(progress_path).write_text(json.dumps(value), encoding="ascii")
+            except OSError:
+                pass  # Only the page's count is late. The next piece writes it again.
+            reported, reported_at = value, now
+
     def progress(event):
-        nonlocal reported_percent
         key = event.get("filename") or event.get("tmpfilename")
         if key:
             received[key] = max(received.get(key, 0), event.get("downloaded_bytes") or 0)
             limits.check_bytes(sum(received.values()))
             if progress_path:
-                total = event.get("total_bytes") or event.get("total_bytes_estimate")
-                if event.get("status") == "finished":
-                    fractions[key] = 1
-                elif total and total > 0:
-                    fractions[key] = min(1, received[key] / total)
-                elif event.get("fragment_count") and event.get("fragment_index") is not None:
-                    fractions[key] = event["fragment_index"] / event["fragment_count"]
-                percent = min(99, int(100 * sum(fractions.values()) / track_count))
-                if percent >= reported_percent + 2:
-                    Path(progress_path).write_text(str(percent), encoding="ascii")
-                    reported_percent = percent
+                report(event, key)
         limits.check_disk(directory)
 
     class CaptureResult(PostProcessor):
@@ -227,8 +265,8 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         return SourceDownloader(params)
 
     def download(ydl, info, tracks):
-        nonlocal transferring, last_http_failure, track_count
-        track_count = len(tracks or info.get("requested_formats") or [info])
+        nonlocal transferring, last_http_failure, shares
+        tracks_seen.clear()
         fractions.clear()
         preflight = {**info, "requested_formats": tracks} if tracks else info
         validate_youtube_metadata(preflight, payload["url"], limits)
@@ -236,6 +274,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         # downloader entry point always uses the default extractor settings.
         heatmap = info.get("heatmap") if synthetic_replay and factory is not None else None
         video_id, duration = info["id"], info["duration"]
+        shares = track_shares(tracks or info.get("requested_formats") or [info], duration)
         if limits.full_hd_only and not tracks:
             raise StoreError("youtube_format_unavailable",
                 "YouTube did not offer a video with audio at 1080p or lower within the import limits.", 422, stage="import")

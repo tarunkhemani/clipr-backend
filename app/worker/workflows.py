@@ -3,6 +3,9 @@ from itertools import chain
 import json
 from uuid import UUID, uuid5
 
+from sqlalchemy.exc import OperationalError
+
+from app.core.observability import log_event
 from app.domain.dialogue import (
     DialogueOptions, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPTS, PASSAGE_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION,
     dialogue_boundaries, planned_boundaries,
@@ -17,6 +20,7 @@ from app.domain.video_background import spelling_hint, with_note
 from app.domain.hashing import digest
 from app.media.errors import MediaError, public_error
 from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION
+from app.media.import_progress import IMPORT_CHECK_FROM, IMPORT_CHECK_SHARE, read_pieces
 from app.media.subject_tracking import SHOT_REGIONS_VERSION
 from app.storage.asset_service import AssetService, inspect_asset
 from app.storage.narration_service import NarrationService
@@ -392,6 +396,18 @@ def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=
         raise
 
 
+def counted(context, clips, total):
+    """Pass the clips on and save how many are finished after each one."""
+    for done, clip in enumerate(clips, 1):
+        yield clip
+        if done < total:
+            try:
+                context.report_progress(done / total)
+            except OperationalError as error:
+                # The count is only for the page. A busy database must not cost the clips.
+                log_event("clip_count_not_saved", cause=type(error).__name__)
+
+
 def clip_results(context, processed, *, shot_analysis=None):
     clips, failures, errors = [], [], []
     for clip in processed:
@@ -755,7 +771,7 @@ def _execute(context):
                 caption_look=planned_caption_look(plan), shot_crop=planned_shot_crop(plan),
                 arcade_loop=parameters.get("arcade_loop"))
             processed = chain(processed, renders)
-        result = clip_results(context, processed, shot_analysis=evidence)
+        result = clip_results(context, counted(context, processed, len(candidates)), shot_analysis=evidence)
         if selection.get("coverage_warning"):
             result.upstream_errors.append(ErrorDetail.model_validate(selection["coverage_warning"]))
         if selection.get("selection_warning"):
@@ -845,6 +861,26 @@ def style_summary(plan, selection, terminal, detail):
         **({"youtube_evidence_notes": notes} if notes else {})}
 
 
+def progress_detail(queue, job, stage, results):
+    """How far the running step is, in the units the user would count."""
+    if stage.state != "running" or job.waiting_for or job.cancel_requested_at:
+        return None
+    if stage.name == "import":
+        if stage.progress >= IMPORT_CHECK_FROM:
+            checked = round(100 * (stage.progress - IMPORT_CHECK_FROM) / IMPORT_CHECK_SHARE)
+            return f"{min(99, checked)}% checked" if checked else None
+        counted_pieces = read_pieces(queue.repository.store.root, stage.attempts[-1].id)
+        if counted_pieces:
+            track, piece, pieces = counted_pieces
+            return f"{'Sound: ' if track == 'sound' else ''}{piece:,} of {pieces:,} pieces"
+        downloaded = round(100 * stage.progress / IMPORT_CHECK_FROM)
+        return f"{downloaded}% downloaded" if downloaded else None
+    if stage.name == "render" and "selection" in results:
+        total = len(results["selection"].data.get("candidates") or [])
+        return f"Clip {min(total, round(stage.progress * total) + 1)} of {total}" if total else None
+    return None
+
+
 def creation_status(queue, job):
     results = queue.results(job.id)
     plan = queue.plan_for(job.id)
@@ -913,7 +949,7 @@ def creation_status(queue, job):
     elif current.name == "import" and current.state == "running":
         if plan.parameters.get("source_asset_id"):
             message = "Checking the saved video."
-        elif current.progress >= 0.7:
+        elif current.progress >= IMPORT_CHECK_FROM:
             message = "Download complete. Checking the video and audio."
         else:
             message = "Downloading video from YouTube."
@@ -921,6 +957,11 @@ def creation_status(queue, job):
         message = ("Queued for " if job.state == "queued" else "Processing ") + current.name.replace("_", " ") + "."
     if job.waiting_for and not job.cancel_requested_at:
         state, message = "pending", f"Waiting for {job.waiting_for} capacity. Processing will resume automatically."
+    can_retry = bool(retry_error(job, current) and current.state == "failed" and current.attempts
+        and current.attempts[-1].state == "failed"
+        and len(current.attempts) < (job.retry_policy.max_attempts if job.retry_policy else queue.settings.provider_retry_attempts))
+    retry_expired = can_retry and queue.retry_expired(job, current)
+    progressed = progress_detail(queue, job, current, results)
     return {"job_id": job.id, "project_id": job.project_id, "revision": job.revision, "status": state,
         "client_id": job.client_id, "idempotency_key": job.idempotency_key,
         "usage_url": f"/api/v1/jobs/{job.id}/usage",
@@ -930,9 +971,9 @@ def creation_status(queue, job):
         "waiting_for": job.waiting_for,
         "retry_at": current.retry_at.isoformat() if current.retry_at else None,
         "retry_attempt_id": current.attempts[-1].id if current.attempts else None,
-        "can_retry": bool(retry_error(job, current) and current.state == "failed" and current.attempts
-            and current.attempts[-1].state == "failed"
-            and len(current.attempts) < (job.retry_policy.max_attempts if job.retry_policy else queue.settings.provider_retry_attempts)),
+        "can_retry": can_retry and not retry_expired,
+        **({"retry_expired": True} if retry_expired else {}),
+        **({"progress_detail": progressed} if progressed else {}),
         "cancel_requested_at": job.cancel_requested_at.isoformat() if job.cancel_requested_at else None,
         "download_url": data.get("download_url", ""), "script": data.get("script", ""),
         "error": detail["message"] if detail else "", "error_detail": detail, "failures": data.get("failures", []),

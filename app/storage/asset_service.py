@@ -56,6 +56,7 @@ def inspect_asset(path, *, image=False, require_audio=False, limits=None, starte
                 limits.check_picture(stream.width, stream.height)
         if any(s.width and s.width * s.height > 33_554_432 for s in probe.streams):
             raise StoreError("import_dimensions", "Import exceeds the supported 8K image area.", 413)
+        from app.media.import_progress import IMPORT_CHECK_FROM, IMPORT_CHECK_SHARE
         from app.providers.usage import current_recorder
         recorder = current_recorder()
         progress = None
@@ -67,7 +68,7 @@ def inspect_asset(path, *, image=False, require_audio=False, limits=None, starte
                 if key == "out_time_us" and value.isdecimal():
                     percent = min(100, int(value) * 100 // probe.duration_us)
                     if percent >= last_percent + 2:
-                        recorder.report_progress(0.7 + 0.29 * percent / 100)
+                        recorder.report_progress(IMPORT_CHECK_FROM + IMPORT_CHECK_SHARE * percent / 100)
                         last_percent = percent
         validate_media(path, required=required, allowed_formats=IMPORT_FORMATS, metadata=probe, timeout=limits.remaining(started),
                        **({"progress": progress} if progress else {}))

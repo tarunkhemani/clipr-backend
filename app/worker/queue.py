@@ -751,6 +751,16 @@ class JobQueue:
                 stage=stage.name, attempt_id=attempt.id)
             return job
 
+    def retry_expired(self, job, stage):
+        """Whether the job's own time ends before a retry of this failed stage could start."""
+        detail, attempt = retry_error(job, stage), stage.attempts[-1]
+        with self.engine.connect() as connection:
+            deadline = connection.execute(sa.select(t.executions.c.deadline_us).where(
+                t.executions.c.job_id == job.id)).scalar_one_or_none()
+        now = self.clock()
+        due = max(now, (attempt.finished_at or now) + timedelta(microseconds=detail.retry_after_us or 0))
+        return deadline is not None and time_us(due) >= deadline
+
     def results_from(self, connection, job_id):
         row = connection.execute(sa.select(t.job_queue.c.results).where(t.job_queue.c.job_id == job_id)).scalar_one_or_none()
         return stage_results(row or {})
