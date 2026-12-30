@@ -152,6 +152,8 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                                                 dark_cuts=shot_crop in (True, SHOT_CROP_VERSION))
                     if planned:
                         layouts_by_shot, faces = planned
+                        item["shot_people"] = [{"source": layout["source"], "people": layout["people"]}
+                                               for layout in layouts_by_shot if layout.get("people")]
                         framing_options = {**({"arcade_loop": arcade_loop} if arcade_loop else {}), "shot_layouts": layouts_by_shot}
                         if track is not None:
                             track = clear_of_faces(track, canvas.width, canvas.height, full.height, faces)

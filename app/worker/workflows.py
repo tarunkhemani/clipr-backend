@@ -351,7 +351,7 @@ def cached_creation(context, kind, item=0, *, job=None):
     return cached
 
 
-def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=None, saved_recipe=None):
+def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=None, saved_recipe=None, shot_people=None):
     context.check()
     assets = AssetService(context.repository)
     job = context.claim.job
@@ -389,7 +389,7 @@ def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=
     try:
         return context.queue.register_asset(context.claim, asset, path, alias=(kind, job.id, item),
             cache_hash=creation_cache_hash(context, item), playback_recipe=linked,
-            clip_card=clip_card, shot_analysis=shot_analysis)
+            clip_card=clip_card, shot_analysis=shot_analysis, shot_people=shot_people)
     except BaseException:
         if linked:
             assets.discard_unregistered_asset(*linked)
@@ -410,6 +410,9 @@ def counted(context, clips, total):
 
 def clip_results(context, processed, *, shot_analysis=None):
     clips, failures, errors = [], [], []
+    # The people in each shot, for choosing one by hand. They are not part of the card, which the page gets again and again.
+    earlier = context.claim.results.get("render")
+    people = dict(earlier.data.get("shot_people", {})) if earlier else {}
     for clip in processed:
         if clip["status"] == "success":
             try:
@@ -423,8 +426,10 @@ def clip_results(context, processed, *, shot_analysis=None):
                     **({"seen": clip["seen"]} if "seen" in clip else {}),
                     **({"captions_left_out": clip["captions_left_out"]} if "captions_left_out" in clip else {}),
                     **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})}
+                if clip.get("shot_people"):
+                    people[str(clip["clip_number"])] = clip["shot_people"]
                 asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"], card, shot_analysis,
-                                         saved_recipe=clip.get("saved_recipe"))
+                                         saved_recipe=clip.get("saved_recipe"), shot_people=people)
                 clips.append({**card, "asset_id": asset.id})
                 continue
             except Exception as error:
@@ -435,7 +440,8 @@ def clip_results(context, processed, *, shot_analysis=None):
         failures.append({"clip_number": clip.get("clip_number"), "error": detail,
             **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})})
     clips.sort(key=lambda card: card["clip_number"])
-    return StageOutput(artifact_ids=[card["asset_id"] for card in clips], errors=errors, data={"clips": clips, "failures": failures})
+    return StageOutput(artifact_ids=[card["asset_id"] for card in clips], errors=errors,
+                       data={"clips": clips, "failures": failures, **({"shot_people": people} if people else {})})
 
 
 def recover_rendered_clips(context, candidates, directory):
@@ -497,7 +503,8 @@ def recover_rendered_clips(context, candidates, directory):
                     raise StoreError("asset_changed", "The saved clip changed while it was being recovered.", 409)
             repo.store.publish(attempt, temporary, destination, validate=validate, inputs=(path,))
         restored[number] = {**candidate, "output_path": str(destination), "status": "success",
-                            "duration": card.get("duration", asset.metadata.duration_us / 1_000_000), "saved_recipe": recipe}
+                            "duration": card.get("duration", asset.metadata.duration_us / 1_000_000), "saved_recipe": recipe,
+                            "shot_people": output.get("shot_people", {}).get(str(number))}
     return restored, (output.get("shot_analysis") if restored else None)
 
 

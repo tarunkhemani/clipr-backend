@@ -52,6 +52,7 @@ class Settings:
     clip_fast_encode: bool = True
     clip_even_loudness: bool = True
     clip_dark_cuts: bool = True
+    plan_added_seconds: bool = True
     join_shots: bool = True
     provider_concurrency: int = 2
     scene_concurrency: int = 3
@@ -267,6 +268,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         clip_fast_encode=boolean("CLIPR_CLIP_FAST_ENCODE", True),
         clip_even_loudness=boolean("CLIPR_CLIP_EVEN_LOUDNESS", True),
         clip_dark_cuts=boolean("CLIPR_CLIP_DARK_CUTS", True),
+        plan_added_seconds=boolean("CLIPR_PLAN_ADDED_SECONDS", True),
         join_shots=boolean("CLIPR_JOIN_SHOTS", True),
         provider_concurrency=positive("CLIPR_PROVIDER_CONCURRENCY", 2),
         scene_concurrency=positive("CLIPR_SCENE_CONCURRENCY", 3),

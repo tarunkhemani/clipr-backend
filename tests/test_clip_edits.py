@@ -332,7 +332,7 @@ def test_review_extends_a_captured_proposal_then_frames_and_previews_the_same_se
         persisted = reopened.get_revision(job.project_id, corrected["edit_revision"])
         assert persisted.snapshot.sequences[0].reviewed_cut.source.model_dump() == extension
         earlier = reopened.get_revision(job.project_id, result["current_revision"])
-        assert earlier.snapshot.sequences[0].items[-1].framing == "fit"
+        assert earlier.snapshot.sequences[0].items[-1].framing == "manual"  # The added seconds continue the crop of the clip.
     created = client.post(f"/api/v1/projects/{job.project_id}/previews", json={"revision": corrected["edit_revision"],
         "sequence_id": sequence["id"], "mode": "exact"})
     assert created.status_code == 201, created.json()

@@ -26,7 +26,7 @@ from app.media.process import run_process
 from app.media.render_capture import capture_renders, path_key
 from app.storage.asset_service import AssetService
 from app.worker.runtime import Worker
-from app.worker.versions import EARLIER_SHOT_CROP_VERSION, SHOT_CROP_VERSION, workflow_versions
+from app.worker.versions import EARLIER_SHOT_CROP_VERSION, SHOT_CROP_VERSION, TWO_SIDES_CROP_VERSION, workflow_versions
 from test_dialogue import URL
 from test_dialogue_discovery import long_payload
 from test_dialogue_ranking import saved_job
@@ -260,6 +260,39 @@ def with_pictures(*people, size=(34, 50), sway=1):
     return result
 
 
+def dark(background, *, sway=0, level=0):
+    """A dim scene. Two of them differ too little for the fixed limit."""
+    rng = np.random.default_rng(50 + background)
+    small = np.clip(20 + 12 * background + rng.integers(-15, 15, (9, 16, 3)) + level, 0, 80).astype(np.uint8)
+    return np.roll(cv2.resize(small, (WIDTH, HEIGHT), interpolation=cv2.INTER_LINEAR), sway, axis=1)
+
+
+def dark_film_cuts(tmp_path, monkeypatch, images, start=0, **options):
+    monkeypatch.setattr(clip_framing, "look", lambda image: [])
+    path = film(tmp_path / f"{new_id()}.mp4", images)
+    spec = ExportSpec(**SMALL, duration_us=(len(images) - start) * 1_000_000 // 30)
+    layouts, _ = clip_framing.plan_clip_framing(str(path), start * 1_000_000 // 30, spec, **options)
+    return [round(layout["source"]["start_us"] * 30 / 1e6) for layout in layouts[1:]]
+
+
+def test_cuts_between_dark_scenes_are_found_and_earlier_jobs_keep_their_shots(environment, tmp_path, monkeypatch):
+    images = [dark(0, sway=index) for index in range(40)] + [dark(1, sway=index) for index in range(40)]
+    assert clip_framing.distance(cv2.resize(images[39], (64, 64)), cv2.resize(images[40], (64, 64))) < 32
+    assert dark_film_cuts(tmp_path, monkeypatch, images) == [40]
+    assert dark_film_cuts(tmp_path, monkeypatch, images, dark_cuts=False) == []
+    assert dark_film_cuts(tmp_path, monkeypatch, images, start=45) == []  # The cut lies before the clip.
+    assert dark_film_cuts(tmp_path, monkeypatch, images, start=39) == [40]
+
+
+def test_flashes_freezes_and_shaking_in_the_dark_are_not_cuts(environment, tmp_path, monkeypatch):
+    flash = [dark(0, sway=index, level=25 if index == 30 else 0) for index in range(60)]
+    # The picture stands still for ten frames and then goes on where the camera is by now.
+    freeze = [dark(0, sway=8 * (20 if 20 <= index < 30 else index)) for index in range(60)]
+    shaking = [dark(0, sway=60 * (index % 2)) for index in range(60)]
+    for images in (flash, freeze, shaking):
+        assert dark_film_cuts(tmp_path, monkeypatch, images) == []
+
+
 def test_a_photo_never_beats_a_person():
     def left_edges(*people, **options):
         shot = with_pictures(*people, **options)
@@ -273,7 +306,7 @@ def test_a_photo_never_beats_a_person():
 
 def test_photos_are_planned_as_people_only_when_alone_or_for_earlier_jobs(monkeypatch):
     def planned(*people, **options):
-        monkeypatch.setattr(clip_framing, "watch", lambda *args: [with_pictures(*people)])
+        monkeypatch.setattr(clip_framing, "watch", lambda *args, **options: [with_pictures(*people)])
         (layout,), _ = clip_framing.plan_clip_framing("unused", 0, FULL, metadata=SimpleNamespace(video=VIDEO), **options)
         return layout
 
@@ -339,6 +372,8 @@ def test_switch_and_earlier_plans_keep_the_previous_crop(environment, tmp_path, 
     assert not get_settings().clip_shot_crop
     new, old = (workflow_versions("clip_extraction", settings) for settings in (on, off))
     assert new.pop("clip_shot_crop") == SHOT_CROP_VERSION and new == old
+    assert workflow_versions("clip_extraction", replace(on, clip_dark_cuts=False))["clip_shot_crop"] == TWO_SIDES_CROP_VERSION
+    assert workflow_versions("clip_extraction", on, shot_crop=TWO_SIDES_CROP_VERSION)["clip_shot_crop"] == TWO_SIDES_CROP_VERSION
     # Jobs from session 9 are still accepted, and keep one crop for each shot.
     for settings in (on, off):
         assert workflow_versions("clip_extraction", settings, shot_crop=EARLIER_SHOT_CROP_VERSION)["clip_shot_crop"] == EARLIER_SHOT_CROP_VERSION
@@ -387,8 +422,8 @@ def test_captions_move_away_from_a_large_face(environment, tmp_path, monkeypatch
     assert positions == {"face": "top", "none": "bottom"}
 
 
-def two_people():
-    image = picture(0, 40)
+def two_people(background=0):
+    image = picture(background, 40)
     image[100:100 + FACE[1], 540:540 + FACE[0]] = (20, 20, 230)
     return image
 
@@ -552,3 +587,188 @@ def test_job_saves_the_crop_of_each_shot_for_the_review_page(repo, tmp_path, mon
         shown = client.get(framing_path, params={"revision": job.revision, "cut_id": framing["cut_id"]}).json()
         assert [item["crop"] for item in shown["automatic_sequence"]["items"]][::2] == [item["crop"] for item in wide][::2]
         assert switch(False) == before
+
+
+def test_people_are_saved_with_the_crop_that_follows_each_of_them(monkeypatch):
+    walking = lambda index: .1 + .02 * index  # noqa: E731
+    monkeypatch.setattr(clip_framing, "watch", lambda *args, **options: [shot(face(.8, width=.06), face(walking, width=.1))])
+    monkeypatch.setattr(clip_framing, "is_photo", lambda *args: False)
+    (layout,), _ = clip_framing.plan_clip_framing("unused", 0, FULL, metadata=SimpleNamespace(video=VIDEO))
+    first, second = layout["people"]
+    assert [person["id"] for person in (first, second)] == ["person-0-1", "person-0-2"]
+    assert first["box"]["x"] < .15 and len(first["crop"]) > 1 and len(second["crop"]) == 1
+    for index, left in enumerate(lefts([(key["time_us"], key["x"]) for key in first["crop"]])):
+        assert left <= walking(index) and walking(index) + .1 <= left + first["crop"][0]["width"] + 1e-6
+    assert second["crop"][0]["x"] <= .8 and second["crop"][0]["x"] + second["crop"][0]["width"] >= .86
+
+
+def test_keeping_both_people_fills_the_picture():
+    def person(x, size=.01, photo=False):
+        return {"id": str(x), "box": {"x": x, "y": .3, "width": .08, "height": .2}, "size": size, "photo": photo, "crop": []}
+
+    near, faces = clip_framing.keep_both([person(.4), person(.55)], VIDEO, FULL)
+    assert near["framing"] == "manual" and not faces and near["crop"][0].x <= .4 and near["crop"][0].x + near["crop"][0].width >= .63
+    apart, faces = clip_framing.keep_both([person(.05), person(.85), person(.45, photo=True)], VIDEO, FULL)
+    assert apart["framing"] == "panels" and [round(box[0], 2) for box in faces] == [.05, .85]
+    assert clip_framing.keep_both([person(.4)], VIDEO, FULL) is None
+    wide = {**person(.05), "box": {"x": .05, "y": .3, "width": .7, "height": .2}}
+    assert clip_framing.keep_both([wide, person(.85)], VIDEO, FULL) is None
+
+
+@pytest.mark.parametrize("start, end, continues", [(500_000, 1_000_000, [True]), (0, 1_000_000, [False, True]), (0, 200_000, [False])])
+def test_added_seconds_continue_the_same_shot_or_get_their_own_crop(environment, tmp_path, boxes, start, end, continues):
+    """The clip starts at one second. The camera cuts at 0.3 seconds."""
+    from app.domain.timeline import Interval, SequenceItem
+    path = film(tmp_path / f"{new_id()}.mp4", [picture(1, 540)] * 9 + [picture(0, 40)] * 81)
+    source = Interval(start_us=start, end_us=end if len(continues) == 1 and not continues[0] else 3_000_000)
+    item = SequenceItem(id=new_id(), asset_id=new_id(), source=Interval(start_us=start, end_us=end),
+                        timeline=Interval(start_us=0, end_us=end - start), framing="fit")
+    parts = clip_framing.plan_added(path, "a" * 64, source, ExportSpec(duration_us=3_000_000), item, neighbour="after" if any(continues) else None)
+    assert [joined for _, joined in parts] == continues
+    assert [(part.source.start_us, part.source.end_us) for part, _ in parts] == (
+        [(start, end)] if len(parts) == 1 else [(0, 300_000), (300_000, end)])
+    assert all(part.framing == "manual" for part, _ in parts)
+    if start == 0:
+        crop = parts[0][0].crop[0]
+        assert crop.x <= 540 / WIDTH and crop.x + crop.width >= 600 / WIDTH
+
+
+@pytest.mark.parametrize("speed", ["1/1", "3/2"])
+def test_a_run_of_shots_opens_the_video_once_and_gives_the_same_pictures(environment, tmp_path, monkeypatch, boxes, speed):
+    import app.media.export as export
+    from app.domain.timeline import CropKeyframe, FramingPanel, Interval, ProtectedArea, Sequence, SequenceItem
+    walk = [picture(0, 40 + 6 * index) for index in range(60)]
+    path = film(tmp_path / "shots.mp4", [*walk, *[picture(1, 540)] * 25, *[picture(2)] * 20, *walk[::-1]], "24000/1001")
+    asset_id = new_id()
+
+    def still(x):
+        return dict(framing="manual", crop=[CropKeyframe(time_us=0, x=x, y=0, width=81 / 256, height=1)])
+
+    moving = dict(framing="manual", crop=[CropKeyframe(time_us=0, x=.02, y=0, width=81 / 256, height=1),
+                                          CropKeyframe(time_us=1_800_000, x=.6, y=0, width=81 / 256, height=1)])
+    halves = dict(framing="panels", panels=[FramingPanel(destination=ProtectedArea(x=0, y=y, width=1, height=.5),
+                                                         crop=ProtectedArea(x=x, y=0, width=.5, height=.8)) for x, y in ((0, 0), (.5, .5))])
+    layouts = [(moving, 2_202_200), (still(.6), 3_245_000), (halves, 4_079_078), (still(.1), 4_600_001), (moving, 6_500_000)]
+    items, start = [], 0
+    for layout, end in layouts:
+        items.append(SequenceItem(id=new_id(), asset_id=asset_id, source=Interval(start_us=start + 300_000, end_us=end + 300_000),
+                                  timeline=Interval(start_us=start, end_us=end), **layout))
+        start = end
+    # The last part shows another moment of the video, so it cannot share the run.
+    items.append(SequenceItem(id=new_id(), asset_id=asset_id, source=Interval(start_us=0, end_us=400_000),
+                              timeline=Interval(start_us=start, end_us=start + 400_000), **still(.3)))
+    sequence = Sequence(id=new_id(), width=90, height=160, duration_us=start + 400_000, items=items)
+    opened, frames, render_media = {}, {}, export.render_media
+    for joined in ("true", "false"):
+        monkeypatch.setenv("CLIPR_JOIN_SHOTS", joined)
+        get_settings.cache_clear()
+        monkeypatch.setattr(export, "render_media", lambda options, *args, **kwargs: (opened.update({joined: options.count("-i")}),
+                                                                                    render_media(options, *args, **kwargs))[1])
+        target = str(environment.directory("clips") / f"{joined}.mp4")
+        export.render_sequence(sequence, {asset_id: str(path)}, target, clip_rate=speed)
+        frames[joined] = rgb(target)
+    assert opened == {"true": 2, "false": 6}
+    assert np.array_equal(frames["true"], frames["false"])
+
+
+@pytest.mark.parametrize("speed", ["1/1", "5/4", "3/2", "2/1"])
+@pytest.mark.parametrize("rate", [(30, 1), (30000, 1001)])
+def test_joined_crops_jump_between_the_same_two_pictures(speed, rate):
+    from app.domain.output_transform import OutputClock
+    from app.domain.timeline import CropKeyframe, Interval, SequenceItem
+    from app.media.export import join_shots
+    from app.media.framing_regions import crop_at
+    rng, asset_id = np.random.default_rng(5), new_id()
+    # Cuts on and just beside the grid of the export.
+    cuts = [0, 1_000_000, 1_033_333, 1_066_667, 2_100_001, 2_199_999, 3_333_334, 5_000_000]
+    spec = ExportSpec(duration_us=cuts[-1], frame_rate=Rational(numerator=rate[0], denominator=rate[1]))
+    clock = OutputClock(spec, speed)
+    items = []
+    for start, end in zip(cuts, cuts[1:]):
+        times = sorted({0, *(int(value) for value in rng.integers(0, end - start, 3))})
+        items.append(SequenceItem(id=new_id(), asset_id=asset_id, source=Interval(start_us=start + 7, end_us=end + 7), framing="manual",
+                                  timeline=Interval(start_us=start, end_us=end),
+                                  crop=[CropKeyframe(time_us=time, x=float(rng.uniform(0, .6)), y=0, width=.3, height=1) for time in times]))
+
+    def positions(parts):
+        found = []
+        for part in parts:
+            for frame in range(clock.frame_boundary(part.timeline.start_us), clock.frame_boundary(part.timeline.end_us)):
+                found.append(crop_at(part.crop, Fraction(frame * 1_000_000) / clock.source_fps - part.timeline.start_us).x)
+        return found
+
+    joined = join_shots(items, clock)
+    assert len(joined) < len(items) and all(len(part.crop) <= 64 for part in joined)
+    assert positions(joined) == pytest.approx(positions(items), abs=1e-6)
+    halves = items[2].model_copy(update={"framing": "fill", "crop": []})
+    assert join_shots([items[1], halves, items[3]], clock) == [items[1], halves, items[3]]
+
+
+def test_longer_clip_has_no_black_bars_and_any_person_can_be_chosen(repo, tmp_path, monkeypatch, boxes):
+    monkeypatch.setattr(clip_framing, "is_photo", lambda *args: False)
+    # The clip runs from 1 to 6 seconds. The camera cuts at 0.5 and 2.5 seconds.
+    images = [picture(1, 540)] * 15 + [picture(0, 40)] * 60 + [two_people(2)] * 165
+    with clip_server(repo, tmp_path, monkeypatch, images) as client:
+        submitted = saved_job(client, max_clips=1, min_duration_seconds=1, max_duration_seconds=6, include_gameplay=False)
+        job = finish(Worker(repo), submitted["id"])
+        assert job.state == "completed", job.errors
+        clip, = client.get(f"/status/{job.id}").json()["clips"]
+        assert "shot_people" not in clip
+        outputs, identity = f"/api/v1/jobs/{job.id}/outputs/{clip['asset_id']}", {"revision": job.revision, "output_asset_id": clip["asset_id"]}
+        review = f"/api/v1/jobs/{job.id}/clip-review"
+        view = client.get(review, params=identity).json()
+
+        def cut(start, end):
+            current = client.get(review, params=identity).json()["current_revision"]
+            response = client.post(review + "/sequence", json={**identity, "expected_revision": current, "interval": {"start_us": start, "end_us": end}})
+            assert response.status_code == 200, response.text
+            return response.json()["sequence"]["items"]
+
+        def opened():
+            return client.get(outputs + "/framing", params={"revision": job.revision, "cut_id": view["cut_id"]}).json()
+
+        def correct(item, override):
+            framing = opened()
+            saved = client.post(outputs + "/framing", json={"revision": job.revision, "expected_revision": framing["current_revision"],
+                "recipe_hash": framing["recipe_hash"], "cut_id": framing["cut_id"], "item_id": item["id"], "override": override, "save_id": new_id()})
+            assert saved.status_code == 200, saved.text
+            return saved.json()["sequence"]["items"]
+
+        monkeypatch.setenv("CLIPR_PLAN_ADDED_SECONDS", "false")
+        get_settings.cache_clear()
+        assert [item["framing"] for item in cut(0, 7_500_000)] == ["fit", "manual", "panels", "fit"]
+        monkeypatch.delenv("CLIPR_PLAN_ADDED_SECONDS")
+        get_settings.cache_clear()
+        assert [item["framing"] for item in opened()["sequence"]["items"]] == ["fit", "manual", "panels", "fit"]  # What was saved stays.
+        cut(1_000_000, 6_000_000)
+
+        items = cut(0, 7_500_000)
+        assert [item["framing"] for item in items] == ["manual", "manual", "manual", "panels", "panels"]
+        assert [item["source"]["start_us"] for item in items] == [0, 500_000, 1_000_000, 2_500_000, 6_000_000]
+        assert items[1]["crop"] == items[2]["crop"] and items[4]["panels"] == items[3]["panels"]
+        assert items[0]["crop"][0]["x"] + items[0]["crop"][0]["width"] >= 600 / WIDTH > items[2]["crop"][0]["x"] + items[2]["crop"][0]["width"]
+
+        # A correction of added seconds can be undone, and stays when the clip gets longer again.
+        assert correct(items[0], {"mode": "fit"})[0]["framing"] == "fit"
+        assert opened()["automatic_sequence"]["items"][0]["crop"] == items[0]["crop"]
+        assert cut(0, 7_800_000)[0]["framing"] == "fit"
+        assert correct(items[0], None)[0]["crop"] == items[0]["crop"]
+        assert correct(items[1], {"mode": "fill"})[1]["framing"] == "fill"
+        assert correct(items[1], None)[1]["crop"] == items[2]["crop"]
+
+        subjects = {}
+        for subject in opened()["subjects"]:
+            subjects.setdefault(subject["item_id"], []).append(subject)
+        assert len(subjects[items[2]["id"]]) == 1 and len(subjects[items[3]["id"]]) == 2
+        for subject in subjects[items[3]["id"]]:
+            chosen = correct(items[3], {"mode": "subject", "subject_id": subject["subject_id"]})[3]
+            crop, = chosen["crop"]
+            assert crop["x"] <= subject["box"]["x"] and subject["box"]["x"] + subject["box"]["width"] <= crop["x"] + crop["width"]
+        assert correct(items[3], {"mode": "both"})[3]["framing"] == "panels"
+        longer = cut(0, 7_900_000)
+        assert longer[3]["framing_override"]["mode"] == "both" and longer[4]["framing"] == "panels"
+        current = client.get(review, params=identity).json()["current_revision"]
+        switched = client.post(outputs + "/options", json={"expected_revision": current, "include_gameplay": True})
+        assert switched.status_code == 200, switched.text
+        assert "fit" not in [item["framing"] for item in client.get(review, params=identity).json()["sequence"]["items"]]
+        opened()

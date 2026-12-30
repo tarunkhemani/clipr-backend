@@ -926,7 +926,7 @@ class JobQueue:
             return result
 
     def register_asset(self, claim, asset, path, *, alias=None, cache_hash=None, playback_recipe=None,
-                       clip_card=None, shot_analysis=None):
+                       clip_card=None, shot_analysis=None, shot_people=None):
         if cache_hash:
             from app.storage.cache_service import CacheService
             cache = CacheService.for_publication(self.repository, asset.provenance.parent_asset_ids)
@@ -950,6 +950,8 @@ class JobQueue:
                 progress = StageOutput(artifact_ids=[card["asset_id"] for card in clips], data={"clips": clips, "failures": []})
                 if shot_analysis is not None:
                     progress.data["shot_analysis"] = shot_analysis
+                if shot_people:
+                    progress.data["shot_people"] = shot_people
                 connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == job.id).values(
                     results={**row["results"], stage.name: progress.model_dump(mode="json")}))
                 job.artifact_ids = stage.artifact_ids = progress.artifact_ids

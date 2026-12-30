@@ -242,7 +242,8 @@ class ClipReviewService:
                                                  output_asset_id=output_id, interval=interval, **changes), context)
 
     def _edit(self, job_id, request, context):
-        from app.storage.framing_service import FramingService, halves_clear_of_captions, has_shot_crops, shaped_shots, validate_clip_layout
+        from app.storage.framing_service import (FramingService, continue_neighbours, framed_additions, halves_clear_of_captions,
+                                                 has_shot_crops, plans_added_seconds, shaped_shots, validate_clip_layout)
 
         workspace, current, analysis, recipe, original_loop = context
         source, asset = request.interval, workspace.source_asset
@@ -306,8 +307,12 @@ class ClipReviewService:
             items = base.items if kept else reviewed_shots(automatic.items if automatic else [], source, sequence_id, asset.id)
             if automatic and not kept:
                 items = shaped_shots(self.repository, automatic, items, arcade_loop)
+            continues = {}
+            if automatic and not kept and plans_added_seconds(self.repository, job_id):
+                items, continues = framed_additions(self.repository, automatic, items, source, arcade_loop)
             if not kept and previous:
                 items = saved_shots(items, previous.items, source.start_us)
+            items = continue_neighbours(items, continues)
             if request.manual_framing:
                 items = [framing._resolve(items[0], request.manual_framing, asset, [], [],
                                           picture)]

@@ -8,20 +8,24 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 from fractions import Fraction
 import math
+from functools import lru_cache
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
 from app.core.observability import log_event
-from app.domain.export import seconds_text
-from app.domain.timeline import CropKeyframe, FramingPanel, ProtectedArea
+from app.domain.base import Rational
+from app.domain.export import ExportSpec, seconds_text
+from app.domain.timeline import CropKeyframe, FramingPanel, Interval, ProtectedArea
 from app.media.ass_captions import render_ass
 from app.media.assets import AssetStore
 from app.media.clear_faces import find_faces
 from app.media.errors import MediaError
-from app.media.export import _video_clock, media_origin, source_spec
+from app.media.clip_edit import rebase_shot
+from app.media.export import _video_clock, layout_item, media_origin, source_spec
 from app.media.framing import fills_picture, framing_filters, framing_geometry, panel_geometry
 from app.media.framing_regions import project_sequence_regions
 from app.media.probe import binary, probe_media
@@ -54,6 +58,11 @@ NOTICED = .2  # Halves have to show everybody whose face is at least this large,
 STAYS = .8  # The part of a shot for which somebody has to be there to get a half.
 FACES_IN_HALF = 3.  # The height of a half, in faces, when there is room for it.
 MOST_FACES_IN_HALF = 5.  # Smaller faces are no better than in one crop.
+MOST_PEOPLE = 8  # The largest faces of a shot that the framing page can choose from.
+PLANNED_US = 10_000_000  # Longer additions only get their cuts found, because somebody is waiting for the answer.
+LEAD_US = 1_000_000  # How far to look into the neighbouring shot for a cut.
+AT_CUT_US = 50_000  # A part this short joins the next one.
+_adding = threading.Lock()
 EYE_LINES = .42, .54  # Where faces sit in the upper and the lower half. The lower one leaves room for captions.
 
 
@@ -547,10 +556,10 @@ def far_apart(boxes, sizes, aperture):
     faces = []
     for rows in boxes[main]:
         # The finder can place a face a little outside the picture.
-        covered = tuple(min(1., max(0., float(np.nanpercentile(rows[:, edge], part)))) for edge, part in enumerate((3, 3, 97, 97)))
-        if covered[2] - covered[0] > 2.5 * np.nanmedian(rows[:, 2] - rows[:, 0]):
+        face = covered(rows)
+        if face[2] - face[0] > 2.5 * np.nanmedian(rows[:, 2] - rows[:, 0]):
             return None  # Somebody who walks about needs a crop that moves.
-        faces.append(covered)
+        faces.append(face)
     faces.sort(key=lambda face: face[0] + face[2])
     splits = [number for number in range(1, len(faces)) if max(number, len(faces) - number) <= MOST_IN_HALVES // 2]
     split = max(splits, key=lambda number: faces[number][0] - max(face[2] for face in faces[:number]))
@@ -686,6 +695,90 @@ def large_faces(plans, picture, width, height):
     return found
 
 
+def covered(row):
+    """What a face covers during a shot, apart from its few most extreme places."""
+    return tuple(min(1., max(0., float(np.nanpercentile(row[:, edge], part)))) for edge, part in enumerate((3, 3, 97, 97)))
+
+
+def followed_people(shot, number, people, alive, aperture, crop):
+    """Everybody in a shot with the crop that would follow only them, from left to right, for a choice by hand."""
+    if shot.joined or not people:
+        return []
+    boxes, sizes = places(shot, people)
+    found = []
+    for index in np.argsort(-sizes)[:MOST_PEOPLE]:
+        x0, y0, x1, y1 = covered(boxes[index])
+        if x1 - x0 <= 0 or y1 - y0 <= 0:
+            continue
+        found.append({"box": {"x": x0, "y": y0, "width": min(x1 - x0, 1 - x0), "height": min(y1 - y0, 1 - y0)}, "size": float(sizes[index]),
+                      "photo": people[index] not in alive, "crop": crop(plan_shot(shot, aperture, [people[index]])[1])})
+    found.sort(key=lambda person: person["box"]["x"] + person["box"]["width"] / 2)
+    return [{"id": f"person-{number}-{place}", **person} for place, person in enumerate(found, 1)]
+
+
+def keep_both(people, video, picture):
+    """How to show the main people of a shot together: in one crop, in two halves, or None when neither works."""
+    geometry = framing_geometry(video, picture, "fill")
+    if geometry.scaled_width <= picture.width:
+        return {"framing": "fill", "crop": [], "panels": []}, []
+    width, height = crop_size(geometry, picture)
+    people = sorted([person for person in people if not person["photo"]] or people, key=lambda person: -person["size"])
+    main = [person for person in people if person["size"] >= people[0]["size"] / 2][:MOST_IN_HALVES] if people else []
+    for chosen in (main, people[:2]):
+        if len(chosen) < 2:
+            continue
+        faces = sorted(((box["x"], box["y"], box["x"] + box["width"], box["y"] + box["height"]) for box in (person["box"] for person in chosen)),
+                       key=lambda face: face[0] + face[2])
+        left, right = min(face[0] for face in faces), max(face[2] for face in faces)
+        if right - left + .016 <= width:
+            return {"framing": "manual", "panels": [], "crop": [CropKeyframe(
+                time_us=0, x=min(max(0., (left + right - width) / 2), 1 - width), y=(1 - height) / 2, width=width, height=height)]}, []
+        splits = [number for number in range(1, len(faces)) if max(number, len(faces) - number) <= MOST_IN_HALVES // 2]
+        split = max(splits, key=lambda number: faces[number][0] - max(face[2] for face in faces[:number]))
+        if panels := halves((faces[:split], faces[split:]), geometry, picture):
+            return {"framing": "panels", "crop": [], "panels": panels}, faces
+    return None
+
+
+@lru_cache(maxsize=16)
+def _added_layouts(path, sha256, start_us, end_us, width, height, rate, find_people):
+    """The layouts of a stretch of a stored video. The same stretch always gives the same ones."""
+    picture = ExportSpec(width=width, height=height, duration_us=end_us - start_us, frame_rate=Rational(numerator=rate.numerator, denominator=rate.denominator))
+    with _adding:
+        planned = plan_clip_framing(path, start_us, picture, find_people=find_people)
+    return planned[0] if planned else None
+
+
+def plan_added(path, sha256, source, picture, item, *, neighbour):
+    """Split seconds that were added to a clip into shots.
+
+    `item` covers the added part of `source`, and `neighbour` tells on which side the clip already has a crop: "before",
+    "after" or None. Returns (part, continues) pairs. A part that `continues` belongs to the same shot as the neighbour.
+    """
+    start, end = item.source.start_us, item.source.end_us
+    frame_us = 1_000_000 / picture.frame_rate.fraction()
+    # Start on a picture of the clip, so that a cut falls on the same one here and in the export.
+    first = source.start_us + int((start - source.start_us) // frame_us * frame_us) - (int(LEAD_US // frame_us * frame_us) if neighbour == "before" else 0)
+    first, last = max(0, first), end + (LEAD_US if neighbour == "after" else 0)
+    try:
+        layouts = _added_layouts(str(path), sha256, first, last, picture.width, picture.height, picture.frame_rate.fraction(), end - start <= PLANNED_US)
+    except MediaError as error:
+        log_event("added_seconds_not_planned", code=error.code, outcome="failed")
+        layouts = None
+    if layouts is None:
+        return [(item.model_copy(update={"framing": "fill"}), neighbour is not None)]
+    layouts = [layout for layout in layouts
+               if min(layout["source"]["end_us"], end) - max(layout["source"]["start_us"], start) >= AT_CUT_US] or layouts[-1 if neighbour == "after" else 0:][:1]
+    parts = []
+    for number, layout in enumerate(layouts):
+        span = Interval(start_us=layout["source"]["start_us"] if number else start,
+                        end_us=layouts[number + 1]["source"]["start_us"] if number + 1 < len(layouts) else end)
+        continues = (neighbour == "before" and number == 0 and layout["source"]["start_us"] < start - AT_CUT_US
+                     or neighbour == "after" and number == len(layouts) - 1 and layout["source"]["end_us"] > end + AT_CUT_US)
+        parts.append((rebase_shot(layout_item(layout, item.asset_id, 0), span, source.start_us), continues))
+    return parts
+
+
 def plan_clip_framing(source_path, start_us, picture, *, metadata=None, both_sides=True, dark_cuts=True, find_people=True):
     """Plan the crop of every shot in a clip. `picture` is the export's picture, without any gameplay panel.
 
@@ -708,14 +801,16 @@ def plan_clip_framing(source_path, start_us, picture, *, metadata=None, both_sid
         log_event("clip_framing_failed", code=error.code, outcome="failed")
         return None
     layouts, plans, reasons = [], [], []
-    for shot in shots:
+
+    def crop(keys):
+        return [CropKeyframe(time_us=time_us, x=min(max(0., x), 1 - width), y=(1 - height) / 2, width=width, height=height).model_dump()
+                for time_us, x in keys]
+    for number, shot in enumerate(shots):
         people = steady_people(shot)
         alive = living(shot, people) if both_sides else []
         plan = reason, keys, _ = plan_shot(shot, width, alive or people)  # A photo counts when nobody else is there.
         layout = {"source": {"start_us": start_us + shot.start_us, "end_us": start_us + shot.end_us},
-                  "framing": "manual", "reason": reason, "crop": [
-                      CropKeyframe(time_us=time_us, x=min(max(0., x), 1 - width), y=(1 - height) / 2, width=width, height=height).model_dump()
-                      for time_us, x in keys]}
+                  "framing": "manual", "reason": reason, "crop": crop(keys)}
         sides = far_apart(*places(shot, alive), width) if alive and not shot.joined else None
         if panels := halves(sides, geometry, picture) if sides else None:
             faces = [ProtectedArea(x=x0, y=y0, width=x1 - x0, height=y1 - y0).model_dump() for side in sides for x0, y0, x1, y1 in side]
@@ -723,6 +818,8 @@ def plan_clip_framing(source_path, start_us, picture, *, metadata=None, both_sid
                       "panels": [panel.model_dump() for panel in panels], "faces": faces, "instead": layout}
         else:
             plans.append((shot, plan))
+        if found := followed_people(shot, number, people, alive, width, crop):
+            layout["people"] = found
         layouts.append(layout)
         reasons.append(layout["reason"])
     log_event("clip_framing_planned", shot_count=len(shots), moving_count=reasons.count("moving_faces"),
