@@ -27,6 +27,9 @@ from test_retries import HTTPFailure
 from test_worker import Clock, finish, repo
 
 
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
+
 class WorkerStopped(BaseException):
     pass
 

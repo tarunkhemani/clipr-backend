@@ -41,6 +41,8 @@ from test_style_selection import WorkerStopped, model_reply, payload, scan_job, 
 from test_worker import Clock, finish, repo
 
 
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
 PREFERENCES = {"clip_style": "funny", "max_clips": 2, "min_duration_seconds": 1,
                "max_duration_seconds": 15, "include_captions": False, "include_gameplay": False}
 

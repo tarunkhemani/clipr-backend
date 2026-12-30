@@ -7,7 +7,7 @@ import pytest
 
 from app.core.settings import get_settings
 from app.domain.base import new_id
-from app.domain.clip_scan import CLIP_SCAN_VERSION
+from app.domain.clip_scan import TIMED_SCAN_VERSION
 from app.domain.dialogue import PASSAGE_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION
 from app.domain.dialogue_discovery import wire
 from app.domain.drafts import FAN_CLIP_AUDIENCE
@@ -102,7 +102,7 @@ def test_style_changes_selection_identity_and_restart_uses_each_captured_strateg
         assert finish(worker, omitted_id).outcome == "no_candidates"
         plan = worker.queue.plan_for(first["id"])
         assert plan.versions["clip_selector"] == STYLE_SELECTOR_VERSION
-        assert plan.versions["clip_scan"] == CLIP_SCAN_VERSION
+        assert plan.versions["clip_scan"] == TIMED_SCAN_VERSION
         assert plan.parameters["clip_scan_context_tokens"] == 96 * 1024
         assert plan.versions["clip_prompt"] == STYLE_PROMPT_VERSION and plan.versions["clip_response"] == STYLE_RESPONSE_VERSION
         assert plan.versions["clip_phrase_review"] == "covered-phrases-v1" and "shot_composition" in plan.versions

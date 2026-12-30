@@ -844,7 +844,8 @@ class JobQueue:
                 "retryable": False, "retry_after_us": None})]
         return details
 
-    def reserve_model_repair(self, claim, *, selection_key=None):
+    def reserve_model_repair(self, claim, *, selection_key=None, spare=0):
+        """`spare` keeps a repair for the one answer that decides the order, after other answers used up theirs."""
         with self.transaction() as connection:
             job, stage, row = self._active(connection, claim)
             self._check_execution(connection, claim)
@@ -852,7 +853,7 @@ class JobQueue:
                 self._save_selection_part(connection, claim, row, selection_key, True)
                 return True
             policy = job.retry_policy or RetryPolicy.configured(self.settings)
-            if stage.model_repair_count >= policy.max_model_repairs:
+            if stage.model_repair_count >= min(2, policy.max_model_repairs + spare):
                 return False
             # Reserve before sending; a crash or lost response consumes this
             # repair allowance and cannot reset it on the next stage attempt.

@@ -31,6 +31,9 @@ from test_style_selection import WorkerStopped, payload, scan_job, stored_parts
 from test_worker import finish, repo
 
 
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
+
 ADAPTER = "youtube_chat"
 PRIVATE = "PRIVATE_CHAT_OVERRIDE"
 US = 1_000_000

@@ -32,6 +32,9 @@ from test_style_selection import WorkerStopped, model_reply, payload, scan_job, 
 from test_worker import finish, repo
 
 
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
+
 def fixture_path(repo, source, adapter="annotations"):
     path = repo.store.root / "clip-evidence" / adapter / f"{source.id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)

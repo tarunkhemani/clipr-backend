@@ -1,13 +1,13 @@
 """Capture output-affecting implementations when a real workflow is submitted."""
 from app.core.settings import get_settings
 from app.domain.clip_evidence import ADAPTER_VERSIONS, CLIP_EVIDENCE_VERSION, SUPPLIED_EVIDENCE_VERSION
-from app.domain.clip_scan import CLIP_SCAN_VERSION
+from app.domain.clip_scan import CLIP_SCAN_VERSION, TIMED_SCAN_VERSION
 from app.domain.dialogue import (
     BOUNDARY_VERSION, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPT_VERSION, PROMPT_VERSION, SELECTOR_VERSION,
     TRANSCRIPT_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION,
 )
 from app.domain.dialogue_discovery import (
-    RANK_PROMPT_VERSION, RANK_VERSION, REVIEW_PROMPT_VERSION, REVIEW_VERSION, SCAN_PROMPT_VERSION, SCAN_VERSION,
+    LENGTHENED_CUT_VERSION, RANK_PROMPT_VERSION, RANK_VERSION, REVIEW_PROMPT_VERSION, REVIEW_VERSION, SCAN_PROMPT_VERSION, SCAN_VERSION,
     STYLE_CUT_VERSION,
 )
 from app.domain.video_background import BACKGROUND_VERSION
@@ -29,11 +29,13 @@ STYLE_SELECTOR_VERSION = "dialogue-style-v1"
 STYLE_PROMPT_VERSION = "dialogue-style-prompts-v1"
 STYLE_PASSAGE_PROMPT_VERSION = "dialogue-style-prompts-v2"
 STYLE_RESPONSE_VERSION = "dialogue-style-responses-v1"
-STYLE_REVIEW_VERSION = "dialogue-style-review-v1"
+STYLE_REVIEW_VERSION = "dialogue-style-review-v1"  # Checks up to 12 cuts, taken in turns from each part, and then ranks them.
+COMPARED_REVIEW_VERSION = "dialogue-style-review-v2"  # Compares every cut, ranks the best and checks the winners.
 COVERED_PHRASES_VERSION = "covered-phrases-v1"
 FAN_VIEWER_VERSION = "fan-viewer-v1"
 WEB_NOTES_VERSION = "web-notes-v1"
 MOMENT_LOOK_VERSION = "moment-look-v1"
+REACTION_LOOK_VERSION = "moment-look-v2"  # Nine stills, chosen where the picture changes.
 EARLIER_SHOT_CROP_VERSION = "shot-crop-v1"  # One crop for each shot, and photos count as people.
 TWO_SIDES_CROP_VERSION = "shot-crop-v2"  # Misses cuts in dark scenes.
 DARK_CUTS_CROP_VERSION = "shot-crop-v3"  # Somebody who sits still can count as a photo.
@@ -61,6 +63,12 @@ def planned_shot_crop(plan):
     return plan.versions.get("clip_shot_crop") if plan else None
 
 
+def planned_selection(plan):
+    """How a job chooses its moments. Earlier jobs named neither and keep the earlier way."""
+    return {"compare_all": plan.versions.get("clip_style_review") == COMPARED_REVIEW_VERSION,
+            "line_times": plan.versions.get("clip_scan") == TIMED_SCAN_VERSION}
+
+
 def planned_clip_output(plan):
     """How a job's clips are compressed and levelled. Earlier jobs named neither and keep the earlier way."""
     return {"fast_encode": "clip_encoding" in plan.versions, "even_loudness": "clip_loudness" in plan.versions,
@@ -74,7 +82,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True, big_captions=True,
                       shot_crop=None, fast_encode=None, even_loudness=None, trim_subtitles=None, beside_faces=None,
-                      background=True, fan_viewer=True, web_notes=None, moment_look=None,
+                      background=True, fan_viewer=True, web_notes=None, moment_look=None, compare_all=None, line_times=None,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
     if style_clips is None:
@@ -132,13 +140,15 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             if style_passages:
                 result["clip_passages"] = PASSAGE_PROMPT_VERSION
             if style_scan:
-                result["clip_scan"] = CLIP_SCAN_VERSION
+                line_times = settings.clip_line_times if line_times is None else line_times
+                compare_all = fan_viewer and (settings.clip_compare_all if compare_all is None else compare_all)
+                result["clip_scan"] = TIMED_SCAN_VERSION if line_times else CLIP_SCAN_VERSION
                 if style_cuts:
-                    result["clip_cuts"] = STYLE_CUT_VERSION
+                    result["clip_cuts"] = LENGTHENED_CUT_VERSION if line_times else STYLE_CUT_VERSION
                     if style_review:
-                        result["clip_style_review"] = STYLE_REVIEW_VERSION
+                        result["clip_style_review"] = COMPARED_REVIEW_VERSION if compare_all else STYLE_REVIEW_VERSION
                         if fan_viewer and (cli_route if moment_look is None else moment_look):
-                            result["clip_look"] = MOMENT_LOOK_VERSION
+                            result["clip_look"] = REACTION_LOOK_VERSION if compare_all else MOMENT_LOOK_VERSION
                         adapters = (tuple(adapter for adapter in ADAPTER_VERSIONS if getattr(settings, f"clip_evidence_{adapter}"))
                                     if clip_evidence_adapters is None else clip_evidence_adapters)
                         if adapters:

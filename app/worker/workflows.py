@@ -35,7 +35,7 @@ from app.worker.clip_evidence import captured_adapters, evidence_selection_hash
 from app.worker.contracts import StageOutput
 from app.worker.queue import LIMITS, USAGE_LIMIT, counted_attempts, retry_error
 from app.storage.cache_service import CacheService
-from app.worker.versions import STYLE_SELECTOR_VERSION, planned_caption_look, planned_clip_output, planned_shot_crop, style_discovery_versions, workflow_versions
+from app.worker.versions import STYLE_SELECTOR_VERSION, planned_caption_look, planned_clip_output, planned_selection, planned_shot_crop, style_discovery_versions, workflow_versions
 
 
 def narration(context):
@@ -91,13 +91,15 @@ def chatgpt_ready(context):
     if (plan.parameters.get("text_provider") != "codex" or "selection" not in plan.stages or not settings.check_chatgpt_login
             or plan.parameters.get("retained_selection_job_id")):
         return
-    from app.providers.codex_text import SIGN_IN, require_login
+    from app.providers.codex_text import MODEL_REFUSED, SIGN_IN, require_login
     require_login(settings)
     stage = next(s for s in context.claim.job.stages if s.name == context.claim.stage)
     searched = context.claim.results["import"].data.get("web_search", {}) if "import" in context.claim.results else {}
-    if searched.get("error_code") == "provider_authentication" and len(stage.attempts) == 1:
-        # The program holds a login that ChatGPT just refused. After Retry the owner has seen to it.
-        raise ProviderError("provider_authentication", SIGN_IN, stage="model", retryable=True)
+    refused = {"provider_authentication": SIGN_IN, "provider_model_unavailable": MODEL_REFUSED}.get(searched.get("error_code"))
+    if refused and len(stage.attempts) == 1:
+        # The program holds a login that ChatGPT just refused, or a model it does not offer. After Retry the owner has seen to it.
+        code = searched["error_code"]
+        raise ProviderError(code, refused, stage="model", retryable=code == "provider_authentication")
 
 
 def speech(context, asset_id, *, clips=False):
@@ -316,7 +318,8 @@ def select_clips(context, source, path):
             if passage_inputs is not None:
                 data["passage_review"] = {**passage_inputs["review"], "audio": passage_inputs["audio"], "input_hash": passage_input_hash}
             result = discover_style(context, dialogue, source.metadata.duration_us, data, scan_hash=scan_hash, source=source,
-                                    passages=passage_inputs["cues"] if passage_inputs is not None else None)
+                                    passages=passage_inputs["cues"] if passage_inputs is not None else None,
+                                    language=analysis.transcript.language)
             if result.data.get("style_review", {}).get("ranked"):
                 from app.worker.style_delivery import resolve_style_candidates
                 result.data["candidates"] = resolve_style_candidates(result.data, dialogue, options,
@@ -681,7 +684,7 @@ def _execute(context):
             shot_caption_clearance="shot_caption_clearance" in plan.versions, shot_panels="shot_panels" in plan.versions,
             transcript_framing="transcript_framing" in plan.versions, fit_caption_band="fit_caption_band" in plan.versions,
             fill_frame="clip_framing" in plan.versions, big_captions="caption_look" in plan.versions,
-            shot_crop=planned_shot_crop(plan) or False, **planned_clip_output(plan),
+            shot_crop=planned_shot_crop(plan) or False, **planned_clip_output(plan), **planned_selection(plan),
             background="clip_background" in plan.versions, fan_viewer="clip_viewer" in plan.versions,
             web_notes="clip_web_notes" in plan.versions, moment_look="clip_look" in plan.versions):
         raise MediaError("worker_configuration_changed", "The processing implementation, renderer binary or caption font changed after submission. Submit again with the intended settings.", stage=stage)
@@ -922,6 +925,7 @@ def style_summary(plan, selection, terminal, detail):
         "timing_excluded_us": scan.get("excluded_timing_us"), "timing_gap_count": len(gaps) if data else None,
         "reviewed_cuts": sum("fidelity" in record for record in review.get("reviews", {}).values()),
         "ranked_cuts": len(review.get("ranked", [])), "review_status": status, "reason": reason,
+        **({"compared_cuts": review["compared"]} if review.get("compared") else {}),
         **({"youtube_evidence_notes": notes} if notes else {})}
 
 

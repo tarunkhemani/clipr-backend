@@ -30,6 +30,9 @@ from test_style_selection import payload, scan_job
 from test_worker import finish, repo
 
 
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
+
 VIDEO_ID = URL.rsplit("=", 1)[1]
 import_youtube = AssetService.import_youtube
 

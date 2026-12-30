@@ -28,6 +28,9 @@ from test_style_selection import payload, scan_job, stored_parts
 from test_worker import finish, repo
 
 
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
+
 def judge(contents, manifest, *, ranking=True):
     """A review in which one cut depends on the picture and has no quotable payoff, and one changes the meaning."""
     request = payload(contents)
