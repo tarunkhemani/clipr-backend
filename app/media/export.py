@@ -20,6 +20,7 @@ from app.media.arcade_split import (REEL_FRAMES, STOCK_CREDIT, STOCK_ID, acceler
                                   resolve_loop, source_panel_height)
 from app.media.errors import MediaError
 from app.media.framing import framing_filters, layout_mode, panel_filters, project_protected_area, reserved_panels
+from app.media.loudness import LIMITER
 from app.media.probe import MediaStream, probe_media, validate_image
 from app.media.render import render_media
 from app.media.speech_audio import measured_audio_origin
@@ -231,6 +232,9 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
             # Flush the overlap window without reading beyond the source cut.
             mix += (f",apad=pad_dur=0.1,atempo={float(speed)},"
                     f"apad=whole_len={clock.sample_count},atrim=end_sample={clock.sample_count}")
+        if any(item.gain != 1 for item in sequence.audio):
+            # Raised sound can pass the highest level a file can hold, which distorts.
+            mix += f",{LIMITER},apad=whole_len={clock.sample_count},atrim=end_sample={clock.sample_count}"
         filters.append("[silence]" + "".join(audio_labels) + f"{mix},asetpts=N/{spec.sample_rate}/TB[audio]")
 
     visual = "picture"
@@ -339,7 +343,7 @@ def layout_item(layout, asset_id, source_start_us):
 
 def render_source(video_path, output_path, spec: ExportSpec, *, source_start_us=0, audio_path=None,
                   audio_start_us=0, original_audio=True, loop=False, fit="contain", crop_x=None, framing=None,
-                  crop=(), captions=None, cancel=None, shot_layouts=(), arcade_loop=None):
+                  crop=(), captions=None, cancel=None, shot_layouts=(), arcade_loop=None, gain=1.0):
     """Compatibility adapter; all time and stream decisions become a sequence."""
     video_id, audio_id = new_id(), new_id()
     span = Interval(start_us=0, end_us=spec.duration_us)
@@ -374,7 +378,7 @@ def render_source(video_path, output_path, spec: ExportSpec, *, source_start_us=
         audio_span = Interval(start_us=audio_start_us, end_us=audio_start_us + spec.duration_us)
         audio = [AudioItem(id=new_id(), asset_id=audio_id, source=audio_span, timeline=span, role="narration")]
     elif original_audio and media.audio:
-        audio = [AudioItem(id=new_id(), asset_id=video_id, source=source_span, timeline=span, role="original")]
+        audio = [AudioItem(id=new_id(), asset_id=video_id, source=source_span, timeline=span, role="original", gain=gain)]
     sequence = Sequence(id=new_id(), width=spec.width, height=spec.height, frame_rate=spec.frame_rate,
                         duration_us=spec.duration_us, items=items, audio=audio, arcade_loop=arcade_loop)
     return render_sequence(sequence, paths, output_path, spec=spec, fit=fit, crop_x=crop_x, captions=captions,

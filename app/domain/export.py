@@ -8,6 +8,11 @@ from pydantic import Field, field_validator, model_validator
 from app.domain.base import Rational, Versioned
 
 
+# New clips. The lower crf makes up for what the quicker preset loses. The defaults below stay as they are,
+# because saved records and earlier clips rely on them.
+NEW_CLIP_ENCODING = {"preset": "veryfast", "crf": 16}
+
+
 def ceil_fraction(value: Fraction) -> int:
     return -(-value.numerator // value.denominator)
 

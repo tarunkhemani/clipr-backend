@@ -316,7 +316,7 @@ def test_saved_dialogue_and_compatibility_worker_cuts_share_resolved_occurrences
         duration = round((end_time - start_time) * 1_000_000)
         kwargs.setdefault("framing", "fit")
         return extract(video_path, start_time, end_time, output_path,
-                       spec=ExportSpec(width=270, height=480, duration_us=duration), **kwargs)
+                       **{**kwargs, "spec": ExportSpec(width=270, height=480, duration_us=duration)})
 
     monkeypatch.setattr(clipper, "extract_clip", small_render)
     monkeypatch.setattr(main, "settings", get_settings())

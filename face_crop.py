@@ -414,7 +414,7 @@ def build_dynamic_crop_expression(detections: list,
 
 
 def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float, duration: float, *,
-                           framing=None, crop=(), spec=None, captions=None, arcade_loop=None, clear_faces=False) -> str:
+                           framing=None, crop=(), spec=None, captions=None, arcade_loop=None, clear_faces=False, gain=1.0) -> str:
     from app.media.arcade_split import picture_spec
     from app.media.errors import MediaError
     from app.media.framing import framing_geometry
@@ -431,7 +431,7 @@ def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float,
         raise MediaError("export_spec_mismatch", "The crop and export durations must match.", stage="framing")
     if framing not in (None, "auto_fill") or crop:
         return render_source(video_path, output_path, spec, source_start_us=start_us, framing=framing,
-                             crop=crop, captions=captions, arcade_loop=arcade_loop)
+                             crop=crop, captions=captions, arcade_loop=arcade_loop, gain=gain)
     picture = picture_spec(spec, arcade_loop)
     mode, crop_x = "fit", None
     try:
@@ -462,7 +462,7 @@ def smart_crop_to_vertical(video_path: str, output_path: str, start_time: float,
         from app.core.observability import log_event
         log_event("face_framing_uncertain", code="invalid_positions")
     return render_source(video_path, output_path, spec, source_start_us=start_us, fit=mode,
-                         crop_x=crop_x, captions=captions, arcade_loop=arcade_loop)
+                         crop_x=crop_x, captions=captions, arcade_loop=arcade_loop, gain=gain)
 # import cv2
 # import subprocess
 # import os

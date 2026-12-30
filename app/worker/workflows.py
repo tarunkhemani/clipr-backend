@@ -31,7 +31,7 @@ from app.worker.clip_evidence import captured_adapters, evidence_selection_hash
 from app.worker.contracts import StageOutput
 from app.worker.queue import retry_error
 from app.storage.cache_service import CacheService
-from app.worker.versions import STYLE_SELECTOR_VERSION, planned_caption_look, planned_shot_crop, style_discovery_versions, workflow_versions
+from app.worker.versions import STYLE_SELECTOR_VERSION, planned_caption_look, planned_clip_output, planned_shot_crop, style_discovery_versions, workflow_versions
 
 
 def narration(context):
@@ -143,7 +143,7 @@ def selection_identity(plan, source, analysis, dialogue, options, ranking_settin
     selection_versions = {key: value for key, value in plan.versions.items()
                           if key not in {"shot_detection", "subject_tracking", "shot_composition", "shot_regions",
                                          "shot_caption_clearance", "shot_panels", "transcript_framing", "fit_caption_band", "clip_framing",
-                                         "clip_shot_crop", "caption_fallback", "caption_look"}}
+                                         "clip_shot_crop", "clip_encoding", "clip_loudness", "caption_fallback", "caption_look"}}
     if "clip_scan" in plan.versions:
         selection_versions = style_discovery_versions(plan.versions)
     elif selection_versions.get("renderer") == EXPORT_VERSION:
@@ -625,7 +625,7 @@ def _execute(context):
             shot_caption_clearance="shot_caption_clearance" in plan.versions, shot_panels="shot_panels" in plan.versions,
             transcript_framing="transcript_framing" in plan.versions, fit_caption_band="fit_caption_band" in plan.versions,
             fill_frame="clip_framing" in plan.versions, big_captions="caption_look" in plan.versions,
-            shot_crop=planned_shot_crop(plan) or False,
+            shot_crop=planned_shot_crop(plan) or False, **planned_clip_output(plan),
             background="clip_background" in plan.versions, fan_viewer="clip_viewer" in plan.versions,
             web_notes="clip_web_notes" in plan.versions, moment_look="clip_look" in plan.versions):
         raise MediaError("worker_configuration_changed", "The processing implementation, renderer binary or caption font changed after submission. Submit again with the intended settings.", stage=stage)
@@ -770,6 +770,7 @@ def _execute(context):
                 fit_caption_band="fit_caption_band" in plan.versions,
                 fill_frame="clip_framing" in plan.versions,
                 caption_look=planned_caption_look(plan), shot_crop=planned_shot_crop(plan),
+                **{name: True for name, planned in planned_clip_output(plan).items() if planned},
                 arcade_loop=parameters.get("arcade_loop"))
             processed = chain(processed, renders)
         result = clip_results(context, counted(context, processed, len(candidates)), shot_analysis=evidence)

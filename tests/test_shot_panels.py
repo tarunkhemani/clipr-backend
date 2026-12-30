@@ -346,6 +346,7 @@ def test_worker_captures_panels_for_both_routes_and_reuses_older_fit_after_resta
     source = tmp_path / "two-face-worker-source.mp4"
     two_face_source(source)
     monkeypatch.setenv("CLIPR_SHOT_FRAMING_ENABLED", "true")
+    monkeypatch.setenv("CLIPR_CLIP_EVEN_LOUDNESS", "false")  # The sound is compared with the source.
     get_settings.cache_clear()
     asset = AssetService(repo).import_source_path(source)
     monkeypatch.setattr(AssetService, "import_youtube", lambda self, url: asset)

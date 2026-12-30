@@ -10,8 +10,8 @@ from app.domain.records import CaptionSidecars, Export, MediaMetadata, Provenanc
 from app.media.ass_captions import left_out_note, render_srt
 from app.media.captions import track_from_sequence
 from app.media.export import EXPORT_VALIDATOR_VERSION, EXPORT_VERSION
-from app.media.preview import PREVIEW_VERSION, preview_spec, render_preview
 from app.media.render_capture import checked_render
+from app.media.preview import PREVIEW_VERSION, preview_spec, render_preview
 from app.media.versions import render_fingerprints
 from app.storage.asset_service import AssetService, CAPTION_SIDECAR_VALIDATOR_VERSION, inspect_asset, media_record, sha256_file
 from app.storage.repository import StoreError
@@ -67,7 +67,8 @@ class PreviewService:
         sequence = next((s for s in revision.snapshot.sequences if s.id == request.sequence_id), None)
         if sequence is None:
             raise StoreError("sequence_missing", "Sequence not found in this revision.", 404)
-        final = request.export_spec or ExportSpec.from_sequence(sequence)
+        from app.storage.framing_service import captured_encoding
+        final = request.export_spec or ExportSpec.from_sequence(sequence, **captured_encoding(self.repository, sequence))
         if (sequence.width, sequence.height, sequence.frame_rate.fraction(), sequence.duration_us) != (
                 final.width, final.height, final.frame_rate.fraction(), final.duration_us):
             raise StoreError("export_spec_mismatch", "The preview export specification must match the saved sequence.")

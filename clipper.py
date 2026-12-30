@@ -33,7 +33,7 @@ def extract_clip(
     end_time:   float,
     output_path: str,
     vertical:   bool = True,
-    *, framing=None, crop=(), captions=None, spec=None, shot_layouts=(), arcade_loop=None, clear_faces=False,
+    *, framing=None, crop=(), captions=None, spec=None, shot_layouts=(), arcade_loop=None, clear_faces=False, gain=1.0,
 ) -> str:
     from face_crop import smart_crop_to_vertical
     metadata = probe_media(video_path, required=("video",))
@@ -48,7 +48,7 @@ def extract_clip(
     if vertical and shot_layouts:
         return render_source(video_path, output_path, spec or ExportSpec(duration_us=end_us - start_us),
                              source_start_us=start_us, captions=captions, shot_layouts=shot_layouts,
-                             framing=framing or "fit", crop=crop, arcade_loop=arcade_loop)
+                             framing=framing or "fit", crop=crop, arcade_loop=arcade_loop, gain=gain)
     if vertical:
         return smart_crop_to_vertical(
             video_path=video_path,
@@ -60,10 +60,11 @@ def extract_clip(
             captions=captions,
             spec=spec,
             arcade_loop=arcade_loop,
+            **({"gain": gain} if gain != 1 else {}),
             **({"clear_faces": True} if clear_faces else {}),
         )
     return render_source(video_path, output_path, spec or ExportSpec(width=1920, height=1080, duration_us=end_us - start_us),
-                         source_start_us=start_us, fit="contain", framing=framing, crop=crop, captions=captions)
+                         source_start_us=start_us, fit="contain", framing=framing, crop=crop, captions=captions, gain=gain)
 
 
 def add_captions_to_clip(clip_path: str, segments: list, start_time: float,
@@ -83,9 +84,10 @@ def process_all_clips(video_path: str, clips_data: list, segments: list, output_
 
 def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: str, unique_id: str,
                add_captions: bool = True, *, clip_numbers=None, layouts=None, fit_caption_band=True,
-               fill_frame=True, arcade_loop="bundled", caption_look="classic", shot_crop=False):
-    from app.media.export import EXPORT_VALIDATOR_VERSION
+               fill_frame=True, arcade_loop="bundled", caption_look="classic", shot_crop=False,
+               fast_encode=False, even_loudness=False):
     from app.media.ass_captions import left_out_captions
+    from app.media.export import EXPORT_VALIDATOR_VERSION
     from app.media.render_capture import relocated_render, render_validation
     from app.storage.resource_service import check_execution
     # A job passes its captured identity or None for a clip-only render.
@@ -156,6 +158,14 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                             items = [layout_item(layout, asset_id, start_us) for layout in layouts_by_shot]
                             for number in crowded_halves(items, track, metadata.video, canvas, full.height):
                                 layouts_by_shot[number] = layouts_by_shot[number]["instead"]
+                if fast_encode:
+                    from app.domain.export import NEW_CLIP_ENCODING, ExportSpec
+                    from app.media.captions import seconds_us
+                    framing_options["spec"] = ExportSpec(duration_us=seconds_us(end) - seconds_us(start), **NEW_CLIP_ENCODING)
+                if even_loudness and metadata.audio:
+                    from app.media.captions import seconds_us
+                    from app.media.loudness import clip_gain
+                    framing_options["gain"] = clip_gain(video_path, metadata.audio, seconds_us(start), seconds_us(end) - seconds_us(start))
                 if add_captions:
                     extract_clip(video_path, start, end, rendered, vertical=True, captions=track, **framing_options)
                 else:

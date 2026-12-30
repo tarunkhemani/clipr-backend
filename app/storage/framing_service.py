@@ -349,6 +349,14 @@ class FramingService:
         return self._workspace(data, saved_revision)
 
 
+def captured_encoding(repository, sequence):
+    """An edited clip is compressed like the clip it was made from."""
+    if sequence.captured_clip is None:
+        return {}
+    spec = PlaybackService(repository)._data(sequence.captured_clip.recipe_asset_id, RenderRecipe).spec
+    return {"preset": spec.preset, "crf": spec.crf}
+
+
 def captured_render_options(repository, sequence):
     """Restore opaque legacy crop decisions only from their trusted recipe."""
     capture = sequence.captured_clip
