@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import sys
-from time import monotonic
+from time import monotonic, sleep
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,6 +13,18 @@ from app.media.import_limits import ImportLimits, fits_full_hd
 from app.media.youtube import MAX_DESCRIPTION, MAX_DOWNLOAD_RESULT_BYTES, SOURCE_METADATA_FIELDS, validate_youtube_metadata
 from app.providers.retry import ProviderError, error_chain, provider_error
 from app.storage.repository import StoreError
+
+
+# About three minutes without internet, for each piece. The parent still stops a download that stands still
+# for CLIPR_YOUTUBE_DOWNLOAD_IDLE_SECONDS, and yt-dlp is not asked again when YouTube refuses.
+TRIES = 10
+LONGEST_WAIT = 30
+DETAIL_TRIES = 6  # About a minute, before anything was downloaded.
+
+
+def wait_seconds(n):
+    """1, 2, 4, 8, 16 and then 30 seconds. yt-dlp counts the failures from 0 and names the argument itself."""
+    return min(LONGEST_WAIT, 2 ** n)
 
 
 def youtube_failure(error, *, transferring=False):
@@ -250,8 +262,8 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                "js_runtimes": {"deno": {}, "node": {}}, "skip_unavailable_fragments": False,
                "merge_output_format": "mp4/mkv", "noplaylist": True, "quiet": True, "no_warnings": True,
                "logger": QuietLogger(), "ffmpeg_location": payload["ffmpeg"], "cachedir": False,
-               "socket_timeout": 15, "retries": 2, "fragment_retries": 2, "extractor_retries": 0,
-               "retry_sleep_functions": {"http": lambda n: n + 1, "fragment": lambda n: n + 1},
+               "socket_timeout": 15, "retries": TRIES, "fragment_retries": TRIES, "extractor_retries": 0,
+               "retry_sleep_functions": {"http": wait_seconds, "fragment": wait_seconds},
                "file_access_retries": 0, "concurrent_fragment_downloads": 1,
                "max_filesize": limits.max_bytes or None, "progress_hooks": [progress], "overwrites": False,
                "postprocessor_args": {"ffmpeg": ["-threads", "2"]}}
@@ -309,8 +321,19 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                     del metadata["synthetic_replay"]
         return result
 
+    def video_details(ydl):
+        for failures in range(DETAIL_TRIES + 1):
+            try:
+                return ydl.extract_info(payload["url"], download=False)
+            except Exception as error:
+                failure = youtube_failure(error)
+                # Only a lost connection. An answer from YouTube, also a refusal, is not repeated here.
+                if getattr(failure, "code", None) != "provider_connection" or failures >= DETAIL_TRIES:
+                    raise
+            sleep(wait_seconds(failures))
+
     with downloader(options) as ydl:
-        info = ydl.extract_info(payload["url"], download=False)
+        info = video_details(ydl)
         tracks = source_formats(info, limits.max_bytes, full_hd_only=limits.full_hd_only)
         try:
             return download(ydl, info, tracks)

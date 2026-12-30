@@ -1018,7 +1018,8 @@ def test_youtube_import_uses_complete_hls_tracks_when_direct_download_is_forbidd
 
         # Substitute only YouTube's metadata endpoint inside the real supervised child.
         local_extractor = """
-import json, runpy, sys
+import json, runpy, sys, time
+time.sleep = lambda seconds: None
 from yt_dlp import YoutubeDL
 info = json.loads(sys.argv.pop())
 YoutubeDL.extract_info = lambda self, url, download: info
@@ -1036,7 +1037,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     with pytest.raises(ProviderError) as caught:
                         download_into(attempt, URL)
                     code, status, count = {"missing": ("provider_source_unavailable", 404, 1),
-                                           "always_503": ("provider_unavailable", 503, 3),
+                                           "always_503": ("provider_unavailable", 503, 11),
                                            "rate_limited": ("provider_rate_limited", 429, 1)}[fault]
                     assert (caught.value.code, caught.value.status_code, paths.count(target)) == (code, status, count)
                     assert caught.value.retryable == (status != 404)

@@ -1,0 +1,144 @@
+"""A download that loses the internet for a while, and a web lookup that meets short faults."""
+from contextlib import contextmanager
+from dataclasses import asdict
+from functools import partial
+import gc
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from app.media.assets import AssetStore
+from app.media.import_limits import ImportLimits
+from app.media.probe import binary, validate_media
+from app.media.process import run_process
+from app.providers.retry import ProviderError
+from app.worker import web_notes
+from tools import download_source
+from test_imports import INFO, URL, environment, media
+
+
+@contextmanager
+def pieces(folder, media, refuse):
+    """A local server with a video in pieces. `refuse(path)` gives None, "drop" or an HTTP status."""
+    run_process([binary("ffmpeg"), "-v", "error", "-i", str(media / "landscape_audio.mp4"), "-c:v", "libx264", "-preset", "ultrafast",
+                 "-g", "8", "-c:a", "aac", "-f", "hls",
+                 "-hls_time", "0.35", "-hls_playlist_type", "vod", str(folder / "video.m3u8")])
+    asked = []
+
+    class Server(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            answer = refuse(self.path)
+            if answer == "drop":
+                self.close_connection = True
+                self.connection.close()
+            elif answer:
+                self.send_error(answer)
+            else:
+                super().do_GET()
+
+        def log_message(self, *args):
+            pass
+
+        def finish(self):
+            try:
+                super().finish()
+            except (OSError, ValueError):
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Server, directory=str(folder))) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/video.m3u8", asked
+        finally:
+            server.shutdown()
+
+
+def fetch(address, attempt, details=None):
+    import yt_dlp
+
+    class Local(yt_dlp.YoutubeDL):
+        def extract_info(self, url, download):
+            if details:
+                details()
+            return {**INFO, "extractor": "youtube", "webpage_url": URL, "formats": [
+                {"format_id": "one", "url": address, "protocol": "m3u8_native", "ext": "mp4", "width": 320, "height": 180,
+                 "vcodec": "h264", "acodec": "aac"}]}
+    return download_source.perform({"url": URL, "output_template": str(attempt.directory / "source.%(ext)s"),
+                                    "ffmpeg": binary("ffmpeg"), "limits": asdict(ImportLimits())}, factory=Local)
+
+
+def test_a_download_goes_on_after_eight_seconds_without_internet(environment, media, tmp_path):
+    gone = []
+
+    def refuse(path):
+        if path == "/video1.ts":
+            gone.append(time.monotonic())
+            return "drop" if time.monotonic() - gone[0] < 8 else None
+
+    with pieces(tmp_path, media, refuse) as (address, asked), AssetStore().attempt() as attempt:
+        result = fetch(address, attempt)
+        assert validate_media(result["filepath"], required=("video", "audio"))
+    assert asked.count("/video0.ts") == 1 and asked.count("/video1.ts") > 2
+
+
+def test_a_refused_piece_stops_the_download_at_once(environment, media, tmp_path):
+    with pieces(tmp_path, media, lambda path: 403 if path == "/video1.ts" else None) as (address, asked):
+        started = time.monotonic()
+        with AssetStore().attempt() as attempt:
+            status = None
+            try:
+                fetch(address, attempt)
+            except ProviderError as error:
+                status = error.status_code
+            gc.collect()  # Without a process of its own, yt-dlp still holds the unfinished file.
+    assert status == 403 and asked.count("/video1.ts") == 1 and time.monotonic() - started < 5
+
+
+def test_a_lost_connection_before_the_download_is_tried_again_but_a_refusal_is_not(environment, media, tmp_path, monkeypatch):
+    from yt_dlp.networking.exceptions import TransportError
+    from yt_dlp.utils import DownloadError, ExtractorError
+    waits, calls = [], []
+    monkeypatch.setattr(download_source, "sleep", waits.append)
+
+    def fault(cause):
+        calls.append(1)
+        raise DownloadError("x", (type(cause), cause, None))
+
+    def twice():
+        if len(calls) < 2:
+            fault(TransportError("offline"))
+    with pieces(tmp_path, media, lambda path: None) as (address, _):
+        with AssetStore().attempt() as attempt:
+            assert fetch(address, attempt, twice)["filepath"]
+        assert waits == [1, 2]
+        for cause, count in ((TransportError("offline"), 7), (ExtractorError("Private video", expected=True), 1)):
+            calls.clear()
+            with AssetStore().attempt() as attempt, pytest.raises(Exception):
+                fetch(address, attempt, lambda: fault(cause))
+            assert len(calls) == count
+
+
+@pytest.mark.parametrize("faults,asked,waited", [
+    (["provider_connection", "provider_web_search_unused"], 3, 5),  # What happened on 28 December.
+    (["provider_unavailable", "provider_connection"], 3, 20), (["provider_connection"] * 3, 3, 15),
+    (["provider_usage_limit"], 1, 0), (["provider_authentication"], 1, 0), (["provider_timeout"], 1, 0)])
+def test_the_web_lookup_gets_a_third_try_after_short_faults(monkeypatch, faults, asked, waited):
+    calls, waits = [], []
+
+    def answer(contents, **options):
+        calls.append(contents)
+        if len(calls) <= len(faults):
+            raise ProviderError(faults[len(calls) - 1], "x", stage="model")
+        return SimpleNamespace(text='{"notes":["Maya hosts the show."]}')
+
+    monkeypatch.setattr(web_notes, "generate_text", answer)
+    monkeypatch.setattr(web_notes, "pause", lambda _, seconds: waits.append(seconds))
+    context = SimpleNamespace(check=lambda: None, claim=SimpleNamespace(job=SimpleNamespace(id="x")), queue=SimpleNamespace(
+        settings=None, resources=SimpleNamespace(remaining_provider_requests=lambda _: 99)))
+    notes, receipt = web_notes.look_up(context, {"title": "Office party"})
+    assert len(calls) == asked and sum(waits) == waited
+    assert (receipt["status"] == "found") == (len(faults) == 2) and bool(notes) == (len(faults) == 2)

@@ -175,8 +175,8 @@ def test_web_notes_reach_every_request_and_a_failed_search_is_harmless(repo, ena
     monkeypatch.setattr("app.providers.codex_text.run_supervised", run)
     job = finish(worker, job_id)
     assert job.state in {"completed", "partial"} and client.get(f"/status/{job_id}").json()["clips"]
-    # An answer given without searching is asked for once more.
-    assert len(searches) == (1 if found else 2)
+    # An answer given without searching is asked for twice more.
+    assert len(searches) == (1 if found else 3)
     assert all("Office party" in search and "Leo" not in search for search in searches)
     saved = worker.queue.results(job_id)["import"].data
     assert saved["web_search"]["status"] == ("found" if found else "failed")
@@ -189,4 +189,4 @@ def test_web_notes_reach_every_request_and_a_failed_search_is_harmless(repo, ena
     retry = plan.model_copy(update={"parameters": {**plan.parameters, "retained_selection_job_id": job_id}})
     context = SimpleNamespace(claim=SimpleNamespace(plan=retry), queue=worker.queue)
     assert clip_web_notes(context, video) == {key: saved[key] for key in ("web_notes", "web_search") if key in saved}
-    assert len(searches) == (1 if found else 2)
+    assert len(searches) == (1 if found else 3)
