@@ -35,7 +35,8 @@ FAN_VIEWER_VERSION = "fan-viewer-v1"
 WEB_NOTES_VERSION = "web-notes-v1"
 MOMENT_LOOK_VERSION = "moment-look-v1"
 EARLIER_SHOT_CROP_VERSION = "shot-crop-v1"  # One crop for each shot, and photos count as people.
-SHOT_CROP_VERSION = "shot-crop-v2"
+TWO_SIDES_CROP_VERSION = "shot-crop-v2"  # Misses cuts in dark scenes.
+SHOT_CROP_VERSION = "shot-crop-v3"
 CLIP_ENCODING_VERSION = "veryfast-crf16-v1"
 STYLE_DISCOVERY_VERSION_FIELDS = (
     "dialogue_boundaries", "clip_selector", "clip_scan", "clip_prompt", "clip_response", "clip_phrase_review",
@@ -97,7 +98,8 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             result["clip_framing"] = "portrait-fill-v1"
             if settings.clip_shot_crop if shot_crop is None else shot_crop:
                 # A submitted job names its own version.
-                result["clip_shot_crop"] = shot_crop if isinstance(shot_crop, str) else SHOT_CROP_VERSION
+                result["clip_shot_crop"] = (shot_crop if isinstance(shot_crop, str)
+                                            else SHOT_CROP_VERSION if settings.clip_dark_cuts else TWO_SIDES_CROP_VERSION)
         if settings.clip_fast_encode if fast_encode is None else fast_encode:
             result["clip_encoding"] = CLIP_ENCODING_VERSION
         if settings.clip_even_loudness if even_loudness is None else even_loudness:

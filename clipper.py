@@ -144,11 +144,12 @@ def iter_clips(video_path: str, clips_data: list, segments: list, output_dir: st
                     from app.media.captions import seconds_us
                     from app.media.clip_framing import crowded_halves, plan_clip_framing
                     from app.media.export import layout_item
-                    from app.worker.versions import EARLIER_SHOT_CROP_VERSION
+                    from app.worker.versions import EARLIER_SHOT_CROP_VERSION, SHOT_CROP_VERSION
                     start_us, full = seconds_us(start), ExportSpec(duration_us=seconds_us(end) - seconds_us(start))
                     canvas = picture_spec(full, arcade_loop)
                     planned = plan_clip_framing(video_path, start_us, canvas, metadata=metadata,
-                                                both_sides=shot_crop != EARLIER_SHOT_CROP_VERSION)
+                                                both_sides=shot_crop != EARLIER_SHOT_CROP_VERSION,
+                                                dark_cuts=shot_crop in (True, SHOT_CROP_VERSION))
                     if planned:
                         layouts_by_shot, faces = planned
                         framing_options = {**({"arcade_loop": arcade_loop} if arcade_loop else {}), "shot_layouts": layouts_by_shot}

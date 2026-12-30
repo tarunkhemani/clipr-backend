@@ -26,7 +26,7 @@ from app.media.framing import fills_picture, framing_filters, framing_geometry, 
 from app.media.framing_regions import project_sequence_regions
 from app.media.probe import binary, probe_media
 from app.media.process import run_process
-from app.media.shot_detection import FEATURE_SIZE, Picture, distance, scan_pictures
+from app.media.shot_detection import FEATURE_SIZE, HARD_CHANGE, Picture, distance, motion_distance, scan_pictures
 from app.media.shot_framing import MAX_KEYS, display_pixels, full_height_width
 from app.storage.resource_service import capacity, check_execution
 
@@ -43,6 +43,9 @@ MARGIN = .3  # Room beside a face, as part of its width.
 CHANGE_COST = 1.6 * FACE_RATE  # Seconds of a full-size face that a change of person has to win.
 EASE_US = 400_000  # A move takes twice this long.
 DECODE_TIMEOUT = 600
+DARK_CHANGE = 9  # In a dark scene a cut changes less than HARD_CHANGE, but far more than the pictures around it.
+NEAR_FRAMES = 6  # On each side.
+FROZEN = .2  # Two pictures that differ less than this are the same one.
 PHOTO, CLOSE_PHOTO = .993, .999  # How well a photo on a slide matches itself a second later. Close up, a still person reaches .998.
 PATCH_SIDE = 80  # Faces are compared at up to this height.
 HALVES = [ProtectedArea(x=0, y=y, width=1, height=.5) for y in (0, .5)]
@@ -135,13 +138,36 @@ def dissolve(data, times, change):
     return middle if distance(data[middle], mixed) < distance(data[first], data[last]) / 4 else None
 
 
-def cut_times(path, times, spec):
+def dark_cut_frames(data):
+    """Frames that change far more than their neighbours do, although less than a cut in a bright scene."""
+    if len(data) < 2:
+        return set()
+    window = cv2.createHanningWindow(FEATURE_SIZE, cv2.CV_32F)
+    change = np.array([0., *(distance(left, right) for left, right in zip(data, data[1:]))])
+    found = set()
+    for index in np.flatnonzero((change >= DARK_CHANGE) & (change < HARD_CHANGE)):
+        before, after = change[max(1, index - NEAR_FRAMES):index], change[index + 1:index + 1 + NEAR_FRAMES]
+        if min(len(before), len(after)) < 3 or change[index] < 2 * max(before.max(), after.max()):
+            continue
+        if change[index] < 4 * np.median([*before, *after]) or before[-2:].max() < FROZEN:
+            continue  # After a frozen picture the video only catches up.
+        left, right = (Picture(number, number, 0, data[number], cv2.cvtColor(data[number], cv2.COLOR_BGR2GRAY).astype(np.float32))
+                       for number in (index - 1, index))
+        if motion_distance(left, right, window) >= DARK_CHANGE:  # Not a camera that moved.
+            found.add(int(index))
+    return found
+
+
+def cut_times(path, times, spec, *, dark_cuts=True):
     """Clip times at which a new shot starts, each on the first exported frame that shows it."""
     data = np.fromfile(path, np.uint8).reshape(-1, FEATURE_SIZE[1], FEATURE_SIZE[0], 3)
     if len(data) != len(times):
         raise fail("clip_pictures_missing", "The clip's pictures do not match their times.")
     cuts, gradual = scan_pictures(small_pictures(data, times))
     frames = {cut.source_frame for cut in cuts} | {dissolve(data, times, change.source) for change in gradual}
+    if dark_cuts:
+        # The pictures decoded before the clip only show what is normal there.
+        frames |= {frame for frame in dark_cut_frames(data) if times[frame] > 0}
     result = []
     for time in sorted(times[frame] for frame in frames if frame is not None):
         frame = math.ceil(time * spec.frame_rate.fraction() / 1_000_000)
@@ -204,12 +230,14 @@ def face_samples(path, duration_us):
         capture.release()
 
 
-def watch(source_path, media, start_us, spec):
+def watch(source_path, media, start_us, spec, *, dark_cuts=True, find_people=True):
     """Split the clip into shots and find the faces in each."""
     with AssetStore().attempt() as attempt:
         small, stamps, faces = decode(source_path, media, start_us, spec.duration_us, attempt)
-        starts = [0, *cut_times(small, read_times(stamps), spec)]
+        starts = [0, *cut_times(small, read_times(stamps), spec, dark_cuts=dark_cuts)]
         shots = [Shot(start, end) for start, end in zip(starts, [*starts[1:], spec.duration_us])]
+        if not find_people:
+            return shots
         with capacity("render"):
             for time_us, found, patches in face_samples(faces, spec.duration_us):
                 shot = shots[bisect_right(starts, time_us) - 1]
@@ -658,13 +686,14 @@ def large_faces(plans, picture, width, height):
     return found
 
 
-def plan_clip_framing(source_path, start_us, picture, *, metadata=None, both_sides=True):
+def plan_clip_framing(source_path, start_us, picture, *, metadata=None, both_sides=True, dark_cuts=True, find_people=True):
     """Plan the crop of every shot in a clip. `picture` is the export's picture, without any gameplay panel.
 
     Returns the layouts for the per-shot renderer and the large faces for placing captions, or None when the
     source is too narrow to need a crop or the clip could not be examined. A layout with two halves also holds
     the single crop to use `instead`. `both_sides=False` plans a job from session 9: always one crop, and photos
-    count as people.
+    count as people. `dark_cuts=False` plans a job from before session 5 of the improvements: cuts in dark scenes can be missed.
+    `find_people=False` only looks for the cuts, which is much quicker, and crops the middle.
     """
     media = metadata or probe_media(source_path, required=("video",))
     try:
@@ -672,7 +701,7 @@ def plan_clip_framing(source_path, start_us, picture, *, metadata=None, both_sid
         if geometry.scaled_width <= picture.width:
             return None
         width, height = crop_size(geometry, picture)
-        shots = join_shortest(watch(source_path, media, start_us, picture))
+        shots = join_shortest(watch(source_path, media, start_us, picture, dark_cuts=dark_cuts, find_people=find_people))
     except MediaError as error:
         if error.code not in {"process_failed", "clip_pictures_missing"}:
             raise
