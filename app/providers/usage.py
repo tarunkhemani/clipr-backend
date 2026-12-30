@@ -84,7 +84,7 @@ def provider_call(provider, model, *, requested_input_units=0, input_unit="reque
             status = http_status(error)
             receipt.outcome = "failed" if isinstance(status, int) else "unknown"
             receipt.error_code = f"provider_http_{status}" if isinstance(status, int) else "provider_outcome_unknown"
-            if getattr(error, "code", None) == "provider_usage_limit":
+            if getattr(error, "code", None) in {"provider_usage_limit", "transcription_limit"}:
                 receipt.error_code = error.code  # The request was refused, so it used nothing.
             raise
         else:

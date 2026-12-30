@@ -16,6 +16,7 @@ from app.domain.submissions import ProviderCall
 from app.domain.execution import ExecutionCall
 from app.media.errors import JobCancelled, MediaError
 from app.providers.retry import automatic, delay_us
+from app.providers.groq_speech import SPEECH_LIMIT
 from app.storage import tables as t
 from app.storage.asset_service import AssetService
 from app.storage.admission_service import AdmissionService, SPACE_ERRORS, STORAGE_WAIT, downloads
@@ -32,6 +33,7 @@ CHECKPOINT_VERSION = "validated-stage-v1"
 OUTPUT_WORKFLOWS = {"clip_extraction", "preview", "export"}
 SELECTION_PARTS = "_selection_parts"
 USAGE_LIMIT = "provider_usage_limit"
+LIMITS = {USAGE_LIMIT: "ChatGPT", SPEECH_LIMIT: "Groq"}  # A job waits for these by itself.
 WORKER_STOPPED = "worker_stopped"
 # When a used-up limit names no time, ask again this often.
 LIMIT_CHECK_US = 30 * 60 * 1_000_000
@@ -39,7 +41,7 @@ LIMIT_CHECK_US = 30 * 60 * 1_000_000
 SPACE_CHECK_US = 10 * 1_000_000
 SPACE_WAIT_US = 24 * 3600 * 1_000_000
 # Only the owner can end these, so the job's clock stands still until Retry.
-OWNER_PAUSES = {USAGE_LIMIT, "provider_authentication", *SPACE_ERRORS}
+OWNER_PAUSES = {*LIMITS, "provider_authentication", *SPACE_ERRORS}
 
 
 def stage_results(values):
@@ -53,7 +55,7 @@ def time_us(value):
 
 def counted_attempts(stage):
     """Attempts that say something about the step. Waiting for a limit or for space, or restarting the worker, does not."""
-    return sum(attempt.error is None or attempt.error.code not in {USAGE_LIMIT, WORKER_STOPPED, STORAGE_WAIT} for attempt in stage.attempts)
+    return sum(attempt.error is None or attempt.error.code not in {*LIMITS, WORKER_STOPPED, STORAGE_WAIT} for attempt in stage.attempts)
 
 
 def limit_waited_us(stage):
@@ -62,7 +64,7 @@ def limit_waited_us(stage):
     for attempt in reversed(stage.attempts):
         if attempt.retry_reason == "manual":
             break
-        if following and attempt.error and attempt.error.code == USAGE_LIMIT and attempt.finished_at:
+        if following and attempt.error and attempt.error.code in LIMITS and attempt.finished_at:
             total += max(0, time_us(following.started_at) - time_us(attempt.finished_at))
         following = attempt
     return total
@@ -756,8 +758,8 @@ class JobQueue:
         self._event(connection, job.id, "failed", "Execution budget exhausted; completed stages retained.", error=detail)
 
     def limit_wait_us(self, stage, detail):
-        """How long to wait for a used-up ChatGPT limit, or None when the job should stop instead."""
-        if detail.code != USAGE_LIMIT:
+        """How long to wait for a used-up ChatGPT or Groq limit, or None when the job should stop instead."""
+        if detail.code not in LIMITS:
             return None
         delay = max(60_000_000, detail.retry_after_us or LIMIT_CHECK_US)
         return delay if limit_waited_us(stage) + delay <= self.settings.chatgpt_wait_hours * 3_600_000_000 else None
@@ -766,7 +768,7 @@ class JobQueue:
         """Whether this running step will be repeated by itself after the failure."""
         if error.code == STORAGE_WAIT:
             return True
-        if error.code == USAGE_LIMIT:
+        if error.code in LIMITS:
             return self.limit_wait_us(stage, error) is not None
         policy = job.retry_policy or RetryPolicy.configured(self.settings)
         return bool(error.retryable and error.code not in OWNER_PAUSES and counted_attempts(stage) < policy.max_attempts)
@@ -782,7 +784,7 @@ class JobQueue:
             return False
         self.resources.extend_deadline(connection, job.id, delay)
         self._requeue(connection, job, stage, details[0], now, delay, lease_expires_us,
-                      "Waiting for the ChatGPT limit to reset. Completed stages are preserved.")
+                      f"Waiting for the {LIMITS[details[0].code]} limit to reset. Completed stages are preserved.")
         return True
 
     def _requeue(self, connection, job, stage, detail, now, delay, lease_expires_us, message):
@@ -798,7 +800,7 @@ class JobQueue:
             raise LeaseLost()
 
     def _schedule_retry(self, connection, job, stage, details, now, lease_expires_us):
-        if details and details[0].code == USAGE_LIMIT:
+        if details and details[0].code in LIMITS:
             return self._wait_for_limit(connection, job, stage, details, now, lease_expires_us)
         if details and details[0].code == STORAGE_WAIT:
             # Back in line. The next claim looks at the free space, and YouTube is not asked again before that.
@@ -905,7 +907,7 @@ class JobQueue:
             self.resources.check_job(connection, job.id)
             execution, _ = self.resources._record(connection, job.id)
             # The owner may have raised the ChatGPT limit, and a refused request costs nothing.
-            guidance = 0 if detail.code == USAGE_LIMIT else detail.retry_after_us or 0
+            guidance = 0 if detail.code in LIMITS else detail.retry_after_us or 0
             # Guidance was received when the failed attempt finished, not when
             # this request arrived. Never move its minimum retry time earlier.
             due = max(now, (attempt.finished_at or now) + timedelta(microseconds=guidance))
