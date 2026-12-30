@@ -74,3 +74,14 @@ def quick_setup(tmp_path_factory):
         # The helper gets two seconds in the app. A busy PC can need longer just to start Python.
         patch.setattr(clip_evidence, "FIXTURE_TIMEOUT_SECONDS", 20)
         yield
+
+
+@pytest.fixture
+def earlier_selection(monkeypatch):
+    """Jobs as they were planned before every moment was compared. Saved jobs and the two switches still use this way."""
+    from app.core.settings import get_settings
+    monkeypatch.setenv("CLIPR_CLIP_COMPARE_ALL", "false")
+    monkeypatch.setenv("CLIPR_CLIP_LINE_TIMES", "false")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
