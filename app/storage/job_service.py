@@ -162,10 +162,12 @@ class JobService:
             workflow, parameters = "script_video", {"script": draft.script, "voice": draft.voice}
         retained_source, retained_analysis, retained_selection_job_id = None, None, None
         new_style = request.selection_mode == "new_style"
-        if new_style:
+        transcribe_again = request.selection_mode == "transcribe_again"
+        if new_style or transcribe_again:
             if not request.source_job_id or request.replacement_asset_id:
-                raise StoreError("clip_source_job_mismatch", "Choose a finished clip job to try another style.", 409)
-            if not self.settings.style_clips_enabled:
+                raise StoreError("clip_source_job_mismatch", "Choose a finished clip job to "
+                                 + ("try another style." if new_style else "transcribe its video again."), 409)
+            if new_style and not self.settings.style_clips_enabled:
                 raise StoreError("clip_style_unavailable", "This server has not enabled clip styles.")
         if request.replacement_asset_id and not request.source_job_id:
             raise StoreError("clip_source_job_mismatch", "Choose the clip job whose YouTube import failed.", 409)
@@ -177,14 +179,14 @@ class JobService:
                 raise StoreError("clip_source_job_mismatch", "Use a finished clip job for the same saved video.", 409)
             if prior_plan.parameters.get("file_mode") == "automatic":
                 if (not draft.source_asset_id or prior_plan.parameters.get("source_asset_id") != draft.source_asset_id
-                        or request.replacement_asset_id or (new_style and draft.file_mode != "automatic")):
+                        or request.replacement_asset_id or ((new_style or transcribe_again) and draft.file_mode != "automatic")):
                     raise StoreError("clip_source_job_mismatch", "Select the same uploaded video to retry this job.", 409)
                 automatic_file = True
             elif draft.source_asset_id or prior_plan.parameters.get("url") != canonical_youtube_url(parameters["url"]):
                 raise StoreError("clip_source_job_mismatch", "Use a finished clip job for the same saved video.", 409)
             results = self.queue.results(prior_job.id)
             states = {stage.name: stage.state for stage in prior_job.stages}
-            if new_style and (prior_job.state not in {"completed", "partial"}
+            if (new_style or transcribe_again) and (prior_job.state not in {"completed", "partial"}
                               or "selection" not in states or states.get("transcription") != "completed"):
                 raise StoreError("clip_source_job_mismatch", "Choose an automatic clip job with saved speech analysis.", 409)
             retry_render = states.get("render") == "failed" and states.get("selection") == "completed"
@@ -212,7 +214,9 @@ class JobService:
                 # selection can start over with language detection from the saved audio.
                 if retry_selection and "language" not in prior_plan.parameters and retained_analysis.request.language == "en":
                     retained_analysis = None
-                if retry_render and not new_style and results["selection"].data.get("selection_input_hash"):
+                if transcribe_again:
+                    retained_analysis = None
+                elif retry_render and not new_style and results["selection"].data.get("selection_input_hash"):
                     retained_selection_job_id = prior_job.id
         publishing_intent = None
         if binding is not None:
@@ -244,12 +248,12 @@ class JobService:
             project_id=project_id, expected_revision=request.expected_revision, saved_request_hash=request_hash,
             automatic_file=automatic_file, retained_source=retained_source, retained_analysis=retained_analysis,
             retained_selection_job_id=retained_selection_job_id, publishing_intent=publishing_intent,
-            intake_sequence=intake_sequence)
+            intake_sequence=intake_sequence, transcribe_again=transcribe_again)
 
     def submit_creation(self, workflow, parameters, *, client_id="local", idempotency_key=None, upload=None,
                         project_id=None, expected_revision=None, saved_request_hash=None, retained_source=None, retained_analysis=None,
                         retained_selection_job_id=None, arcade_split=False, check_visitor_limit=None, automatic_file=False,
-                        publishing_intent=None, intake_sequence=None):
+                        publishing_intent=None, intake_sequence=None, transcribe_again=False):
         # These adapters preserve the existing three creation forms. Their
         # generated decisions remain checkpoints until the project editor lands.
         parameters = dict(parameters)
@@ -302,6 +306,8 @@ class JobService:
                 parameters["retained_analysis_id"] = retained_analysis.id
             if retained_selection_job_id is not None:
                 parameters["retained_selection_job_id"] = retained_selection_job_id
+            if transcribe_again:
+                parameters["transcribe_again"] = True
             kind, name, stages = "clips", "Imported video clips", ["import", "transcription", "selection", "render"]
         elif workflow in {"template_video", "script_video"}:
             voice = parameters.get("voice", "christopher")

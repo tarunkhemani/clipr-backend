@@ -10,6 +10,7 @@ from pydantic import ValidationError
 import pytest
 import sqlalchemy as sa
 
+from app.core.settings import get_settings
 from app.domain.base import new_id, utc_now
 from app.domain.speech import SpeechAnalysis, TranscriptionRequest
 from app.domain.timeline import Interval
@@ -349,7 +350,9 @@ def test_cache_identity_includes_language_model_adapter_and_chunk_bounds(repo, a
     assert [c.source_start_us for c in provider.calls[12:]] == [2_500_000, 5_000_000]
 
 
-def test_corrupt_cached_chunk_is_rebuilt_while_valid_siblings_are_reused(repo, audio_source):
+def test_corrupt_cached_chunk_is_rebuilt_while_valid_siblings_are_reused(repo, audio_source, monkeypatch):
+    monkeypatch.setenv("CLIPR_KEEP_TRANSCRIPTS_DAYS", "0")  # Without a second copy of the reply.
+    get_settings.cache_clear()
     source = imported(repo, audio_source)
     provider = ChunkProvider()
     result = SpeechService(repo, provider).create(source.id)

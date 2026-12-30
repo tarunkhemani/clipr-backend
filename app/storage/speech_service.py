@@ -1,36 +1,49 @@
 """Immutable raw-response and normalized transcript publication; durable jobs follow in P05."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from contextvars import copy_context
+import hashlib
 from pathlib import Path
+import threading
 import time
 from uuid import UUID, uuid5
+import wave
 
+from app.core.observability import log_event
+from app.core.settings import get_settings
 from app.domain.base import new_id, utc_now
 from app.domain.hashing import digest
 from app.domain.records import MediaMetadata, Provenance
 from app.domain.speech import CoverageGap, SpeechAnalysis, SpeechCoverage, TranscriptionRequest
 from app.domain.timeline import Interval, Transcript
 from app.media.errors import MediaError
-from app.media.probe import binary, probe_media
+from app.media.probe import binary
 from app.media.process import run_process
-from app.media.speech_audio import AUDIO_VERSION, measured_audio_origin, prepare_audio
+from app.media.speech_audio import AUDIO_VERSION, SourceSound
 from app.media.speech_chunks import CHUNK_VERSION, MERGE_VERSION, complement, coverage_for, merge_chunks, plan_chunks, tail_repair_window
-from app.media.name_spelling import SPELLING_VERSION, may_misspell, respell
+from app.media.name_spelling import SPELLING_VERSION, SPELLING_WINDOW_US, SpellingPlan, doubtful_names, respell, respell_same
 from app.media.speech_retry import MIN_HOLE_US, MIN_REQUESTS_LEFT, RETRY_VERSION, fill_stretches, missing_stretches, plan_retries
-from app.providers.groq_speech import GroqTranscriptionProvider
-from app.providers.speech import AudioInput
-from app.providers.usage import request_with_retry
+from app.providers.groq_speech import SPEECH_LIMIT, GroqTranscriptionProvider
+from app.providers.speech import AudioInput, ProviderResponse
+from app.providers.usage import current_recorder, request_with_retry
 from app.providers.retry import automatic, ProviderError
 from app.providers.speech_normalization import NORMALIZER_VERSION, normalize_response
 from app.storage.asset_service import AssetService, RAW_SPEECH_VALIDATOR_VERSION, sha256_file
 from app.storage.proxy_service import ProxyService
 from app.storage.repository import StoreError
 from app.storage.resource_service import bounded_operation, capacity, check_execution, current_execution
+from app.storage.speech_replies import SpeechReplies, reply_key
 
 
-def coverage_error(chunks):
+def coverage_error(chunks, planned=0):
     failures = [(index, chunk) for index, chunk in enumerate(chunks, 1) if chunk.outcome == "failed"]
     if not failures:
         return MediaError("transcription_coverage_incomplete",
             "The transcript contains passages with conflicting source timestamps.", stage="transcription").public()
+    if used_up := next((chunk for _, chunk in failures if chunk.error.code == SPEECH_LIMIT), None):
+        done, total = len(chunks) - len(failures), max(planned, len(chunks))
+        return ProviderError(SPEECH_LIMIT, f"Groq's limit for transcription is used up. {done} of {total} parts are done and saved.",
+            stage="transcription", status=429, retryable=True, retry_after_us=used_up.error.retry_after_us).public()
     index, first = failures[0]
     minutes, seconds = divmod(first.source_interval.start_us // 1_000_000, 60)
     message = (f"Transcription failed for {len(failures)} of {len(chunks)} audio chunks. "
@@ -42,12 +55,20 @@ def coverage_error(chunks):
         retryable=any(chunk.error.retryable for _, chunk in failures)).public()
 
 
+# This one reply was unusable, which says nothing about the next one.
+OWN_REPLY_ERRORS = {"invalid_transcription", "transcription_bounds", "transcription_order"}
+MAX_PAUSE_US = 60_000_000
+RESPELLED = "Some names were respelled from the video's details and a second reading."
+
+
 class SpeechService:
     def __init__(self, repository, provider=None):
         self.repository = repository
         self.assets = AssetService(repository)
         self.store = repository.store
         self.provider = provider or GroqTranscriptionProvider()
+        self.replies = SpeechReplies(self.store, get_settings().keep_transcripts_days)
+        self.energy = None  # The loudness of the last source, when its sound was decoded for a transcript.
 
     def resolve(self, analysis_id):
         record = self.repository.get_speech_analysis(analysis_id)
@@ -65,8 +86,11 @@ class SpeechService:
         return record
 
     @bounded_operation("transcription")
-    def create(self, source_asset_id, request=None, *, hint=None):
-        """`hint` names people and things in the recording. It only corrects how those names are spelled."""
+    def create(self, source_asset_id, request=None, *, hint=None, again=None):
+        """`hint` names people and things in the recording. It only corrects how those names are spelled.
+
+        `again` identifies a request to listen anew: saved replies from before it are left alone and not used.
+        """
         request = TranscriptionRequest.model_validate((request or TranscriptionRequest()).model_dump(mode="json"))
         source, path = self.assets.resolve(source_asset_id)
         if source.metadata.kind not in {"video", "audio"}:
@@ -79,25 +103,99 @@ class SpeechService:
             _, path = self.assets.resolve(proxy.proxy_asset_id)
         key = digest({"source": source.id, "provider": self.provider.provider, "model": self.provider.model,
                       "adapter": self.provider.version, "request": request.model_dump(mode="json")})
+        hint = hint if hasattr(self.provider, "with_hint") else None
         with capacity("cache", key=f"speech:{key}", busy_code="transcription_busy"):
-            return self._create(source, path, request, proxy, hint if hasattr(self.provider, "with_hint") else None)
+            with self.store.attempt() as attempt:
+                sound = SourceSound(path, attempt, limits=self.provider.limits, zero_origin=proxy is not None,
+                                    duration_us=proxy.source_duration_us if proxy else source.metadata.duration_us,
+                                    expected_us=None if proxy else source.metadata.duration_us)
+                result = self._create(source, sound, request, proxy, hint, again)
+                if sound.file is not None:
+                    self.energy = sound.energy()
+                return result
 
-    def _create(self, source, path, request, proxy, hint=None):
-        provider = self.provider
-        duration = proxy.source_duration_us if proxy else source.metadata.duration_us
-        interval = Interval(start_us=0, end_us=duration)
+    @bounded_operation("transcription")
+    def correct_names(self, analysis_id, hint):
+        """Correct names in a saved transcript with a note that was written later. Without doubtful names it stays as it is."""
+        record = self.resolve(analysis_id)
+        if not hint or not hasattr(self.provider, "with_hint") or record.transcript is None or record.provider != self.provider.provider:
+            return record
+        input_hash = digest({"respelled": record.id, "transcript": record.input_hash, "hint": hint, "version": SPELLING_VERSION,
+                             "model": self.provider.with_hint(hint).model})
+        cached = self.repository.find_speech_analysis(input_hash)
+        if cached:
+            return self.resolve(cached.id)
+        source, path = self.assets.resolve(record.source_asset_id)
+        proxy = ProxyService(self.repository).resolve(record.proxy_id) if record.proxy_id else None
+        if proxy:
+            _, path = self.assets.resolve(proxy.proxy_asset_id)
+        chunks = [self.repository.get_speech_analysis(cid) for cid in record.chunk_analysis_ids] or [record]
+        analysis_id = new_id()
+        with capacity("cache", key=f"speech:{input_hash}", busy_code="transcription_busy"), self.store.attempt() as attempt:
+            sound = SourceSound(path, attempt, limits=self.provider.limits, zero_origin=proxy is not None,
+                                duration_us=proxy.source_duration_us if proxy else source.metadata.duration_us,
+                                expected_us=None if proxy else source.metadata.duration_us, whole=False)
+            context = self._context(source, record.request, proxy, self.provider)
+            transcript, named = self._respell(source, sound, record.request, proxy, context, chunks, record.transcript, analysis_id, hint)
+        if not named:
+            return record
+        return self.repository.register_speech_analysis(record.model_copy(update={"id": analysis_id, "input_hash": input_hash,
+            "transcript": transcript.model_copy(update={"raw_asr_asset_id": record.transcript.raw_asr_asset_id}),
+            "warnings": list(dict.fromkeys([*record.warnings, RESPELLED])), "created_at": utc_now()}), [])
+
+    def _context(self, source, request, proxy, provider):
         # The binary build and all output-affecting adapter/preparation settings
         # participate in cache identity. I/O timeouts do not change audio content.
         context = {"source": source.id, "sha256": source.sha256, "proxy": proxy.input_hash if proxy else None,
                    "request": request.model_dump(mode="json"), "provider": provider.provider, "model": provider.model,
                    "adapter": provider.version, "normalizer": NORMALIZER_VERSION, "audio": AUDIO_VERSION}
+        context["ffmpeg"] = run_process([binary("ffmpeg"), "-version"], timeout=10).stdout.splitlines()[0] if source.metadata.has_audio else None
+        return context
+
+    def _first_readings(self, windows, read):
+        """Read every part, a few at a time. Once a daily limit is used up, the other parts are not asked for."""
+        execution, recorder = current_execution(), current_recorder()
+        settings = get_settings()
+        at_once = min(settings.transcription_requests, settings.provider_concurrency, len(windows))
+        if execution is None or not execution.job_id:
+            at_once = 1  # A direct request takes one place, and does not wait in line for a second one.
+        stop, lock, done = threading.Event(), threading.Lock(), 0
+
+        def work(window):
+            nonlocal done
+            if stop.is_set():
+                return None
+            try:
+                chunk = read(window)
+                if chunk.error and chunk.error.code == SPEECH_LIMIT:
+                    stop.set()
+                with lock:
+                    done += 1
+                    if recorder and len(windows) > 1:
+                        recorder.report_progress(.95 * done / len(windows))
+                return chunk
+            except BaseException:
+                stop.set()
+                raise
+
+        if at_once < 2:
+            return [chunk for chunk in map(work, windows) if chunk]
+        with ThreadPoolExecutor(at_once, thread_name_prefix="clipr-speech") as pool:
+            futures = [pool.submit(copy_context().run, work, window) for window in windows]
+        return [chunk for future in futures if (chunk := future.result())]
+
+    def _create(self, source, sound, request, proxy, hint=None, again=None):
+        provider = self.provider
+        duration = proxy.source_duration_us if proxy else source.metadata.duration_us
+        interval = Interval(start_us=0, end_us=duration)
+        context = {"source": source.id, "request": request.model_dump(mode="json"), "provider": provider.provider}
         try:
-            context["ffmpeg"] = run_process([binary("ffmpeg"), "-version"], timeout=10).stdout.splitlines()[0] if source.metadata.has_audio else None
+            context = {**self._context(source, request, proxy, provider), **({"again": again} if again else {})}
             windows = plan_chunks(duration, provider.limits) if source.metadata.has_audio else [interval]
         except MediaError as error:
             return self._failed(source, request, interval, digest(context), error)
         if len(windows) == 1:
-            only = self._chunk(source, path, request, proxy, windows[0], context)
+            only = self._first_readings(windows, lambda window: self._chunk(source, sound, request, proxy, window, context))[0]
             if only.outcome != "speech" or only.transcript.timing_granularity != "word":
                 return only
         input_hash = digest({"context": context, "windows": [w.model_dump() for w in windows],
@@ -108,14 +206,15 @@ class SpeechService:
         cached = self.repository.find_speech_analysis(input_hash)
         if cached:
             return self.resolve(cached.id)
-        chunks = [self._chunk(source, path, request, proxy, window, context) for window in windows]
+        chunks = self._first_readings(windows, lambda window: self._chunk(source, sound, request, proxy, window, context))
+        read = len(chunks)
         repairs = []
         for chunk, following in zip(chunks, chunks[1:]):
             if len(chunks) + len(repairs) >= provider.limits.max_chunks:
                 break
             repair = tail_repair_window(chunk, following, provider.limits.overlap_us)
             if repair:
-                repairs.append(self._chunk(source, path, request, proxy, repair, context))
+                repairs.append(self._chunk(source, sound, request, proxy, repair, context))
         # A failed optional observation supplies no coverage. Its raw body and
         # failure remain journaled, and the original chunk keeps its explicit gap.
         chunks.extend(c for c in repairs if c.outcome in {"speech", "no_speech"} or c.has_only_boundary_conflicts)
@@ -126,30 +225,29 @@ class SpeechService:
         except MediaError as error:
             # Every completed chunk is already durable even if merging fails.
             return self._failed(source, request, interval, input_hash, error, chunks=chunks)
-        transcript, conflicts, retried = self._recover(source, path, request, proxy, context, interval, chunks, transcript,
+        transcript, conflicts, retried = self._recover(source, sound, request, proxy, context, interval, chunks, transcript,
                                                       conflicts, analysis_id)
         named = False
         if hint:
-            transcript, named = self._respell(source, path, request, proxy, context, windows, transcript, analysis_id, hint)
+            transcript, named = self._respell(source, sound, request, proxy, context, chunks, transcript, analysis_id, hint)
         if len(windows) == 1 and not retried and not named:
             return chunks[0]
-        respelled = "Some names were respelled from the video's details and a second reading."
         if len(windows) == 1 and not retried:
             transcript = transcript.model_copy(update={"raw_asr_asset_id": chunks[0].raw_response_asset_id})
             record = chunks[0].model_copy(update={"id": analysis_id, "input_hash": input_hash, "transcript": transcript,
-                                                  "warnings": [*chunks[0].warnings, respelled], "created_at": utc_now()})
+                                                  "warnings": [*chunks[0].warnings, RESPELLED], "created_at": utc_now()})
             return self.repository.register_speech_analysis(record, [])
         chunks = sorted([*chunks, *retried], key=lambda c: (c.source_interval.start_us, c.source_interval.end_us))
         if retried:
             warnings.append("Some speech missing from the first reading was recovered by transcribing those seconds again.")
         if named:
-            warnings.append(respelled)
+            warnings.append(RESPELLED)
         coverage = coverage_for(interval, chunks, conflicts)
         warnings = list(dict.fromkeys([w for c in chunks for w in c.warnings] + warnings))
         error = None
         if coverage.gaps:
             outcome = "partial" if coverage.covered_intervals or transcript else "failed"
-            error = coverage_error(chunks)
+            error = coverage_error(chunks, len(chunks) + len(windows) - read)
         else:
             outcome = "speech" if transcript else "no_speech"
         self.assets.resolve(source.id)
@@ -162,40 +260,42 @@ class SpeechService:
             chunk_analysis_ids=[c.id for c in chunks], coverage=coverage)
         return self.repository.register_speech_analysis(record, [])
 
-    def _respell(self, source, path, request, proxy, context, windows, transcript, analysis_id, hint):
-        """Read the parts with a doubtful name once more, with the names given, and keep only their spelling."""
+    def _respell(self, source, sound, request, proxy, context, chunks, transcript, analysis_id, hint):
+        """Read a few short stretches with a doubtful name once more, with the names given, and keep only their spelling."""
         if transcript is None or transcript.timing_granularity != "word":
             return transcript, False
         provider, execution = self.provider.with_hint(hint), current_execution()
-        context = {**context, "model": provider.model, "hint": hint}
-        words, named, resume = list(transcript.words), False, 0
-        for window in windows:
-            inside = [i for i, word in enumerate(words)
-                      if window.start_us <= (word.source.start_us + word.source.end_us) // 2 < window.end_us]
-            if not inside or not may_misspell(words[inside[0]:inside[-1] + 1], hint):
-                continue
+        words, whole = list(transcript.words), Interval(start_us=0, end_us=sound.duration_us)
+        plan = SpellingPlan(words, doubtful_names(words, hint), whole, min(SPELLING_WINDOW_US, provider.limits.max_duration_us))
+        while window := plan.next():
             if execution and execution.service.remaining_provider_requests(execution.record.id) < MIN_REQUESTS_LEFT:
                 break
-            while (left := resume - time.monotonic()) > 0:
-                check_execution()
-                time.sleep(min(.5, left))
-            resume = time.monotonic() + provider.limits.retry_pause_seconds
-            reading = self._chunk(source, path, request, proxy, window, context, provider)
+            middle = (window.start_us + window.end_us) // 2
+            # Parts of one video can be in different languages. Whisper is told this part's language, or it may guess another.
+            heard_in = next((c.transcript.language for c in chunks if c.transcript
+                             and c.source_interval.start_us <= middle < c.source_interval.end_us), transcript.language)
+            spoken = request.model_copy(update={"language": request.language or (heard_in if heard_in not in {None, "mul"} else None)})
+            reading = self._chunk(source, sound, spoken, proxy, window,
+                                  {**context, "model": provider.model, "hint": hint, "request": spoken.model_dump(mode="json")}, provider)
             if reading.outcome == "failed":
-                break  # The plain spelling stands.
-            heard = reading.transcript
-            if heard is None or heard.timing_granularity != "word" or heard.language != transcript.language:
+                if reading.error.code not in OWN_REPLY_ERRORS:
+                    break  # The provider is busy or refuses. The plain spelling stands.
+                plan.heard([])
                 continue
-            changed, report = respell(words[inside[0]:inside[-1] + 1], heard.words, hint)
-            if report:
-                words[inside[0]:inside[-1] + 1] = changed
-                named = True
+            heard, report = reading.transcript, []
+            if heard is not None and heard.timing_granularity == "word" and heard.language == (spoken.language or heard.language):
+                inside = [i for i, word in enumerate(words)
+                          if window.start_us <= (word.source.start_us + word.source.end_us) // 2 < window.end_us]
+                if inside:
+                    _, report = respell(words[inside[0]:inside[-1] + 1], heard.words, hint)
+            plan.heard(report)
+        words, named = respell_same(words, plan.corrections)
         if not named:
             return transcript, False
         return Transcript(id=uuid5(UUID(analysis_id), "transcript").hex, asset_id=transcript.asset_id, language=transcript.language,
                           timing_granularity="word", text=" ".join(word.text for word in words), words=words), True
 
-    def _recover(self, source, path, request, proxy, context, interval, chunks, transcript, conflicts, analysis_id):
+    def _recover(self, source, sound, request, proxy, context, interval, chunks, transcript, conflicts, analysis_id):
         """Transcribe audible seconds without words once more. Never lose the first reading over it."""
         if transcript is None or transcript.timing_granularity != "word" or any(c.outcome == "failed" for c in chunks):
             return transcript, conflicts, []
@@ -207,19 +307,15 @@ class SpeechService:
         energy = ()
         if any(b - a >= MIN_HOLE_US for a, b in zip(edges[::2], edges[1::2])):
             from audio_analyzer import measure_source_energy
-            energy = measure_source_energy(path, self.store).windows
+            energy = (sound.energy() or measure_source_energy(sound.path, self.store)).windows
         retried = []
         for window in plan_retries(missing_stretches(transcript, conflicts, interval, energy), interval, limits.max_retries):
             length = window.interval.end_us - window.interval.start_us
             if (len(chunks) + len(retried) >= limits.max_chunks or length > limits.max_duration_us
                     or any(c.source_interval == window.interval for c in chunks)):
                 continue
-            resume = time.monotonic() + limits.retry_pause_seconds
-            while (left := resume - time.monotonic()) > 0:
-                check_execution()
-                time.sleep(min(.5, left))
-            reading = self._chunk(source, path, request, proxy, window.interval, context)
-            if reading.outcome == "failed" and automatic(reading.error):
+            reading = self._chunk(source, sound, request, proxy, window.interval, context)
+            if reading.outcome == "failed" and (automatic(reading.error) or reading.error.code == SPEECH_LIMIT):
                 break  # The provider is busy. The first reading stands.
             transcript, filled = fill_stretches(transcript, reading.transcript, window.stretches, analysis_id=analysis_id)
             if filled:
@@ -267,7 +363,41 @@ class SpeechService:
             return raw, transcript, warnings, conflicts
         return None
 
-    def _chunk(self, source, path, request, proxy, interval, context, provider=None):
+    @staticmethod
+    def _ask(transcribe, provider, duration):
+        if hasattr(provider, "check_configuration"):
+            provider.check_configuration()
+        def ask():
+            with provider.turn() if hasattr(provider, "turn") else nullcontext():
+                return request_with_retry(transcribe, provider.provider, provider.model, stage="transcription",
+                                          requested_input_units=duration, input_unit="audio_us")
+        try:
+            return ask()
+        except ProviderError as error:
+            if error.code != "provider_rate_limited" or not 0 < (error.retry_after_us or 0) <= MAX_PAUSE_US:
+                raise
+            # Only this minute is full. Wait it out here: a second try costs less than a missing passage or a repeated step.
+            due = time.monotonic() + error.retry_after_us / 1_000_000
+        while (left := due - time.monotonic()) > 0:
+            check_execution()
+            time.sleep(min(.5, left))
+        return ask()
+
+    def _earlier_reply(self, key, request, interval, provider):
+        """What the provider answered to exactly this sound before, if it can still be read."""
+        body = self.replies.find(key, provider.limits.max_response_bytes)
+        if body is None:
+            return None
+        try:
+            normalize_response(body, analysis_id=new_id(), source_asset_id=new_id(), raw_asset_id=new_id(),
+                duration_us=interval.end_us - interval.start_us, source_start_us=interval.start_us,
+                requested_language=request.language, timing_conflicts=[])
+        except MediaError:
+            return None
+        log_event("speech_reply_reused", stage="transcription", provider=provider.provider, model=provider.model, outcome="completed")
+        return body
+
+    def _chunk(self, source, sound, request, proxy, interval, context, provider=None):
         provider = provider or self.provider
         duration = interval.end_us - interval.start_us
         input_hash = digest({"context": context, "window": interval.model_dump(), "chunker": CHUNK_VERSION})
@@ -284,21 +414,19 @@ class SpeechService:
         elif source.metadata.has_audio:
             with self.store.attempt() as attempt:
                 try:
-                    measured = probe_media(path, required=("audio",))
-                    if not proxy and measured.duration_us != source.metadata.duration_us:
-                        raise MediaError("source_timing_changed", "Source timing metadata has changed. Reimport this source before transcribing.", stage="transcription")
-                    origin = 0 if proxy else measured_audio_origin(path, measured)
-                    audio_path = prepare_audio(path, attempt, duration_us=duration, origin_us=origin, limits=provider.limits,
-                                               source_start_us=interval.start_us)
-                    if hasattr(provider, "check_configuration"):
-                        provider.check_configuration()
+                    audio_path = sound.part(attempt, interval)
+                    with wave.open(str(audio_path), "rb") as part:
+                        samples = hashlib.sha256(part.readframes(part.getnframes())).hexdigest()
+                    reply = reply_key(samples, provider, language=request.language)
+                    body = self._earlier_reply(reply, request, interval, provider) if "again" not in context else None
+                    if body is None and hasattr(provider, "pack"):
+                        audio_path = provider.pack(audio_path)
                     def transcribe(receipt):
                         response = provider.transcribe(AudioInput(audio_path, duration, source_start_us=interval.start_us, language=request.language))
                         if isinstance(response.body, bytes) and 0 < len(response.body) <= provider.limits.max_response_bytes:
                             receipt.report_json(response.body)
                         return response
-                    response = request_with_retry(transcribe, provider.provider, provider.model, stage="transcription",
-                        requested_input_units=duration, input_unit="audio_us")
+                    response = ProviderResponse(body) if body else self._ask(transcribe, provider, duration)
                     if not isinstance(response.body, bytes) or not response.body or len(response.body) > provider.limits.max_response_bytes:
                         raise MediaError("invalid_provider_response", "The provider response is empty or exceeds the local limit.", stage="transcription")
                     temporary = Path(attempt.path(".bin"))
@@ -310,12 +438,14 @@ class SpeechService:
                     def validate(candidate):
                         if sha256_file(candidate) != raw.sha256:
                             raise StoreError("asset_changed", "The raw response changed before publication.", 409)
-                    self.store.publish(attempt, temporary, destination, validate=validate, inputs=(path,))
+                    self.store.publish(attempt, temporary, destination, validate=validate, inputs=(sound.path,))
                     artifacts.append((raw, destination))
                     transcript, warnings = normalize_response(response.body, analysis_id=analysis_id, source_asset_id=source.id,
                         raw_asset_id=raw.id, duration_us=duration, source_start_us=interval.start_us,
                         requested_language=request.language, timing_conflicts=conflicts)
                     outcome = "speech" if transcript else "no_speech"
+                    if body is None:
+                        self.replies.save(reply, response.body)
                 except StoreError:
                     raise
                 except MediaError as failure:

@@ -79,8 +79,12 @@ class Settings:
     retention_interval_seconds: int = 60
     retention_batch_size: int = 50
     failure_details_days: int = 14
+    # Parts of one video that are transcribed at the same time.
+    transcription_requests: int = 2
+    # Groq's replies are used again when the same sound comes back within this many days. 0 keeps nothing.
+    keep_transcripts_days: int = 30
     provider_retry_attempts: int = 3
-    # The longest wait for a used-up ChatGPT limit. 0 ends the job at once, as before.
+    # The longest wait for a used-up ChatGPT or Groq limit. 0 ends the job at once, as before.
     chatgpt_wait_hours: int = 6
     check_chatgpt_login: bool = True
     provider_retry_base_ms: int = 1000
@@ -302,6 +306,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         failure_details_days=bounded("CLIPR_FAILURE_DETAILS_DAYS", Settings.failure_details_days, 0, 90),
         chatgpt_wait_hours=bounded("CLIPR_CHATGPT_WAIT_HOURS", Settings.chatgpt_wait_hours, 0, 168),
         check_chatgpt_login=boolean("CLIPR_CHECK_CHATGPT_LOGIN", Settings.check_chatgpt_login),
+        transcription_requests=bounded("CLIPR_TRANSCRIPTION_REQUESTS", Settings.transcription_requests, 1, 4),
+        keep_transcripts_days=bounded("CLIPR_KEEP_TRANSCRIPTS_DAYS", Settings.keep_transcripts_days, 0, 90),
         provider_retry_attempts=bounded("CLIPR_PROVIDER_RETRY_ATTEMPTS", 3, 1, 5),
         provider_retry_base_ms=retry_base,
         provider_retry_max_delay_seconds=retry_delay,

@@ -1,4 +1,6 @@
 """Stage adapters reuse the proven P03/P04 services and legacy editorial choices."""
+from array import array
+from base64 import b64decode, b64encode
 from itertools import chain
 import json
 from uuid import UUID, uuid5
@@ -31,7 +33,7 @@ from app.storage.repository import StoreError
 from app.storage.speech_service import SpeechService
 from app.worker.clip_evidence import captured_adapters, evidence_selection_hash
 from app.worker.contracts import StageOutput
-from app.worker.queue import USAGE_LIMIT, counted_attempts, retry_error
+from app.worker.queue import LIMITS, USAGE_LIMIT, counted_attempts, retry_error
 from app.storage.cache_service import CacheService
 from app.worker.versions import STYLE_SELECTOR_VERSION, planned_caption_look, planned_clip_output, planned_shot_crop, style_discovery_versions, workflow_versions
 
@@ -104,11 +106,15 @@ def speech(context, asset_id, *, clips=False):
     retained = parameters.get("retained_analysis_id") if clips else None
     if retained:
         result = service.resolve(retained)
+        if parameters.get("about") and "retained_selection_job_id" not in parameters and result.source_asset_id == asset_id:
+            # The note may have been written after this transcript.
+            result = service.correct_names(retained, spelling_hint(clip_background(context)))
         if result.source_asset_id != asset_id or result.transcript is None:
             raise MediaError("invalid_clip_transcript", "The retained transcript does not match the saved source.", stage="transcription")
     else:
         request = TranscriptionRequest(language=parameters.get("language", "en"))
-        result = service.create(asset_id, request, hint=spelling_hint(clip_background(context)) if clips else None)
+        result = service.create(asset_id, request, hint=spelling_hint(clip_background(context)) if clips else None,
+                                again=context.claim.job.id if parameters.get("transcribe_again") else None)
     artifacts = [asset_id]
     for record in [result, *(context.repository.get_speech_analysis(cid) for cid in result.chunk_analysis_ids)]:
         if record.raw_response_asset_id:
@@ -122,8 +128,32 @@ def speech(context, asset_id, *, clips=False):
     if clips and result.outcome in {"no_audio", "no_speech"}:
         error = MediaError(result.outcome, "The source has no audio stream." if result.outcome == "no_audio" else "No speech was found in the source audio.", stage="transcription")
         errors.append(ErrorDetail(**error.public()))
+    loudness = None
+    if prior_id := parameters.get("retained_selection_job_id") if clips else None:
+        # A render retry has the same results as the job it repeats, or its finished clips would be made again.
+        loudness = context.queue.results(prior_id)["transcription"].data.get("loudness")
+    elif clips and "clip_audio" in context.claim.plan.versions and service.energy:
+        loudness = pack_energy(service.energy)
     return StageOutput(artifact_ids=list(dict.fromkeys(artifacts)), transcription_ids=[result.id], errors=errors,
-                       data={"analysis_id": result.id, "source_asset_id": asset_id, "outcome": result.outcome})
+                       data={"analysis_id": result.id, "source_asset_id": asset_id, "outcome": result.outcome,
+                             **({"loudness": loudness} if loudness else {})})
+
+
+def pack_energy(energy):
+    """The loudness of every second, so that choosing moments need not decode the sound again."""
+    if not energy.windows:
+        return {"reason": energy.unavailable_reason}
+    return {"start_us": energy.windows[0].start_us, "end_us": energy.windows[-1].end_us,
+            "power": b64encode(array("d", (w.mean_square for w in energy.windows)).tobytes()).decode()}
+
+
+def saved_energy(data):
+    from audio_analyzer import EnergyWindow, SECOND_US, SourceEnergy
+    if "power" not in data:
+        return SourceEnergy(unavailable_reason=data["reason"])
+    power = array("d", b64decode(data["power"]))
+    return SourceEnergy(tuple(EnergyWindow(start, min(start + SECOND_US, data["end_us"]), value)
+                              for index, value in enumerate(power) for start in [data["start_us"] + index * SECOND_US]))
 
 
 def caption_segments(transcript):
@@ -194,7 +224,8 @@ def selection_identity(plan, source, analysis, dialogue, options, ranking_settin
 def measure_clip_audio(context, path, transcript, dialogue):
     from audio_analyzer import DialogueAudioEvidence, measure_source_energy
 
-    energy = measure_source_energy(path, context.repository.store)
+    saved = context.result("transcription").data.get("loudness")
+    energy = saved_energy(saved) if saved else measure_source_energy(path, context.repository.store)
     return DialogueAudioEvidence(energy, transcript, dialogue.coverage)
 
 
@@ -703,6 +734,10 @@ def _execute(context):
         if "clip_background" in plan.versions:
             # A reused source keeps the details saved when it was downloaded.
             video = assets.video_details or context.repository.video_background(source.id)
+            if prior_id := parameters.get("retained_selection_job_id"):
+                video = context.queue.results(prior_id)["import"].data.get("video")  # What the accepted choice was made with.
+            elif not video and parameters.get("url") and source.provenance.source_identity == parameters["url"]:
+                video = assets.fetch_details(parameters["url"])  # An upload for this link, or downloaded before Clipr kept them.
             if video:
                 data["video"] = video
             data.update(clip_web_notes(context, video))
@@ -922,10 +957,10 @@ def creation_status(queue, job):
     terminal = job.state in {"completed", "partial", "failed", "cancelled"}
     last_error = current.attempts[-1].error if current.attempts else None
     limit_wait = (("reset" if last_error.retry_after_us else "check")
-                  if current.state == "waiting_retry" and last_error and last_error.code == USAGE_LIMIT else None)
+                  if current.state == "waiting_retry" and last_error and last_error.code in LIMITS else None)
     state = {"queued": "pending", "running": "processing", "completed": "done", "partial": "partial", "failed": "error", "cancelled": "cancelled"}[job.state]
     detail = job.errors[0].model_dump(mode="json") if job.errors else None
-    if detail and detail["code"] == USAGE_LIMIT:
+    if detail and detail["code"] in LIMITS:
         detail["message"] += " Press Retry after it has reset. Everything done so far is saved."
     summary = (style_summary(plan, results.get("selection"), terminal, detail)
                if plan and plan.versions.get("clip_selector") == STYLE_SELECTOR_VERSION else None)
@@ -976,6 +1011,9 @@ def creation_status(queue, job):
             message += " Phrase captions are used because precise word timing was unavailable."
     elif detail:
         message = detail["message"]
+    elif limit_wait and last_error.code != USAGE_LIMIT:
+        message = last_error.message + (" Clipr continues by itself." if limit_wait == "reset" else
+                                        " Groq did not say when it resets, so Clipr asks again every 30 minutes.")
     elif limit_wait:
         message = ("Your ChatGPT limit is used up. Clipr continues by itself when it resets. Everything done so far is saved."
                    if limit_wait == "reset" else
@@ -1020,7 +1058,7 @@ def creation_status(queue, job):
         "can_retry": can_retry and not retry_expired,
         **({"retry_expired": True} if retry_expired else {}),
         **({"progress_detail": progressed} if progressed else {}),
-        **({"chatgpt_wait": limit_wait} if limit_wait else {}),
+        **({("chatgpt_wait" if last_error.code == USAGE_LIMIT else "groq_wait"): limit_wait} if limit_wait else {}),
         "cancel_requested_at": job.cancel_requested_at.isoformat() if job.cancel_requested_at else None,
         "download_url": data.get("download_url", ""), "script": data.get("script", ""),
         "error": detail["message"] if detail else "", "error_detail": detail, "failures": data.get("failures", []),

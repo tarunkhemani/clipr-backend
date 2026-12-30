@@ -445,6 +445,8 @@ def test_style_sparse_retry_preserves_rank_media_and_saved_edit(repo, enabled, m
     assert abs(edited_download["duration_us"] - 4_400_000) < 90_000
 
     initial_calls = len(calls)
+    # Details that turn up later must not make the accepted choice look like another one.
+    monkeypatch.setattr(Repository, "video_background", lambda *_: {"title": "Found later"})
     if retry_mode == "same-job":
         response = client.post(f"/retry/{job.id}", json={"expected_attempt_id": status["retry_attempt_id"]})
         retry_id = job.id

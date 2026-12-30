@@ -243,7 +243,7 @@ def loud_source(tmp_path_factory):
 
 class MissingProvider:
     """Misses 8-20 s on the first reading. A request that starts nearer to it hears those words."""
-    provider, model, version, limits = "offline", "missing-fixture", "v1", SpeechLimits(retry_pause_seconds=0)
+    provider, model, version, limits = "offline", "missing-fixture", "v1", SpeechLimits()
 
     def __init__(self, busy=False):
         self.busy, self.calls = busy, []
@@ -282,7 +282,7 @@ def test_retries_leave_the_request_budget_to_clip_review(repo, loud_source, monk
     from types import SimpleNamespace
     from app.storage import speech_service
 
-    left = SimpleNamespace(service=SimpleNamespace(remaining_provider_requests=lambda _: 59), record=SimpleNamespace(id="job"))
+    left = SimpleNamespace(service=SimpleNamespace(remaining_provider_requests=lambda _: 59), record=SimpleNamespace(id="job"), job_id="job")
     monkeypatch.setattr(speech_service, "current_execution", lambda: left)
     source, provider = imported(repo, loud_source), MissingProvider()
     assert SpeechService(repo, provider).create(source.id).outcome == "speech"

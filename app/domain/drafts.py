@@ -91,8 +91,9 @@ class ProjectCreationRequest(Versioned):
     client_id: ClientId = "local"
     idempotency_key: str = Field(min_length=1, max_length=128)
     source_job_id: Id | None = Field(default=None, exclude_if=unset)
-    selection_mode: Literal["new_style"] | None = Field(default=None, exclude_if=unset,
-        description="Run fresh clip selection with the retained source and analysis from source_job_id.")
+    selection_mode: Literal["new_style", "transcribe_again"] | None = Field(default=None, exclude_if=unset,
+        description="Run fresh clip selection with the retained source and analysis from source_job_id, "
+                    "or with the retained source and a new transcript.")
     replacement_asset_id: Id | None = Field(default=None, exclude_if=unset)
     file_mode: Literal["automatic"] | None = Field(default=None, exclude_if=unset,
         description="Find clips automatically in the uploaded video attached to this clip draft.")

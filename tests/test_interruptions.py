@@ -68,6 +68,24 @@ def test_a_job_waits_for_the_limit_without_using_its_time_or_its_tries(repo):
         clock.advance(40)
 
 
+def groq_limit(message="Groq's limit for transcription is used up. 7 of 13 parts are done and saved."):
+    return ProviderError("transcription_limit", message, stage="transcription", status=429, retryable=True, retry_after_us=864_000_000)
+
+
+def test_a_job_also_waits_for_groq(repo):
+    error = groq_limit()
+    clock, queue, job, waiting, _ = failing(repo, error)
+    status = creation_status(queue, waiting)
+    assert status["groq_wait"] == "reset" and "chatgpt_wait" not in status and status["message"] == str(error) + " Clipr continues by itself."
+    clock.advance(864)
+    assert queue.claim(new_id()).job.id == job.id
+
+
+def test_waiting_for_groq_can_be_switched_off(repo):
+    _, queue, _, stopped, _ = failing(repo, groq_limit(), chatgpt_wait_hours=0)
+    assert stopped.state == "failed" and creation_status(queue, stopped)["can_retry"]
+
+
 def test_a_limit_without_a_time_is_asked_again_until_the_longest_wait(repo):
     clock, queue, job, waiting, _ = failing(repo, limit())
     assert creation_status(queue, waiting)["chatgpt_wait"] == "check"

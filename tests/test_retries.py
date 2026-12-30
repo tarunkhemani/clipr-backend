@@ -376,7 +376,8 @@ def test_worker_chunk_retry_reuses_successful_immutable_windows(repo, monkeypatc
     path = repo.store.root / "uploads" / "owned-input.wav"
     with wave.open(str(path), "wb") as stream:
         stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        stream.writeframes(b"\0\0" * 96000)
+        # Each part sounds different, or the saved reply for one would answer for another.
+        stream.writeframes(b"".join((i // 100).to_bytes(2, "little") for i in range(96000)))
     source = AssetService(repo).import_source_path(path)
     provider = ChunkProvider(fail=[2_250_000])
     import app.storage.speech_service as service
@@ -387,14 +388,14 @@ def test_worker_chunk_retry_reuses_successful_immutable_windows(repo, monkeypatc
     waiting = repo.get_job(job.id)
     assert waiting.state == "queued" and waiting.stages[0].state == "waiting_retry"
     failed_ids = list(waiting.transcription_ids)
-    assert [call.source_start_us for call in provider.calls] == [0, 2_250_000, 4_500_000]
+    assert sorted(call.source_start_us for call in provider.calls) == [0, 2_250_000, 4_500_000]  # Two at a time.
     provider.fail.clear()
     clock = Clock()
     clock.now = waiting.stages[0].retry_at
     worker.queue.clock = worker.queue.resources.clock = clock
     assert worker.run_once()
     completed = repo.get_job(job.id)
-    assert completed.state == "completed" and [call.source_start_us for call in provider.calls] == [0, 2_250_000, 4_500_000, 2_250_000]
+    assert completed.state == "completed" and [call.source_start_us for call in provider.calls[3:]] == [2_250_000]
     assert all(record_id in completed.transcription_ids for record_id in failed_ids)
     assert AssetService(repo).resolve(source.id)[1].read_bytes() == path.read_bytes()
 
