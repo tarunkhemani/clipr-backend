@@ -112,7 +112,7 @@ def original(folder, index, count):
 def scripted_response(kind, request):
     if kind == "discovery":
         return [dict(setup=n, anchor=n, payoff=n, quote=text, reason="A complete short story.", needs_media=False)
-                for n, _, text in request["lines"]]
+                for n, *_, text in request["lines"]]
     cuts = request["cuts"]
     if kind == "viewer":
         return [dict(cut_id=c["cut_id"], takeaway=c["text"], opening_promise=None, payoff_quote=c["text"],
@@ -206,7 +206,7 @@ def generate(repo, client, clock, monkeypatch, folder, index=0, outage=False):
         assert "The connection to AgentRouter failed." in job.errors[0].message
         return job
     assert job.state == "completed", (calls, job.errors)
-    assert calls == ["discovery", "viewer", "fidelity", "look", "rank"]
+    assert calls == ["discovery", "look", "rank", "viewer", "fidelity"]
     assert [stage.name for stage in job.stages if stage.state == "completed"] == [
         "import", "transcription", "selection", "render"]
     status = creation_status(worker.queue, job)
@@ -503,7 +503,7 @@ def test_intake_runs_next_link_with_publisher_stopped(repo, offline, tmp_path, m
             assert worker.run_once()
             a_id = intake.get("owner", a.sequence).job_id
             first = finish(worker, a_id)
-        assert calls == ["discovery", "viewer", "fidelity", "look", "rank"]
+        assert calls == ["discovery", "look", "rank", "viewer", "fidelity"]
         assert first.state == "completed" and len(first.artifact_ids) >= 2
         assert len(rows(repo, t.publishing_batches)) == 1
         _, b_row, c_row = rows(repo, t.publishing_intake, t.publishing_intake.c.sequence)
@@ -519,7 +519,7 @@ def test_intake_runs_next_link_with_publisher_stopped(repo, offline, tmp_path, m
             b = restarted.intake.get("owner", b_row.sequence)
             assert b.state == "promoted" and restarted.worker_id != worker.worker_id
             second = finish(restarted, b.job_id)
-        assert calls == ["discovery", "viewer", "fidelity", "look", "rank"]
+        assert calls == ["discovery", "look", "rank", "viewer", "fidelity"]
         assert second.state == "completed"
         first_finished = first.stages[-1].attempts[-1].finished_at
         second_started = second.stages[0].attempts[0].started_at
