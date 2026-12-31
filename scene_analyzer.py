@@ -74,47 +74,6 @@ Respond ONLY with valid JSON array. No markdown.
   }}
 ]
 """
-# SCENE_PROMPT = """You are a professional video director and editor.
-
-# A creator has written this script for a short video. Your job is to break it into visual scenes and describe exactly what footage should be shown for each part.
-
-# SCRIPT:
-# {script}
-
-# TOTAL ESTIMATED DURATION: {duration:.1f} seconds
-
-# Break this script into 4-8 visual scenes. For each scene:
-# 1. Identify the exact text being spoken
-# 2. Describe what the viewer should SEE (be specific and cinematic — not generic)
-# 3. Write 3 different search queries for finding stock footage (specific to abstract)
-# 4. Estimate duration in seconds
-
-# VISUAL DESCRIPTION RULES:
-# - Be specific: NOT "business meeting" → YES "two people shaking hands in modern office, confident expressions"
-# - NOT "nature" → YES "aerial view of dense green forest with morning mist"
-# - NOT "money" → YES "stack of hundred dollar bills, close up shot, dramatic lighting"
-# - Think like a film director — what exact shot would you use?
-# - Match the EMOTION of the script at that moment
-
-# SEARCH QUERY RULES:
-# - Query 1: Most specific (describes exact scene)
-# - Query 2: Medium specific (describes general category)
-# - Query 3: Abstract/mood based (emotion or atmosphere)
-
-# Respond ONLY with valid JSON array. No markdown. No explanation.
-
-# Format:
-# [
-#   {{
-#     "scene_id": 1,
-#     "text": "exact words being spoken in this scene",
-#     "visual_description": "specific cinematic description of what to show",
-#     "search_queries": ["specific query", "medium query", "mood query"],
-#     "duration": 5.5,
-#     "mood": "dramatic|uplifting|tense|calm|exciting|mysterious"
-#   }}
-# ]
-# """
 
 
 def analyze_script_into_scenes(script: str, total_duration: float) -> list:
