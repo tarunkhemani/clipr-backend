@@ -117,14 +117,15 @@ def generate_script(template: str, topic: str) -> str:
 
 
 def clean_script(script):
-    # The existing formatting policy is retained; spoken-text review is P11.
-    script = re.sub(r'\*\*.*?\*\*', '', script)        # Remove **bold**
-    script = re.sub(r'\*.*?\*', '', script)             # Remove *italic*
-    script = re.sub(r'#.*?\n', '', script)              # Remove # headers
+    """Remove formatting and stage directions from a script, and no spoken words."""
+    script = re.sub(r'^[ \t]*#{1,6}[ \t].*$', '', script, flags=re.MULTILINE)  # headings
+    script = re.sub(r'^[ \t]*(?:#[^\W\d]\w*[ \t]*)+$', '', script, flags=re.MULTILINE)  # lines of hashtags
+    script = re.sub(r'(?<!\w)#(?=[^\W\d])', '', script)
+    script = re.sub(r'^[ \t]*[*\-•][ \t]+', '', script, flags=re.MULTILINE)  # list signs
+    # Only marks in pairs around words go. "f***" and "5 * 3" stay as they are.
+    script = re.sub(r'(?<![\w*])(\*{1,3})(?=[^\s*])(.+?)(?<=[^\s*])\1(?![\w*])', r'\2', script)
     script = re.sub(r'\[.*?\]', '', script)             # Remove [stage directions]
     script = re.sub(r'\(.*?\)', '', script)             # Remove (parenthetical)
     script = re.sub(r'Narration:|Script:|Voiceover:', '', script, flags=re.IGNORECASE)
     script = re.sub(r'\n{3,}', '\n\n', script)         # Max 2 newlines
-    script = script.strip()
-
-    return script
+    return script.strip()

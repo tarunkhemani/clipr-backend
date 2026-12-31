@@ -1,5 +1,21 @@
 """Local worker launcher: python backend/worker.py from root or backend."""
 import argparse
+import signal
+import threading
+
+
+def stop_cleanly(worker):
+    """Let a restart or Ctrl+C give the running step back. A second signal ends the program at once."""
+    signals = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGBREAK") if hasattr(signal, name)]
+
+    def stop(number, frame):
+        for name in signals:
+            signal.signal(name, signal.SIG_DFL if name != signal.SIGINT else signal.default_int_handler)
+        # In its own thread, because the interrupted code can hold the lock of the event that is set here.
+        threading.Thread(target=worker.request_stop, name="clipr-stop", daemon=True).start()
+
+    for name in signals:
+        signal.signal(name, stop)
 
 
 def main():
@@ -29,7 +45,9 @@ def main():
                 worker.run_once()
                 worker.queue.forget_worker(worker.worker_id)
             else:
+                stop_cleanly(worker)
                 worker.run()
+                log_event("worker_stopped", worker_id=worker.worker_id)
         except KeyboardInterrupt:
             log_event("worker_stopped", worker_id=worker.worker_id)
     finally:

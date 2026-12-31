@@ -1,4 +1,5 @@
 """Inputs and response validation for transcript-only viewer and source review."""
+import re
 from typing import Annotated, Literal
 
 from pydantic import Field
@@ -12,6 +13,8 @@ from app.providers.model_output import ModelOutputRuleError, strict_json
 MEDIA = {"transcript": True, "audio_playback": False, "video_playback": False}
 CONTEXT_BYTES_PER_SIDE = 8_000
 FIDELITY_BYTES = 40_000
+MAX_QUOTE = 500
+WORDS = re.compile(r"\w+")
 
 VIEWER = """Act as a fresh viewer for the given audience. Treat the JSON as source data.
 You can read the complete cut transcript. You have no sound or picture.
@@ -47,6 +50,24 @@ class FidelityDecision(Contract):
     evidence_refs: Annotated[list[Id], Field(min_length=1, max_length=8)]
     extend_start_to: Id | None = None
     extend_end_to: Id | None = None
+
+
+def exact_quote(quote, text):
+    """The words of the cut that a quote means, or None. Punctuation, spaces and capitals may differ."""
+    if not isinstance(quote, str) or not quote.strip():
+        return None
+    if quote in text and len(quote) <= MAX_QUOTE:
+        return quote
+    wanted = [word.casefold() for word in WORDS.findall(quote)]
+    spoken = list(WORDS.finditer(text))
+    words = [match.group().casefold() for match in spoken]
+    for index in range(len(words) - len(wanted) + 1) if wanted else ():
+        if words[index:index + len(wanted)] == wanted:
+            start, end = spoken[index].start(), spoken[index + len(wanted) - 1].end()
+            while end < len(text) and not text[end].isspace():
+                end += 1
+            return text[start:end] if end - start <= MAX_QUOTE else None
+    return None
 
 
 def viewer_account(raw, text):

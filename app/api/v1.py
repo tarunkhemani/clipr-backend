@@ -41,6 +41,7 @@ from app.storage.clip_review_service import ClipReviewService
 from app.storage.clip_output_service import ClipOutputService
 from app.storage.preview_service import PreviewService
 from app.storage.job_service import JobService
+from app.storage.project_summaries import ProjectSummary, project_summaries
 from app.worker.queue import JobQueue
 from app.storage.resource_service import ResourceService
 from app.storage.retention_service import RetentionService
@@ -77,6 +78,7 @@ class VersionedCapabilities(Versioned):
     publishing_simulation: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     instagram_queue: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     instagram_public_posting: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
+    post_finished_clips: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     projects: bool
     project_drafts: bool = False
     style_clips: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
@@ -143,6 +145,7 @@ def capabilities(request: Request):
         style_clips=ready and settings.style_clips_enabled,
         publishing_simulation=ready and getattr(request.app.state, "publishing_simulation", False),
         instagram_queue=instagram_queue, instagram_public_posting=instagram_queue and settings.instagram_public_posting,
+        post_finished_clips=instagram_queue and settings.post_finished_clips and request.app.state.repository.database.clip_posts_ready,
         durable_jobs=ready, idempotent_submissions=ready, usage_reporting=ready, execution_limits=ready, export_render=ready, worker_running=worker["running"], job_cancellation=ready, job_retry=ready,
         worker_retention=ready and settings.retention_enabled, file_expiry=ready, download_protection=ready,
         max_import_bytes=settings.import_max_bytes, max_youtube_bytes=settings.youtube_max_bytes,
@@ -164,6 +167,18 @@ def create_project(body: ProjectCreate, repo: Repo, request: Request):
 @router.get("/projects", response_model=list[Project], tags=["projects"])
 def list_projects(repo: Repo, include_archived: bool = False, limit: Limit = 100, offset: Offset = 0):
     return repo.list_projects(include_archived=include_archived, limit=limit, offset=offset)
+
+
+@router.get("/project-summaries", response_model=list[ProjectSummary], tags=["projects"],
+            description="Projects for the list: shown under the title of their video when nobody named them, with the state of the newest job.")
+def list_project_summaries(repo: Repo, archived: bool = False, limit: Limit = 100, offset: Offset = 0):
+    return project_summaries(repo, archived=archived, limit=limit, offset=offset)
+
+
+@router.get("/project-summaries/{project_id}", response_model=ProjectSummary, tags=["projects"])
+def get_project_summary(project_id: Id, repo: Repo):
+    repo.get_project(project_id)
+    return project_summaries(repo, project_id=project_id)[0]
 
 
 @router.get("/projects/{project_id}", response_model=Project, tags=["projects"])
@@ -547,7 +562,10 @@ def export_captions(export_id: Id, format: CaptionSidecarFormat, repo: Repo):
 def install_errors(application):
     @application.exception_handler(MediaError)
     async def media_error(request, error):
+        from app.core.failures import chain, record_failure
         from app.core.observability import log_event
+        if getattr(error, "status", 422) >= 500 or any(getattr(item, "diagnostics", "") for item in chain(error)):
+            record_failure(error, stage=error.stage)
         log_event("api_operation_failed", trace_id=error.trace_id, stage=error.stage, code=error.code, outcome="failed")
         body = ErrorResponse(error=error.public(), current_revision=getattr(error, "current_revision", None))
         return JSONResponse(status_code=getattr(error, "status", 422), content=body.model_dump(mode="json"))
@@ -556,7 +574,9 @@ def install_errors(application):
     @application.exception_handler(OSError)
     async def storage_failure(request, error):
         detail = MediaError("storage_unavailable", "Local storage could not complete this operation. Check diagnostics before retrying.", stage="storage", retryable=True)
+        from app.core.failures import record_failure
         from app.core.observability import log_event
+        record_failure(error, stage=detail.stage, trace_id=detail.trace_id)
         log_event("api_storage_failed", trace_id=detail.trace_id, stage=detail.stage, code=detail.code,
                   cause=type(error).__name__, outcome="failed")
         return JSONResponse(status_code=503, content=ErrorResponse(error=detail.public()).model_dump(mode="json"))

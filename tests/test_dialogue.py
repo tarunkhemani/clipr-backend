@@ -279,6 +279,7 @@ def test_saved_dialogue_and_compatibility_worker_cuts_share_resolved_occurrences
         def missing_measurements(*args, **kwargs):
             raise MediaError("process_failed", "The audio measurement could not be decoded.")
         monkeypatch.setattr(audio_analyzer, "run_process", missing_measurements)
+        monkeypatch.setattr("app.media.speech_audio.SourceSound.energy", lambda self: None)  # Nor from the transcription.
 
     original = tmp_path / "dialogue.mp4"
     volume = [] if audio_mode == "captured-v1" else ["-af", "volume='if(between(t,2,36),0.02,1)':eval=frame"]
@@ -316,7 +317,7 @@ def test_saved_dialogue_and_compatibility_worker_cuts_share_resolved_occurrences
         duration = round((end_time - start_time) * 1_000_000)
         kwargs.setdefault("framing", "fit")
         return extract(video_path, start_time, end_time, output_path,
-                       spec=ExportSpec(width=270, height=480, duration_us=duration), **kwargs)
+                       **{**kwargs, "spec": ExportSpec(width=270, height=480, duration_us=duration)})
 
     monkeypatch.setattr(clipper, "extract_clip", small_render)
     monkeypatch.setattr(main, "settings", get_settings())

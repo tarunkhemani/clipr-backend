@@ -2,8 +2,10 @@
 
 `word_timing` repairs the few bad entries of a word track whose other entries are good.
 """
+from bisect import bisect_right
 from decimal import Decimal, ROUND_HALF_UP
 import json
+import math
 from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -14,7 +16,7 @@ from app.domain.timeline import Interval, Transcript, Word
 from app.media.errors import MediaError
 from app.providers.word_timing import repair_words
 
-NORMALIZER_VERSION = "speech-normalizer-v11"
+NORMALIZER_VERSION = "speech-normalizer-v12"  # v12 keeps how sure the provider was of each word.
 
 # Whisper reports English language names, whereas the shared contract uses codes.
 LANGUAGES = dict(pair.split(":") for pair in (
@@ -52,6 +54,7 @@ class ProviderWord(TimedText):
 class ProviderSegment(TimedText):
     end: float = Field(ge=0)
     text: str = Field(max_length=100_000)
+    avg_logprob: float | None = None
 
 
 class VerboseTranscript(ProviderModel):
@@ -59,6 +62,24 @@ class VerboseTranscript(ProviderModel):
     language: str | None = Field(default=None, max_length=100)
     words: list[ProviderWord] | None = Field(default=None, max_length=100_000)
     segments: list[ProviderSegment] | None = Field(default=None, max_length=100_000)
+
+
+def surety(words, segments):
+    """How sure the provider was of the passage each word belongs to, from 0 to 1.
+
+    Whisper scores about 30 seconds at a time, so all words of such a passage share one value.
+    """
+    spans = sorted((s.start, s.end, math.exp(min(0, s.avg_logprob))) for s in segments if s.avg_logprob is not None and s.end >= s.start)
+    if not spans:
+        return words
+    starts, output = [span[0] for span in spans], []
+    for word in words:
+        middle, own = (word.start + word.end) / 2, word.confidence if word.confidence is not None else word.probability
+        at = bisect_right(starts, middle) - 1
+        near = [span for span in spans[max(0, at):at + 2] if span[0] - 1 <= middle <= span[1] + 1]
+        best = min(near, key=lambda span: max(span[0] - middle, middle - span[1], 0), default=None)
+        output.append(word if own is not None or best is None else word.model_copy(update={"confidence": round(best[2], 3)}))
+    return output
 
 
 class ValidLanguage(BaseModel):
@@ -141,7 +162,7 @@ def normalize_response(body: bytes, *, analysis_id: Id, source_asset_id: Id, raw
             return result
         payload = json.loads(body, parse_constant=reject_constant, object_pairs_hook=unique_keys)
         result = VerboseTranscript.model_validate(payload)
-        words, segments, warnings = result.words or [], [], []
+        words, segments, warnings = surety(result.words or [], result.segments or []), [], []
         for segment in result.segments or []:
             if segment.text.strip():
                 segments.append(segment)

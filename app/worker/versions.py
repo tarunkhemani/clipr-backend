@@ -1,13 +1,13 @@
 """Capture output-affecting implementations when a real workflow is submitted."""
 from app.core.settings import get_settings
 from app.domain.clip_evidence import ADAPTER_VERSIONS, CLIP_EVIDENCE_VERSION, SUPPLIED_EVIDENCE_VERSION
-from app.domain.clip_scan import CLIP_SCAN_VERSION
+from app.domain.clip_scan import CLIP_SCAN_VERSION, TIMED_SCAN_VERSION
 from app.domain.dialogue import (
     BOUNDARY_VERSION, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPT_VERSION, PROMPT_VERSION, SELECTOR_VERSION,
     TRANSCRIPT_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION,
 )
 from app.domain.dialogue_discovery import (
-    RANK_PROMPT_VERSION, RANK_VERSION, REVIEW_PROMPT_VERSION, REVIEW_VERSION, SCAN_PROMPT_VERSION, SCAN_VERSION,
+    LENGTHENED_CUT_VERSION, RANK_PROMPT_VERSION, RANK_VERSION, REVIEW_PROMPT_VERSION, REVIEW_VERSION, SCAN_PROMPT_VERSION, SCAN_VERSION,
     STYLE_CUT_VERSION,
 )
 from app.domain.video_background import BACKGROUND_VERSION
@@ -19,6 +19,7 @@ from app.media.shot_framing import (
 )
 from app.media.subject_tracking import FACE_REGIONS_VERSION, SHOT_REGIONS_VERSION, TRACKER_VERSION
 from app.media.export import EXPORT_VERSION
+from app.media.loudness import LOUDNESS_VERSION
 from app.media.versions import CAPTION_LOOK_VERSION, render_fingerprints
 from app.storage.scene_asset_service import SCENE_ASSET_VERSION, IMAGE_REQUEST_VERSION, STOCK_REQUEST_VERSION
 from app.providers.narration_alignment import ALIGNMENT_VERSION
@@ -28,20 +29,28 @@ STYLE_SELECTOR_VERSION = "dialogue-style-v1"
 STYLE_PROMPT_VERSION = "dialogue-style-prompts-v1"
 STYLE_PASSAGE_PROMPT_VERSION = "dialogue-style-prompts-v2"
 STYLE_RESPONSE_VERSION = "dialogue-style-responses-v1"
-STYLE_REVIEW_VERSION = "dialogue-style-review-v1"
+STYLE_REVIEW_VERSION = "dialogue-style-review-v1"  # Checks up to 12 cuts, taken in turns from each part, and then ranks them.
+COMPARED_REVIEW_VERSION = "dialogue-style-review-v2"  # Compares every cut, ranks the best and checks the winners.
 COVERED_PHRASES_VERSION = "covered-phrases-v1"
 FAN_VIEWER_VERSION = "fan-viewer-v1"
 WEB_NOTES_VERSION = "web-notes-v1"
+DOUBTFUL_LINES_VERSION = "doubtful-lines-v1"  # The finder is told which lines the transcription was unsure of.
 MOMENT_LOOK_VERSION = "moment-look-v1"
+REACTION_LOOK_VERSION = "moment-look-v2"  # Nine stills, chosen where the picture changes.
 EARLIER_SHOT_CROP_VERSION = "shot-crop-v1"  # One crop for each shot, and photos count as people.
-SHOT_CROP_VERSION = "shot-crop-v2"
+TWO_SIDES_CROP_VERSION = "shot-crop-v2"  # Misses cuts in dark scenes.
+DARK_CUTS_CROP_VERSION = "shot-crop-v3"  # Somebody who sits still can count as a photo.
+SHOT_CROP_VERSION = "shot-crop-v4"
+OWN_SUBTITLES_VERSION = "trim-own-subtitles-v1"
+CAPTIONS_BESIDE_FACES_VERSION = "captions-beside-faces-v1"
+CLIP_ENCODING_VERSION = "veryfast-crf16-v1"
 STYLE_DISCOVERY_VERSION_FIELDS = (
     "dialogue_boundaries", "clip_selector", "clip_scan", "clip_prompt", "clip_response", "clip_phrase_review",
 )
 
 
 def style_discovery_versions(versions):
-    fields = STYLE_DISCOVERY_VERSION_FIELDS + tuple(key for key in ("clip_passages", "clip_viewer") if key in versions)
+    fields = STYLE_DISCOVERY_VERSION_FIELDS + tuple(key for key in ("clip_passages", "clip_viewer", "clip_doubtful") if key in versions)
     return {key: versions[key] for key in fields}
 
 
@@ -55,14 +64,26 @@ def planned_shot_crop(plan):
     return plan.versions.get("clip_shot_crop") if plan else None
 
 
+def planned_selection(plan):
+    """How a job chooses its moments. Earlier jobs named neither and keep the earlier way."""
+    return {"compare_all": plan.versions.get("clip_style_review") == COMPARED_REVIEW_VERSION,
+            "line_times": plan.versions.get("clip_scan") == TIMED_SCAN_VERSION}
+
+
+def planned_clip_output(plan):
+    """How a job's clips are compressed and levelled. Earlier jobs named neither and keep the earlier way."""
+    return {"fast_encode": "clip_encoding" in plan.versions, "even_loudness": "clip_loudness" in plan.versions,
+            "trim_subtitles": "clip_own_subtitles" in plan.versions, "beside_faces": "clip_caption_faces" in plan.versions}
+
+
 def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_evidence=True, source_scan=None,
                       whole_transcript=None, style_clips=None, style_scan=True, style_cuts=True, style_review=True,
                       clip_evidence_adapters=None,
                       independent_review=True, audience_ranking=True, shot_analysis=None, shot_composition=None,
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True, big_captions=True,
-                      shot_crop=None,
-                      background=True, fan_viewer=True, web_notes=None, moment_look=None,
+                      shot_crop=None, fast_encode=None, even_loudness=None, trim_subtitles=None, beside_faces=None,
+                      background=True, fan_viewer=True, web_notes=None, moment_look=None, compare_all=None, line_times=None, doubtful=None,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
     if style_clips is None:
@@ -90,7 +111,17 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             result["clip_framing"] = "portrait-fill-v1"
             if settings.clip_shot_crop if shot_crop is None else shot_crop:
                 # A submitted job names its own version.
-                result["clip_shot_crop"] = shot_crop if isinstance(shot_crop, str) else SHOT_CROP_VERSION
+                result["clip_shot_crop"] = (shot_crop if isinstance(shot_crop, str)
+                                            else TWO_SIDES_CROP_VERSION if not settings.clip_dark_cuts
+                                            else SHOT_CROP_VERSION if settings.clip_still_people else DARK_CUTS_CROP_VERSION)
+                if settings.clip_trim_subtitles if trim_subtitles is None else trim_subtitles:
+                    result["clip_own_subtitles"] = OWN_SUBTITLES_VERSION
+                if big_captions and (settings.clip_captions_beside_faces if beside_faces is None else beside_faces):
+                    result["clip_caption_faces"] = CAPTIONS_BESIDE_FACES_VERSION
+        if settings.clip_fast_encode if fast_encode is None else fast_encode:
+            result["clip_encoding"] = CLIP_ENCODING_VERSION
+        if settings.clip_even_loudness if even_loudness is None else even_loudness:
+            result["clip_loudness"] = LOUDNESS_VERSION
         if fit_caption_band:
             result["fit_caption_band"] = "fit-caption-band-v1"
         if big_captions:
@@ -110,13 +141,17 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             if style_passages:
                 result["clip_passages"] = PASSAGE_PROMPT_VERSION
             if style_scan:
-                result["clip_scan"] = CLIP_SCAN_VERSION
+                if fan_viewer and (settings.clip_doubtful_lines if doubtful is None else doubtful):
+                    result["clip_doubtful"] = DOUBTFUL_LINES_VERSION
+                line_times = settings.clip_line_times if line_times is None else line_times
+                compare_all = fan_viewer and (settings.clip_compare_all if compare_all is None else compare_all)
+                result["clip_scan"] = TIMED_SCAN_VERSION if line_times else CLIP_SCAN_VERSION
                 if style_cuts:
-                    result["clip_cuts"] = STYLE_CUT_VERSION
+                    result["clip_cuts"] = LENGTHENED_CUT_VERSION if line_times else STYLE_CUT_VERSION
                     if style_review:
-                        result["clip_style_review"] = STYLE_REVIEW_VERSION
+                        result["clip_style_review"] = COMPARED_REVIEW_VERSION if compare_all else STYLE_REVIEW_VERSION
                         if fan_viewer and (cli_route if moment_look is None else moment_look):
-                            result["clip_look"] = MOMENT_LOOK_VERSION
+                            result["clip_look"] = REACTION_LOOK_VERSION if compare_all else MOMENT_LOOK_VERSION
                         adapters = (tuple(adapter for adapter in ADAPTER_VERSIONS if getattr(settings, f"clip_evidence_{adapter}"))
                                     if clip_evidence_adapters is None else clip_evidence_adapters)
                         if adapters:
@@ -137,8 +172,10 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                           clip_prompt=passage_prompt if passage_shortlist else PROMPT_VERSION)
             if passage_shortlist and phrase_review:
                 result["clip_phrase_review"] = COVERED_PHRASES_VERSION
-        default_shot_analysis = ((source_scan and independent_review and audience_ranking)
-                                 or (not source_scan and shot_composition and transcript_framing))
+        # New style jobs find the shots of each clip by themselves. The analysis of the whole video is much
+        # slower and would fail on long ones, so only CLIPR_SHOT_FRAMING_ENABLED still asks for it.
+        default_shot_analysis = ((source_scan and not style_clips and independent_review and audience_ranking)
+                                 or ((style_clips or not source_scan) and shot_composition and transcript_framing))
         capture_shots = default_shot_analysis
         # A captured style plan restores its shot decision independently of selector flags.
         if shot_analysis is not None:

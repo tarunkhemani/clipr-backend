@@ -39,13 +39,13 @@ class ImportLimits:
         if self.max_duration_seconds and duration_us > self.max_duration_seconds * 1_000_000:
             raise StoreError("import_too_long", f"Import exceeds the {self.max_duration_seconds}-second duration limit.", 413)
 
-    def check_disk(self, directory, incoming=0):
+    def check_disk(self, directory, incoming=0, *, force=True):
         if shutil.disk_usage(directory).free < self.disk_reserve_bytes + incoming:
             raise StoreError("import_disk_full", "Insufficient free space for this import. Free local disk space and retry.", 507)
         from app.storage.resource_service import current_execution
         context = current_execution()
         if context is not None:
-            context.check(additional_bytes=incoming, force=True)
+            context.check(additional_bytes=incoming, force=force)
 
     def remaining(self, started):
         remaining = self.timeout_seconds - (time.monotonic() - started)

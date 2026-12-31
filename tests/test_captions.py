@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from app.core.settings import get_settings, initialize_storage
 from app.domain.captions import ProtectedArea
 from app.domain.timeline import CaptionStyle
-from app.media.ass_captions import burn_captions, export_sidecar, layout_group, render_ass, render_srt
+from app.media.ass_captions import burn_captions, export_sidecar, layout_group, left_out_captions, render_ass, render_srt
 from app.media.captions import seconds_us, track_from_entries
 from app.media.errors import MediaError
 from app.media.probe import probe_media
@@ -104,9 +104,7 @@ def test_protected_space_mixed_script_font_and_missing_glyphs():
     ass = render_ass(mixed, 1080, 1920)
     assert r"\fnNoto Sans Devanagari" in ass and "हिन्दी" in ass and "caption" in ass
     unsupported = track_from_entries([{"text": "龍", "start": 0, "end": 1}], 1_000_000)
-    with pytest.raises(MediaError) as error:
-        render_ass(unsupported, 1080, 1920)
-    assert error.value.code == "caption_glyph_unavailable"
+    assert "Dialogue" not in render_ass(unsupported, 1080, 1920) and left_out_captions(unsupported) == 1
 
 
 def test_automatic_clip_fits_a_long_measured_phrase_without_changing_its_timing():

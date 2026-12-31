@@ -1,8 +1,13 @@
 """Stage adapters reuse the proven P03/P04 services and legacy editorial choices."""
+from array import array
+from base64 import b64decode, b64encode
 from itertools import chain
 import json
 from uuid import UUID, uuid5
 
+from sqlalchemy.exc import OperationalError
+
+from app.core.observability import log_event
 from app.domain.dialogue import (
     DialogueOptions, LEGACY_TRANSCRIPT_PROMPT_VERSION, PASSAGE_PROMPTS, PASSAGE_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION,
     dialogue_boundaries, planned_boundaries,
@@ -13,11 +18,14 @@ from app.domain.preview import PreviewRequest
 from app.domain.records import ErrorDetail, Provenance, Stage
 from app.domain.speech import TranscriptionRequest
 from app.domain.timeline import Interval, ScriptWord
-from app.domain.video_background import spelling_hint, with_note
+from app.domain.video_background import spelling_hint, video_background, with_note
 from app.domain.hashing import digest
 from app.media.errors import MediaError, public_error
 from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION
+from app.media.import_progress import IMPORT_CHECK_FROM, IMPORT_CHECK_SHARE, read_pieces
 from app.media.subject_tracking import SHOT_REGIONS_VERSION
+from app.providers.retry import ProviderError
+from app.storage.admission_service import STORAGE_WAIT, gigabytes
 from app.storage.asset_service import AssetService, inspect_asset
 from app.storage.narration_service import NarrationService
 from app.storage.preview_service import PreviewService
@@ -25,9 +33,9 @@ from app.storage.repository import StoreError
 from app.storage.speech_service import SpeechService
 from app.worker.clip_evidence import captured_adapters, evidence_selection_hash
 from app.worker.contracts import StageOutput
-from app.worker.queue import retry_error
+from app.worker.queue import LIMITS, USAGE_LIMIT, counted_attempts, retry_error
 from app.storage.cache_service import CacheService
-from app.worker.versions import STYLE_SELECTOR_VERSION, planned_caption_look, planned_shot_crop, style_discovery_versions, workflow_versions
+from app.worker.versions import STYLE_SELECTOR_VERSION, planned_caption_look, planned_clip_output, planned_selection, planned_shot_crop, style_discovery_versions, workflow_versions
 
 
 def narration(context):
@@ -77,17 +85,69 @@ def clip_web_notes(context, video):
     return {**({"web_notes": notes} if notes else {}), "web_search": receipt}
 
 
+def chatgpt_ready(context):
+    """Stop before the long steps when the clips cannot be chosen afterwards."""
+    plan, settings = context.claim.plan, context.queue.settings
+    if (plan.parameters.get("text_provider") != "codex" or "selection" not in plan.stages or not settings.check_chatgpt_login
+            or plan.parameters.get("retained_selection_job_id")):
+        return
+    from app.providers.codex_text import MODEL_REFUSED, SIGN_IN, require_login
+    require_login(settings)
+    stage = next(s for s in context.claim.job.stages if s.name == context.claim.stage)
+    searched = context.claim.results["import"].data.get("web_search", {}) if "import" in context.claim.results else {}
+    refused = {"provider_authentication": SIGN_IN, "provider_model_unavailable": MODEL_REFUSED}.get(searched.get("error_code"))
+    if refused and len(stage.attempts) == 1:
+        # The program holds a login that ChatGPT just refused, or a model it does not offer. After Retry the owner has seen to it.
+        code = searched["error_code"]
+        raise ProviderError(code, refused, stage="model", retryable=code == "provider_authentication")
+
+
+def speech_request(parameters):
+    return TranscriptionRequest(language=parameters.get("language", "en"))
+
+
+class EarlyWork:
+    """What a job does with a link while its picture is on its way.
+
+    Groq's replies and the web notes wait where a repeated video finds them too, so a job needs nothing new to survive a restart.
+    """
+    def __init__(self, context):
+        self.context, plan, settings = context, context.claim.plan, context.queue.settings
+        # The download itself takes one of the places for providers.
+        allowed = settings.transcribe_while_downloading and settings.provider_concurrency > 1 and plan.workflow == "clip_extraction"
+        self.listens = bool(allowed and settings.keep_transcripts_days and "transcription" in plan.stages
+                            and not any(plan.parameters.get(name) for name in ("manual_source", "retained_analysis_id", "transcribe_again")))
+        self.looks = bool(allowed and "clip_web_notes" in plan.versions and not plan.parameters.get("retained_selection_job_id"))
+        self.video = self.found = None
+
+    def look(self, details):
+        video = video_background(*(details.get(name) for name in ("title", "channel", "description")))
+        self.video, self.found = video, clip_web_notes(self.context, video)
+
+    def web_notes(self, video):
+        """The result of the early search, also when it found nothing, if it was about these details."""
+        return self.found if self.found is not None and self.video == video else clip_web_notes(self.context, video)
+
+    def listen(self, path, stopped):
+        return SpeechService(self.context.repository).listen_ahead(path, speech_request(self.context.claim.plan.parameters), stopped)
+
+
 def speech(context, asset_id, *, clips=False):
     parameters = context.claim.plan.parameters
     service = SpeechService(context.repository)
     retained = parameters.get("retained_analysis_id") if clips else None
     if retained:
         result = service.resolve(retained)
+        if parameters.get("about") and "retained_selection_job_id" not in parameters and result.source_asset_id == asset_id:
+            # The note may have been written after this transcript.
+            result = service.correct_names(retained, spelling_hint(clip_background(context)))
         if result.source_asset_id != asset_id or result.transcript is None:
             raise MediaError("invalid_clip_transcript", "The retained transcript does not match the saved source.", stage="transcription")
     else:
-        request = TranscriptionRequest(language=parameters.get("language", "en"))
-        result = service.create(asset_id, request, hint=spelling_hint(clip_background(context)) if clips else None)
+        request = speech_request(parameters)
+        result = service.create(asset_id, request, hint=spelling_hint(clip_background(context)) if clips else None,
+                                hindi={"hi-en": True, "en": False}.get(parameters.get("spoken_language")) if clips else None,
+                                again=context.claim.job.id if parameters.get("transcribe_again") else None)
     artifacts = [asset_id]
     for record in [result, *(context.repository.get_speech_analysis(cid) for cid in result.chunk_analysis_ids)]:
         if record.raw_response_asset_id:
@@ -101,8 +161,32 @@ def speech(context, asset_id, *, clips=False):
     if clips and result.outcome in {"no_audio", "no_speech"}:
         error = MediaError(result.outcome, "The source has no audio stream." if result.outcome == "no_audio" else "No speech was found in the source audio.", stage="transcription")
         errors.append(ErrorDetail(**error.public()))
+    loudness = None
+    if prior_id := parameters.get("retained_selection_job_id") if clips else None:
+        # A render retry has the same results as the job it repeats, or its finished clips would be made again.
+        loudness = context.queue.results(prior_id)["transcription"].data.get("loudness")
+    elif clips and "clip_audio" in context.claim.plan.versions and service.energy:
+        loudness = pack_energy(service.energy)
     return StageOutput(artifact_ids=list(dict.fromkeys(artifacts)), transcription_ids=[result.id], errors=errors,
-                       data={"analysis_id": result.id, "source_asset_id": asset_id, "outcome": result.outcome})
+                       data={"analysis_id": result.id, "source_asset_id": asset_id, "outcome": result.outcome,
+                             **({"loudness": loudness} if loudness else {})})
+
+
+def pack_energy(energy):
+    """The loudness of every second, so that choosing moments need not decode the sound again."""
+    if not energy.windows:
+        return {"reason": energy.unavailable_reason}
+    return {"start_us": energy.windows[0].start_us, "end_us": energy.windows[-1].end_us,
+            "power": b64encode(array("d", (w.mean_square for w in energy.windows)).tobytes()).decode()}
+
+
+def saved_energy(data):
+    from audio_analyzer import EnergyWindow, SECOND_US, SourceEnergy
+    if "power" not in data:
+        return SourceEnergy(unavailable_reason=data["reason"])
+    power = array("d", b64decode(data["power"]))
+    return SourceEnergy(tuple(EnergyWindow(start, min(start + SECOND_US, data["end_us"]), value)
+                              for index, value in enumerate(power) for start in [data["start_us"] + index * SECOND_US]))
 
 
 def caption_segments(transcript):
@@ -139,7 +223,7 @@ def selection_identity(plan, source, analysis, dialogue, options, ranking_settin
     selection_versions = {key: value for key, value in plan.versions.items()
                           if key not in {"shot_detection", "subject_tracking", "shot_composition", "shot_regions",
                                          "shot_caption_clearance", "shot_panels", "transcript_framing", "fit_caption_band", "clip_framing",
-                                         "clip_shot_crop", "caption_fallback", "caption_look"}}
+                                         "clip_shot_crop", "clip_encoding", "clip_loudness", "clip_own_subtitles", "clip_caption_faces", "caption_fallback", "caption_look"}}
     if "clip_scan" in plan.versions:
         selection_versions = style_discovery_versions(plan.versions)
     elif selection_versions.get("renderer") == EXPORT_VERSION:
@@ -173,7 +257,8 @@ def selection_identity(plan, source, analysis, dialogue, options, ranking_settin
 def measure_clip_audio(context, path, transcript, dialogue):
     from audio_analyzer import DialogueAudioEvidence, measure_source_energy
 
-    energy = measure_source_energy(path, context.repository.store)
+    saved = context.result("transcription").data.get("loudness")
+    energy = saved_energy(saved) if saved else measure_source_energy(path, context.repository.store)
     return DialogueAudioEvidence(energy, transcript, dialogue.coverage)
 
 
@@ -264,20 +349,22 @@ def select_clips(context, source, path):
             if passage_inputs is not None:
                 data["passage_review"] = {**passage_inputs["review"], "audio": passage_inputs["audio"], "input_hash": passage_input_hash}
             result = discover_style(context, dialogue, source.metadata.duration_us, data, scan_hash=scan_hash, source=source,
-                                    passages=passage_inputs["cues"] if passage_inputs is not None else None)
+                                    passages=passage_inputs["cues"] if passage_inputs is not None else None,
+                                    language=analysis.transcript.language)
             if result.data.get("style_review", {}).get("ranked"):
                 from app.worker.style_delivery import resolve_style_candidates
                 result.data["candidates"] = resolve_style_candidates(result.data, dialogue, options,
                     source.metadata.duration_us, plan.versions)
             stage = next(s for s in context.claim.job.stages if s.name == "selection")
             if ("clip_style_review" in plan.versions and result.errors and not result.data["candidates"]
-                    and (not result.errors[0].retryable or len(stage.attempts) >= context.claim.job.retry_policy.max_attempts)):
+                    and not context.queue.runs_again(context.claim.job, stage, result.errors[0])):
                 from app.worker.style_delivery import PICKED_DRAFTS_VERSION, picked_drafts
                 failure = result.errors[0]
                 drafts = (picked_drafts(result.data, dialogue, options, source.metadata.duration_us, plan.versions)
                           if "style_review" in result.data else [])
                 reason = {
                     "provider_rate_limited": "The model reached its usage limit.",
+                    "provider_usage_limit": "Your ChatGPT limit is used up.",
                     "invalid_model_output": "The model returned an answer Clipr could not use.",
                 }.get(failure.code, failure.message)
                 if drafts:
@@ -347,7 +434,7 @@ def cached_creation(context, kind, item=0, *, job=None):
     return cached
 
 
-def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=None, saved_recipe=None):
+def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=None, saved_recipe=None, shot_people=None):
     context.check()
     assets = AssetService(context.repository)
     job = context.claim.job
@@ -385,15 +472,30 @@ def publish_creation(context, path, kind, item=0, clip_card=None, shot_analysis=
     try:
         return context.queue.register_asset(context.claim, asset, path, alias=(kind, job.id, item),
             cache_hash=creation_cache_hash(context, item), playback_recipe=linked,
-            clip_card=clip_card, shot_analysis=shot_analysis)
+            clip_card=clip_card, shot_analysis=shot_analysis, shot_people=shot_people)
     except BaseException:
         if linked:
             assets.discard_unregistered_asset(*linked)
         raise
 
 
+def counted(context, clips, total):
+    """Pass the clips on and save how many are finished after each one."""
+    for done, clip in enumerate(clips, 1):
+        yield clip
+        if done < total:
+            try:
+                context.report_progress(done / total)
+            except OperationalError as error:
+                # The count is only for the page. A busy database must not cost the clips.
+                log_event("clip_count_not_saved", cause=type(error).__name__)
+
+
 def clip_results(context, processed, *, shot_analysis=None):
     clips, failures, errors = [], [], []
+    # The people in each shot, for choosing one by hand. They are not part of the card, which the page gets again and again.
+    earlier = context.claim.results.get("render")
+    people = dict(earlier.data.get("shot_people", {})) if earlier else {}
     for clip in processed:
         if clip["status"] == "success":
             try:
@@ -405,9 +507,12 @@ def clip_results(context, processed, *, shot_analysis=None):
                     **({"draft_review": clip["draft_review"]} if "draft_review" in clip else {}),
                     **({"needs_media": True} if clip.get("needs_media") is True else {}),
                     **({"seen": clip["seen"]} if "seen" in clip else {}),
+                    **({"captions_left_out": clip["captions_left_out"]} if "captions_left_out" in clip else {}),
                     **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})}
+                if clip.get("shot_people"):
+                    people[str(clip["clip_number"])] = clip["shot_people"]
                 asset = publish_creation(context, clip["output_path"], "clip", clip["clip_number"], card, shot_analysis,
-                                         saved_recipe=clip.get("saved_recipe"))
+                                         saved_recipe=clip.get("saved_recipe"), shot_people=people)
                 clips.append({**card, "asset_id": asset.id})
                 continue
             except Exception as error:
@@ -418,7 +523,8 @@ def clip_results(context, processed, *, shot_analysis=None):
         failures.append({"clip_number": clip.get("clip_number"), "error": detail,
             **({"recommendation": clip["recommendation"]} if "recommendation" in clip else {})})
     clips.sort(key=lambda card: card["clip_number"])
-    return StageOutput(artifact_ids=[card["asset_id"] for card in clips], errors=errors, data={"clips": clips, "failures": failures})
+    return StageOutput(artifact_ids=[card["asset_id"] for card in clips], errors=errors,
+                       data={"clips": clips, "failures": failures, **({"shot_people": people} if people else {})})
 
 
 def recover_rendered_clips(context, candidates, directory):
@@ -480,7 +586,8 @@ def recover_rendered_clips(context, candidates, directory):
                     raise StoreError("asset_changed", "The saved clip changed while it was being recovered.", 409)
             repo.store.publish(attempt, temporary, destination, validate=validate, inputs=(path,))
         restored[number] = {**candidate, "output_path": str(destination), "status": "success",
-                            "duration": card.get("duration", asset.metadata.duration_us / 1_000_000), "saved_recipe": recipe}
+                            "duration": card.get("duration", asset.metadata.duration_us / 1_000_000), "saved_recipe": recipe,
+                            "shot_people": output.get("shot_people", {}).get(str(number))}
     return restored, (output.get("shot_analysis") if restored else None)
 
 
@@ -489,6 +596,9 @@ def execute(context):
     from app.media.versions import REEL_EXPORT, caption_fallback_enabled, reel_export_enabled
     plan = context.claim.plan
     clip_render = context.claim.stage == "render" and plan.workflow == "clip_extraction"
+    if clip_render and "post_clip" in plan.parameters:
+        from app.worker.clip_post import make_copy
+        return make_copy(context)
     reel = reel_export_enabled.set(clip_render and plan.parameters.get("publishing_export") == REEL_EXPORT)
     fonts = caption_fallback_enabled.set("caption_fallback" in context.claim.plan.versions)
     try:
@@ -608,9 +718,10 @@ def _execute(context):
             shot_caption_clearance="shot_caption_clearance" in plan.versions, shot_panels="shot_panels" in plan.versions,
             transcript_framing="transcript_framing" in plan.versions, fit_caption_band="fit_caption_band" in plan.versions,
             fill_frame="clip_framing" in plan.versions, big_captions="caption_look" in plan.versions,
-            shot_crop=planned_shot_crop(plan) or False,
+            shot_crop=planned_shot_crop(plan) or False, **planned_clip_output(plan), **planned_selection(plan),
             background="clip_background" in plan.versions, fan_viewer="clip_viewer" in plan.versions,
-            web_notes="clip_web_notes" in plan.versions, moment_look="clip_look" in plan.versions):
+            web_notes="clip_web_notes" in plan.versions, moment_look="clip_look" in plan.versions,
+            doubtful="clip_doubtful" in plan.versions):
         raise MediaError("worker_configuration_changed", "The processing implementation, renderer binary or caption font changed after submission. Submit again with the intended settings.", stage=stage)
     if "gemini_model" in parameters and context.queue.settings.text_provider != "gemini":
         raise MediaError("worker_configuration_changed", "This job uses Gemini. Submit a new job to use the configured provider.", stage=stage)
@@ -644,6 +755,8 @@ def _execute(context):
         source, _ = assets.resolve(parameters["source_asset_id"])
         return StageOutput(data={"source_asset_id": source.id}, outcome="manual_ready")
     if stage == "import":
+        chatgpt_ready(context)  # Before a long download, not after it.
+        early = EarlyWork(context)
         if parameters.get("source_asset_id"):
             source, _ = assets.resolve(parameters["source_asset_id"])
         else:
@@ -652,6 +765,7 @@ def _execute(context):
             if any(a.state == "stale" for a in attempts):
                 source = assets.interrupted_youtube_source(job.id, parameters["url"])
             if source is None:
+                assets.early = early
                 if parameters.get("publishing_direct_import"):
                     source = assets.import_youtube(parameters["url"], allow_fallback=False)
                 else:
@@ -660,13 +774,18 @@ def _execute(context):
         if "clip_background" in plan.versions:
             # A reused source keeps the details saved when it was downloaded.
             video = assets.video_details or context.repository.video_background(source.id)
+            if prior_id := parameters.get("retained_selection_job_id"):
+                video = context.queue.results(prior_id)["import"].data.get("video")  # What the accepted choice was made with.
+            elif not video and parameters.get("url") and source.provenance.source_identity == parameters["url"]:
+                video = assets.fetch_details(parameters["url"])  # An upload for this link, or downloaded before Clipr kept them.
             if video:
                 data["video"] = video
-            data.update(clip_web_notes(context, video))
+            data.update(early.web_notes(video))
         return StageOutput(artifact_ids=[source.id], data=data)
     if stage == "transcription":
         if parameters.get("manual_source"):
             return speech(context, parameters["source_asset_id"])
+        chatgpt_ready(context)
         return speech(context, context.result("import").data["source_asset_id"], clips=True)
     if stage == "selection":
         source, path = assets.resolve(context.result("import").data["source_asset_id"])
@@ -753,9 +872,10 @@ def _execute(context):
                 fit_caption_band="fit_caption_band" in plan.versions,
                 fill_frame="clip_framing" in plan.versions,
                 caption_look=planned_caption_look(plan), shot_crop=planned_shot_crop(plan),
+                **{name: True for name, planned in planned_clip_output(plan).items() if planned},
                 arcade_loop=parameters.get("arcade_loop"))
             processed = chain(processed, renders)
-        result = clip_results(context, processed, shot_analysis=evidence)
+        result = clip_results(context, counted(context, processed, len(candidates)), shot_analysis=evidence)
         if selection.get("coverage_warning"):
             result.upstream_errors.append(ErrorDetail.model_validate(selection["coverage_warning"]))
         if selection.get("selection_warning"):
@@ -842,7 +962,28 @@ def style_summary(plan, selection, terminal, detail):
         "timing_excluded_us": scan.get("excluded_timing_us"), "timing_gap_count": len(gaps) if data else None,
         "reviewed_cuts": sum("fidelity" in record for record in review.get("reviews", {}).values()),
         "ranked_cuts": len(review.get("ranked", [])), "review_status": status, "reason": reason,
+        **({"compared_cuts": review["compared"]} if review.get("compared") else {}),
         **({"youtube_evidence_notes": notes} if notes else {})}
+
+
+def progress_detail(queue, job, stage, results):
+    """How far the running step is, in the units the user would count."""
+    if stage.state != "running" or job.waiting_for or job.cancel_requested_at:
+        return None
+    if stage.name == "import":
+        if stage.progress >= IMPORT_CHECK_FROM:
+            checked = round(100 * (stage.progress - IMPORT_CHECK_FROM) / IMPORT_CHECK_SHARE)
+            return f"{min(99, checked)}% checked" if checked else None
+        counted_pieces = read_pieces(queue.repository.store.root, stage.attempts[-1].id)
+        if counted_pieces:
+            track, piece, pieces = counted_pieces
+            return f"{'Sound: ' if track == 'sound' else ''}{piece:,} of {pieces:,} pieces"
+        downloaded = round(100 * stage.progress / IMPORT_CHECK_FROM)
+        return f"{downloaded}% downloaded" if downloaded else None
+    if stage.name == "render" and "selection" in results:
+        total = len(results["selection"].data.get("candidates") or [])
+        return f"Clip {min(total, round(stage.progress * total) + 1)} of {total}" if total else None
+    return None
 
 
 def creation_status(queue, job):
@@ -855,8 +996,13 @@ def creation_status(queue, job):
     current = next((s for s in job.stages if s.state in {"running", "pending", "waiting_retry", "failed"}),
                    job.stages[-1] if job.stages else Stage(name="processing", input_hash=job.input_hash))
     terminal = job.state in {"completed", "partial", "failed", "cancelled"}
+    last_error = current.attempts[-1].error if current.attempts else None
+    limit_wait = (("reset" if last_error.retry_after_us else "check")
+                  if current.state == "waiting_retry" and last_error and last_error.code in LIMITS else None)
     state = {"queued": "pending", "running": "processing", "completed": "done", "partial": "partial", "failed": "error", "cancelled": "cancelled"}[job.state]
     detail = job.errors[0].model_dump(mode="json") if job.errors else None
+    if detail and detail["code"] in LIMITS:
+        detail["message"] += " Press Retry after it has reset. Everything done so far is saved."
     summary = (style_summary(plan, results.get("selection"), terminal, detail)
                if plan and plan.versions.get("clip_selector") == STYLE_SELECTOR_VERSION else None)
     speech = results.get("transcription")
@@ -906,6 +1052,14 @@ def creation_status(queue, job):
             message += " Phrase captions are used because precise word timing was unavailable."
     elif detail:
         message = detail["message"]
+    elif limit_wait and last_error.code != USAGE_LIMIT:
+        message = last_error.message + (" Clipr continues by itself." if limit_wait == "reset" else
+                                        " Groq did not say when it resets, so Clipr asks again every 30 minutes.")
+    elif limit_wait:
+        message = ("Your ChatGPT limit is used up. Clipr continues by itself when it resets. Everything done so far is saved."
+                   if limit_wait == "reset" else
+                   "Your ChatGPT limit is used up. ChatGPT did not say when it resets, so Clipr asks again every 30 minutes. "
+                   "Everything done so far is saved.")
     elif current.state == "waiting_retry":
         message = "Waiting before retrying " + current.name.replace("_", " ") + ". Completed earlier work is preserved."
     elif job.state == "queued" and not queue.status()["running"]:
@@ -913,26 +1067,39 @@ def creation_status(queue, job):
     elif current.name == "import" and current.state == "running":
         if plan.parameters.get("source_asset_id"):
             message = "Checking the saved video."
-        elif current.progress >= 0.7:
+        elif current.progress >= IMPORT_CHECK_FROM:
             message = "Download complete. Checking the video and audio."
         else:
             message = "Downloading video from YouTube."
     else:
         message = ("Queued for " if job.state == "queued" else "Processing ") + current.name.replace("_", " ") + "."
+    waiting_for = job.waiting_for
+    if job.state == "queued" and not job.cancel_requested_at and queue.waiting_for_space(job.id):
+        waiting_for, message = "storage", "Waiting for free space. The job starts by itself when there is room."
+        if last_error and last_error.code == STORAGE_WAIT:  # YouTube has named the size.
+            message = message.replace(" The job", f" This video needs about {gigabytes(queue.admission.needed_bytes(job.id))} while it downloads. The job", 1)
+    elif message == f"Queued for {current.name.replace('_', ' ')}." and (ahead := queue.jobs_ahead(job.id)):
+        message = f"In line. {ahead} other job{'s go' if ahead > 1 else ' goes'} first, then this one starts by itself."
     if job.waiting_for and not job.cancel_requested_at:
         state, message = "pending", f"Waiting for {job.waiting_for} capacity. Processing will resume automatically."
+    can_retry = bool(retry_error(job, current) and current.state == "failed" and current.attempts
+        and current.attempts[-1].state == "failed"
+        and counted_attempts(current) < (job.retry_policy.max_attempts if job.retry_policy else queue.settings.provider_retry_attempts))
+    retry_expired = can_retry and queue.retry_expired(job, current)
+    progressed = progress_detail(queue, job, current, results)
     return {"job_id": job.id, "project_id": job.project_id, "revision": job.revision, "status": state,
         "client_id": job.client_id, "idempotency_key": job.idempotency_key,
         "usage_url": f"/api/v1/jobs/{job.id}/usage",
         "progress": 100 if terminal and job.state in {"completed", "partial"} else int(100 * sum(
             1 if s.state == "completed" else s.progress if s.state == "running" else 0 for s in job.stages) / max(1, len(job.stages))),
         "message": message, "stage": current.name, "clips": data.get("clips", []),
-        "waiting_for": job.waiting_for,
+        "waiting_for": waiting_for,
         "retry_at": current.retry_at.isoformat() if current.retry_at else None,
         "retry_attempt_id": current.attempts[-1].id if current.attempts else None,
-        "can_retry": bool(retry_error(job, current) and current.state == "failed" and current.attempts
-            and current.attempts[-1].state == "failed"
-            and len(current.attempts) < (job.retry_policy.max_attempts if job.retry_policy else queue.settings.provider_retry_attempts)),
+        "can_retry": can_retry and not retry_expired,
+        **({"retry_expired": True} if retry_expired else {}),
+        **({"progress_detail": progressed} if progressed else {}),
+        **({("chatgpt_wait" if last_error.code == USAGE_LIMIT else "groq_wait"): limit_wait} if limit_wait else {}),
         "cancel_requested_at": job.cancel_requested_at.isoformat() if job.cancel_requested_at else None,
         "download_url": data.get("download_url", ""), "script": data.get("script", ""),
         "error": detail["message"] if detail else "", "error_detail": detail, "failures": data.get("failures", []),

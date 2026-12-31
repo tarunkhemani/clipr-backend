@@ -316,7 +316,7 @@ def test_youtube_download_can_outlast_provider_timeout(api, media, monkeypatch, 
     get_settings.cache_clear()
     timeouts = []
 
-    def child(args, *, timeout, monitor):
+    def child(args, *, timeout, monitor, resource):
         timeouts.append(timeout)
         # A successful transport must also pass the retry wrapper's post-call check.
         time.sleep(1.1)
@@ -355,7 +355,7 @@ def test_completed_youtube_transfer_leaves_a_full_validation_budget(api, media, 
     monkeypatch.setenv("CLIPR_YOUTUBE_VALIDATION_TIMEOUT_SECONDS", "1200")
     monkeypatch.setenv("CLIPR_JOB_TIMEOUT_SECONDS", "2400")
     get_settings.cache_clear()
-    now = time.monotonic()
+    now = float(int(time.monotonic()))  # Whole seconds, so that 600 - 400 is exactly 200.
     phase_clock = SimpleNamespace(monotonic=lambda: now)
     for module in (youtube, import_limits, asset_service):
         monkeypatch.setattr(module, "time", phase_clock)
@@ -416,7 +416,7 @@ def test_advancing_youtube_download_survives_the_old_transfer_and_job_cutoffs(ap
     source = media / "landscape_audio.mp4"
     full_decode = asset_service.validate_media
 
-    def child(args, *, timeout, monitor):
+    def child(args, *, timeout, monitor, resource):
         nonlocal now
         assert 7100 < timeout <= 7200
         if entry != "legacy":
@@ -435,11 +435,12 @@ def test_advancing_youtube_download_survives_the_old_transfer_and_job_cutoffs(ap
             with path.open("ab") as output:
                 output.write(b"x" * (1024 if index < 10 else 1))
             if entry == "worker" and index == 3:
-                Path(payload["progress_path"]).write_text("50")
+                Path(payload["progress_path"]).write_text('{"percent": 50}')
             monitor()
             if entry == "worker" and index == 3:
                 status = client.get(f"/status/{job.id}").json()
                 assert status["progress"] == 8 and status["message"] == "Downloading video from YouTube."
+                assert status["progress_detail"] == "50% downloaded"
         path = folder / "final.mp4"
         shutil.copyfile(source, path)
         Path(payload["result_path"]).write_text(json.dumps({"filepath": str(path), "metadata": INFO}))
@@ -489,7 +490,7 @@ def test_youtube_watchdog_distinguishes_stalled_media_from_the_hard_cap(environm
     for module in (import_limits, youtube):
         monkeypatch.setattr(module, "time", clock)
 
-    def child(args, *, timeout, monitor):
+    def child(args, *, timeout, monitor, resource):
         nonlocal now
         assert 11 < timeout <= 12
         folder = Path(args[-1]).parent
@@ -1017,7 +1018,8 @@ def test_youtube_import_uses_complete_hls_tracks_when_direct_download_is_forbidd
 
         # Substitute only YouTube's metadata endpoint inside the real supervised child.
         local_extractor = """
-import json, runpy, sys
+import json, runpy, sys, time
+time.sleep = lambda seconds: None
 from yt_dlp import YoutubeDL
 info = json.loads(sys.argv.pop())
 YoutubeDL.extract_info = lambda self, url, download: info
@@ -1035,7 +1037,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     with pytest.raises(ProviderError) as caught:
                         download_into(attempt, URL)
                     code, status, count = {"missing": ("provider_source_unavailable", 404, 1),
-                                           "always_503": ("provider_unavailable", 503, 3),
+                                           "always_503": ("provider_unavailable", 503, 11),
                                            "rate_limited": ("provider_rate_limited", 429, 1)}[fault]
                     assert (caught.value.code, caught.value.status_code, paths.count(target)) == (code, status, count)
                     assert caught.value.retryable == (status != 404)

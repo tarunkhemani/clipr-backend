@@ -18,6 +18,10 @@ REVIEW_PROMPT_VERSION = "dialogue-review-prompts-v1"
 RANK_VERSION = "dialogue-ranked-v1"
 RANK_PROMPT_VERSION = "dialogue-ranking-prompts-v1"
 STYLE_CUT_VERSION = "dialogue-style-cuts-v1"
+LENGTHENED_CUT_VERSION = "dialogue-style-cuts-v2"  # Lines beside a cut that is slightly too short complete it.
+MOST_ADDED_US = 5_000_000
+COMFORTABLE_US = 8_000_000  # Without a wish of the owner, a shorter clip gets the lines beside it, or stays as it is.
+ANY_LENGTH_US = 1_000_000  # The saved minimum when the owner named none.
 REVIEW_VERSIONS = {REVIEW_VERSION, RANK_VERSION}
 SOURCE_SCAN_VERSIONS = {SCAN_VERSION, *REVIEW_VERSIONS}
 CORE_US = 120_000_000
@@ -252,6 +256,40 @@ def _style_edge_rejection(dialogue, options, first, last, duration_us):
     return "above_max_duration"
 
 
+def lengthened_edges(dialogue, options, first, last, duration_us):
+    """Add whole neighbouring lines to a cut that is a few seconds too short, or return None.
+
+    Lines before it come first, because a clip should end on the line that lands. The added stretch,
+    with its pauses, stays short, so a lone remark is not padded with another subject.
+    """
+    units, sections = dialogue.units, dialogue.coverage_sections
+    wanted = min(options.max_duration_us, max(options.min_duration_us,
+                                              COMFORTABLE_US if options.min_duration_us == ANY_LENGTH_US else 0))
+    if sections[first] is None or sections[first] != sections[last]:
+        return None
+
+    def length(start, stop):
+        return units[stop].source.end_us - units[start].source.start_us
+
+    original = length(first, last)
+    # A length that the owner asked for is worth more lines: without them the moment is lost.
+    most = MOST_ADDED_US if options.min_duration_us == ANY_LENGTH_US else max(MOST_ADDED_US, wanted // 2)
+    if not wanted - most <= original < wanted:
+        return None
+    for step in (-1, 1):
+        start, stop = first, last
+        while length(start, stop) < wanted:
+            start, stop = (start - 1, stop) if step < 0 else (start, stop + 1)
+            if not (0 <= start and stop < len(units)) or sections[start] != sections[first] or sections[stop] != sections[first]:
+                break
+        else:
+            start, stop = clear_cut_edges(dialogue, start, stop)
+            if (length(start, stop) - original <= most + 2_000_000
+                    and valid_cut_edges(dialogue, options, start, stop, duration_us)):
+                return start, stop
+    return None
+
+
 def _style_cut_context(dialogue, cut):
     units, sections = dialogue.units, dialogue.coverage_sections
     first, last = cut["first"], cut["last"]
@@ -283,7 +321,7 @@ def revise_style_cut(dialogue, options, duration_us, cut, *, first, last):
 
 
 def build_style_cuts(dialogue: DialogueBoundaries, options: DialogueOptions, duration_us: int,
-                     source_hash: str, proposals: list[dict]):
+                     source_hash: str, proposals: list[dict], *, version: str = STYLE_CUT_VERSION):
     """Resolve S05 occurrences into unreviewed exact cuts and per-proposal receipts."""
     units = dialogue.units
     positions = {unit.occurrence_ids[0]: index for index, unit in enumerate(units)}
@@ -294,7 +332,7 @@ def build_style_cuts(dialogue: DialogueBoundaries, options: DialogueOptions, dur
                               signature_for=_style_signature)
     moments, cuts_by_interval = [], {}
     for group in groups:
-        moment_id = digest({"version": STYLE_CUT_VERSION, "source": source_hash, "anchor": group[0].anchor})[:32]
+        moment_id = digest({"version": version, "source": source_hash, "anchor": group[0].anchor})[:32]
         moment = {"moment_id": moment_id, "proposal_indexes": sorted(item.index for item in group), "cut_ids": []}
         moments.append(moment)
         # Keep every cited qualification for this occurrence, including when
@@ -312,6 +350,9 @@ def build_style_cuts(dialogue: DialogueBoundaries, options: DialogueOptions, dur
             receipt = receipts[item.index]
             end = payoffs[item.anchor]
             first, last = clear_cut_edges(dialogue, positions[item.setup], end)
+            if version == LENGTHENED_CUT_VERSION and (longer := lengthened_edges(dialogue, options, first, last, duration_us)):
+                receipt["cited_edges"] = _source_edges(units, first, last)
+                first, last = longer
             receipt.update(moment_id=moment_id, resolved_edges=_source_edges(units, first, last))
             cut = contiguous_cut(dialogue, options, moment_id, first, last, duration_us)
             if cut is None:
@@ -337,4 +378,4 @@ def build_style_cuts(dialogue: DialogueBoundaries, options: DialogueOptions, dur
                 moment["cut_ids"].append(cut["cut_id"])
                 receipt["cut_id"] = cut["cut_id"]
 
-    return {"version": STYLE_CUT_VERSION, "moments": moments, "cuts": list(cuts_by_interval.values()), "proposals": receipts}
+    return {"version": version, "moments": moments, "cuts": list(cuts_by_interval.values()), "proposals": receipts}

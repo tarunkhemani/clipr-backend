@@ -21,6 +21,8 @@ from test_style_selection import WorkerStopped, payload, scan_job, stored_parts
 from test_worker import finish, repo
 
 
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
 FILLER = "Everybody cheer for the next number!"
 BOAST = "I've never lost a debate."
 REPLY = "Does the other person know?"

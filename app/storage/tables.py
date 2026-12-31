@@ -71,6 +71,22 @@ clip_output_links = sa.Table("clip_output_links", metadata,
     # An empty export ID denotes a direct job artifact.
     sa.Column("export_id", sa.String(32), primary_key=True))
 
+# A finished clip the owner chose to post. Its own job makes the copy for Instagram.
+clip_posts = sa.Table("clip_posts_v1", metadata,
+    sa.Column("sequence", sa.ForeignKey("publishing_intake.sequence"), primary_key=True),
+    sa.Column("job_id", sa.String(32), nullable=False, unique=True),
+    sa.Column("source_job_id", sa.String(32), nullable=False),
+    sa.Column("output_asset_id", sa.String(32), nullable=False),
+    sa.Column("media_asset_id", sa.String(32), nullable=False),
+    sa.Column("media_sha256", sa.String(64), nullable=False),
+    sa.Column("clip_number", sa.Integer, nullable=False),
+    sa.Column("title", sa.Text, nullable=False),
+    # Which moment of which video it shows, to notice a repeat.
+    sa.Column("video_id", sa.String(11), index=True),
+    sa.Column("source_sha256", sa.String(64), index=True),
+    sa.Column("start_us", sa.BigInteger),
+    sa.Column("end_us", sa.BigInteger))
+
 job_queue = sa.Table("job_queue", metadata,
     sa.Column("job_id", sa.ForeignKey("jobs.id"), primary_key=True),
     sa.Column("workflow", sa.String(32), nullable=False),

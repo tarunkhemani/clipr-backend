@@ -32,6 +32,9 @@ from test_style_selection import WorkerStopped, payload, scan_job, stored_parts
 from test_worker import finish, repo
 
 
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
+
 ADAPTER = "youtube_comments"
 OTHER_VIDEO = "Different_1"
 PRIVATE_MARKER = "PRIVATE_COMMENT_OVERRIDE"

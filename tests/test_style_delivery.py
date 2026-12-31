@@ -41,6 +41,8 @@ from test_style_selection import WorkerStopped, model_reply, payload, scan_job, 
 from test_worker import Clock, finish, repo
 
 
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
 PREFERENCES = {"clip_style": "funny", "max_clips": 2, "min_duration_seconds": 1,
                "max_duration_seconds": 15, "include_captions": False, "include_gameplay": False}
 
@@ -257,6 +259,7 @@ def test_style_model_switch_reselects_saved_source_and_preserves_old_media(repo,
 
     monkeypatch.setattr("app.providers.text_generation.requests.post", post)
     monkeypatch.setattr("app.providers.codex_text.codex_completion", codex_completion)
+    monkeypatch.setattr("app.providers.codex_text.signed_out", lambda settings: False)
     first_settings = configure(original_config)
     first = saved_job(client, **PREFERENCES)
     path = f"/api/v1/projects/{first['project_id']}"
@@ -444,6 +447,8 @@ def test_style_sparse_retry_preserves_rank_media_and_saved_edit(repo, enabled, m
     assert abs(edited_download["duration_us"] - 4_400_000) < 90_000
 
     initial_calls = len(calls)
+    # Details that turn up later must not make the accepted choice look like another one.
+    monkeypatch.setattr(Repository, "video_background", lambda *_: {"title": "Found later"})
     if retry_mode == "same-job":
         response = client.post(f"/retry/{job.id}", json={"expected_attempt_id": status["retry_attempt_id"]})
         retry_id = job.id

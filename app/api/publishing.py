@@ -10,7 +10,8 @@ from starlette.datastructures import MutableHeaders
 from app.api.v1 import repository
 from app.domain.base import ClientId, Contract, Digest, Id
 from app.domain.drafts import InstagramQueueReceipt, InstagramQueueRequest
-from app.storage.instagram_queue_dashboard import InstagramQueueDashboard, InstagramQueueStatus, ReelCaptionChange, ReelQueueChange
+from app.storage.clip_posts import ClipPostCheck, ClipPostRequest, ClipPosts
+from app.storage.instagram_queue_dashboard import InstagramQueueDashboard, InstagramQueueStatus, ReelAnswer, ReelCaptionChange, ReelQueueChange
 from app.storage.publishing_accounts import OwnerSession, denied
 from app.storage.publishing_dashboard import DeliveryChange, PublishingDashboard
 from app.storage.publishing_intake import PublishingIntake
@@ -60,6 +61,23 @@ def recover(project_id: Id, body: QueueRecovery, owner_id: str = Depends(queue_o
     return service.recover_instagram(owner_id, project_id, body.client_id, body.idempotency_key)
 
 
+def clip_posts(service: PublishingIntake = Depends(intake)):
+    if not service.queue.settings.post_finished_clips or not service.repository.database.clip_posts_ready:
+        raise StoreError("clip_posts_disabled", "Posting finished clips is switched off on this server.", 404)
+    return ClipPosts(service)
+
+
+@queue_router.get("/clips/{job_id}/{asset_id}", response_model=ClipPostCheck)
+def check_clip(job_id: Id, asset_id: Id, owner_id: str = Depends(queue_owner), posts: ClipPosts = Depends(clip_posts)):
+    return posts.check(owner_id, job_id, asset_id)
+
+
+@queue_router.post("/clips/{job_id}/{asset_id}", status_code=202, response_model=InstagramQueueReceipt)
+def post_clip(job_id: Id, asset_id: Id, body: ClipPostRequest, owner_id: str = Depends(queue_owner),
+              posts: ClipPosts = Depends(clip_posts)):
+    return posts.post(owner_id, job_id, asset_id, body)
+
+
 def instagram_dashboard(service: PublishingIntake = Depends(intake)):
     if not service.repository.database.instagram_queue_controls_ready:
         raise StoreError("storage_unavailable", "Queue controls are unavailable.", 503)
@@ -88,6 +106,13 @@ def change_reels(sequence: QueueNumber, body: ReelQueueChange, owner_id: str = D
 def edit_reel(sequence: QueueNumber, delivery_id: Digest, body: ReelCaptionChange,
               owner_id: str = Depends(queue_owner), dashboard: InstagramQueueDashboard = Depends(instagram_dashboard)):
     dashboard.edit(owner_id, sequence, delivery_id, body)
+    return Response(status_code=204)
+
+
+@queue_router.post("/queue/{sequence}/reels/{delivery_id}/answer", status_code=204)
+def answer_reel(sequence: QueueNumber, delivery_id: Digest, body: ReelAnswer,
+                owner_id: str = Depends(queue_owner), dashboard: InstagramQueueDashboard = Depends(instagram_dashboard)):
+    dashboard.answer(owner_id, sequence, delivery_id, body)
     return Response(status_code=204)
 
 

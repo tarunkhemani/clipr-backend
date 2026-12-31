@@ -82,6 +82,9 @@ def _upright_pixels(video, rotation):
 def _fixed_size(width, height, sar, key, spec):
     cw, ch = math.floor(width * key.width), math.floor(height * key.height)
     sw, sh = _contain(Fraction(cw, ch) * sar, spec)
+    if spec.width - sw <= 2 and spec.height - sh <= 2:
+        # Pixels that are not square rarely allow an exact crop. Stretching it by under two pixels hides the dark line beside it.
+        sw, sh = spec.width, spec.height
     return cw, ch, sw, sh
 
 

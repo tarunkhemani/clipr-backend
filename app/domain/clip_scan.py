@@ -6,6 +6,7 @@ from app.domain.dialogue_discovery import wire
 
 
 CLIP_SCAN_VERSION = "dialogue-style-scan-v1"
+TIMED_SCAN_VERSION = "dialogue-style-scan-v2"  # Every line also names the second it starts at.
 
 
 @dataclass(frozen=True)
@@ -24,9 +25,11 @@ class ClipScanRow:
     number: int
     section: int | None
     unit: DialogueUnit
+    timed: bool = False
 
     def prompt_row(self):
-        return self.number, self.section, self.unit.text
+        start = (self.unit.source.start_us // 1_000_000,) if self.timed else ()
+        return self.number, self.section, *start, self.unit.text
 
 
 @dataclass(frozen=True)
@@ -136,7 +139,7 @@ def _pack_group(rows, build_request, limits, context_us):
 
 
 def pack_clip_scan(dialogue: DialogueBoundaries, build_request, *, context_us: int,
-                   limits: ClipScanLimits = ClipScanLimits()) -> ClipScan:
+                   limits: ClipScanLimits = ClipScanLimits(), version: str = CLIP_SCAN_VERSION) -> ClipScan:
     """Assign each covered row one focus owner or an explicit byte-limit omission.
 
     Build requests with a pure callback accepting lines and inclusive focus bounds.
@@ -145,7 +148,7 @@ def pack_clip_scan(dialogue: DialogueBoundaries, build_request, *, context_us: i
     """
     if context_us < 0:
         raise ValueError("Clip scan context duration must be nonnegative")
-    rows = tuple(ClipScanRow(number, section, unit) for number, (section, unit) in
+    rows = tuple(ClipScanRow(number, section, unit, version == TIMED_SCAN_VERSION) for number, (section, unit) in
                  enumerate(zip(dialogue.coverage_sections, dialogue.units, strict=True), 1))
     eligible, excluded, omitted, batches, group = [], [], [], [], []
     for row in rows:
@@ -166,4 +169,4 @@ def pack_clip_scan(dialogue: DialogueBoundaries, build_request, *, context_us: i
             group = []
         group.append(row)
     batches.extend(_pack_group(group, build_request, limits, context_us))
-    return ClipScan(rows, tuple(eligible), tuple(excluded), tuple(omitted), tuple(batches), limits, context_us)
+    return ClipScan(rows, tuple(eligible), tuple(excluded), tuple(omitted), tuple(batches), limits, context_us, version)

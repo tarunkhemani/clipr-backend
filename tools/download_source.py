@@ -1,7 +1,11 @@
 """Private yt-dlp child. Its parent owns the deadline, process tree and directory."""
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
+from threading import Lock
+from time import monotonic, sleep
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -12,6 +16,18 @@ from app.media.import_limits import ImportLimits, fits_full_hd
 from app.media.youtube import MAX_DESCRIPTION, MAX_DOWNLOAD_RESULT_BYTES, SOURCE_METADATA_FIELDS, validate_youtube_metadata
 from app.providers.retry import ProviderError, error_chain, provider_error
 from app.storage.repository import StoreError
+
+
+# About three minutes without internet, for each piece. The parent still stops a download that stands still
+# for CLIPR_YOUTUBE_DOWNLOAD_IDLE_SECONDS, and yt-dlp is not asked again when YouTube refuses.
+TRIES = 10
+LONGEST_WAIT = 30
+DETAIL_TRIES = 6  # About a minute, before anything was downloaded.
+
+
+def wait_seconds(n):
+    """1, 2, 4, 8, 16 and then 30 seconds. yt-dlp counts the failures from 0 and names the argument itself."""
+    return min(LONGEST_WAIT, 2 ** n)
 
 
 def youtube_failure(error, *, transferring=False):
@@ -87,6 +103,36 @@ def picture_encoding(track):
             track.get("dynamic_range") or "SDR", premium)
 
 
+def track_size(track, duration):
+    for field in ("filesize", "filesize_approx", "tbr"):
+        value = track.get(field)
+        if isinstance(value, (int, float)) and value > 0:
+            return value * 1000 * duration / 8 if field == "tbr" else value
+    return 0
+
+
+def track_kind(track):
+    if track.get("vcodec") == "none":
+        return "sound"
+    return "picture" if track.get("acodec") == "none" else "video"
+
+
+def track_shares(tracks, duration):
+    """Each track's part of the whole download, from its size or from what is usual."""
+    sizes = [track_size(track, duration) for track in tracks]
+    if not all(sizes):
+        sizes = [1 if track_kind(track) == "sound" else 9 for track in tracks]
+    return [size / sum(sizes) for size in sizes]
+
+
+def announced_size(tracks, formats, duration):
+    """The bytes of the whole download, or 0 when the picture has no size. Sound in pieces never names its own."""
+    sounds = [track_size(track, duration) for track in formats if track_kind(track) == "sound" and track.get("acodec") != "none"]
+    largest = max(sounds, default=0) or 256_000 * duration / 8
+    sizes = [track_size(track, duration) or (largest if track_kind(track) == "sound" else 0) for track in tracks]
+    return round(sum(sizes)) if all(sizes) else 0
+
+
 def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
     """Choose the largest usable picture that fits together with its sound."""
     if not isinstance(info, dict):
@@ -97,11 +143,7 @@ def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
         return None
 
     def size(track):
-        for field in ("filesize", "filesize_approx", "tbr"):
-            value = track.get(field)
-            if isinstance(value, (int, float)) and value > 0:
-                return value * 1000 * duration / 8 if field == "tbr" else value
-        return 0
+        return track_size(track, duration)
 
     ranked = [f for f in reversed(formats) if f.get("vcodec") != "images" and not f.get("has_drm")]
     if full_hd_only:
@@ -146,35 +188,88 @@ def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
     return None
 
 
+def public_details(info):
+    return {key: info[key][:MAX_DESCRIPTION] for key in ("title", "channel", "description") if isinstance(info.get(key), str)}
+
+
 def perform(payload, factory=None, *, synthetic_replay=False):
     import yt_dlp
     from yt_dlp.networking.exceptions import HTTPError
     from yt_dlp.postprocessor.common import PostProcessor
+    from yt_dlp.postprocessor.ffmpeg import FFmpegMergerPP
     from yt_dlp.utils import DownloadError
     limits = ImportLimits(**payload["limits"])
     directory = Path(payload["output_template"]).parent
     received, finished = {}, []
-    fractions = {}
-    track_count, reported_percent = 1, 0
+    tracks_seen, fractions, shares = [], {}, [1]
+    reported = {}
+    reported_at = announced = 0
+    progress_lock = Lock()  # Pieces that arrive together report from their own threads.
     progress_path = payload.get("progress_path")
+    sound_path = Path(payload["sound_path"]) if payload.get("sound_path") else None
+    whole_sound = None
+
+    def hand_over(event):
+        """Give the parent its own copy of the sound, once the picture really arrives.
+
+        If YouTube refuses the picture, other tracks are taken, and their sound can differ.
+        """
+        nonlocal sound_path, whole_sound
+        kind = track_kind(event.get("info_dict") or {})
+        if kind == "sound" and event.get("status") == "finished":
+            whole_sound = event.get("filename")
+        elif kind == "picture" and whole_sound and event.get("downloaded_bytes"):
+            draft = sound_path.with_suffix(".tmp")
+            try:
+                if not sound_path.exists():  # An earlier try of this download may have left one that is being read.
+                    limits.check_disk(directory, Path(whole_sound).stat().st_size)
+                    shutil.copyfile(whole_sound, draft)
+                    os.replace(draft, sound_path)
+            except (OSError, MediaError):
+                draft.unlink(missing_ok=True)  # The sound is then transcribed after the download, as usual.
+            sound_path = None
+
+    def report(event, key):
+        nonlocal reported, reported_at
+        if key not in tracks_seen:
+            tracks_seen.append(key)  # yt-dlp fetches the chosen tracks one after another.
+        piece, pieces = event.get("fragment_index"), event.get("fragment_count")
+        total = event.get("total_bytes") or event.get("total_bytes_estimate")
+        done = event.get("status") == "finished"
+        if done:
+            fractions[key] = 1
+        elif pieces and piece is not None:
+            # Count pieces first. When their sizes are not stated, yt-dlp's
+            # estimate equals the bytes received, which looks like a finished file.
+            fractions[key] = min(1, piece / pieces)
+        elif total and total > 0:
+            fractions[key] = min(1, received[key] / total)
+        percent = min(99, int(100 * sum(share * fractions.get(name, 0) for share, name in zip(shares, tracks_seen)) + 1e-6))
+        percent = max(percent, reported.get("percent", 0))
+        value = {"percent": percent, "track": track_kind(event.get("info_dict") or {}), "bytes": announced}
+        if pieces and piece is not None and not done:
+            value.update(piece=min(piece, pieces), pieces=pieces)
+        now = monotonic()
+        if value != reported and (not reported or done or now - reported_at >= 1):
+            try:
+                Path(progress_path).write_text(json.dumps(value), encoding="ascii")
+            except OSError:
+                pass  # Only the page's count is late. The next piece writes it again.
+            reported, reported_at = value, now
+
     def progress(event):
-        nonlocal reported_percent
+        with progress_lock:
+            observe(event)
+
+    def observe(event):
         key = event.get("filename") or event.get("tmpfilename")
         if key:
             received[key] = max(received.get(key, 0), event.get("downloaded_bytes") or 0)
             limits.check_bytes(sum(received.values()))
             if progress_path:
-                total = event.get("total_bytes") or event.get("total_bytes_estimate")
-                if event.get("status") == "finished":
-                    fractions[key] = 1
-                elif total and total > 0:
-                    fractions[key] = min(1, received[key] / total)
-                elif event.get("fragment_count") and event.get("fragment_index") is not None:
-                    fractions[key] = event["fragment_index"] / event["fragment_count"]
-                percent = min(99, int(100 * sum(fractions.values()) / track_count))
-                if percent >= reported_percent + 2:
-                    Path(progress_path).write_text(str(percent), encoding="ascii")
-                    reported_percent = percent
+                report(event, key)
+            if sound_path:
+                hand_over(event)
         limits.check_disk(directory)
 
     class CaptureResult(PostProcessor):
@@ -188,33 +283,39 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         def error(self, message): pass
 
     transferring = False
-    last_http_failure = None
+    http_failures = {}
 
     class SourceDownloader(factory or yt_dlp.YoutubeDL):
+        def run_pp(self, pp, info):
+            files, tracks = info.get("__files_to_merge"), info.get("requested_formats")
+            if isinstance(pp, FFmpegMergerPP) and files and tracks and track_kind(tracks[0]) == "sound":
+                # The finished file has its picture first, whichever track was fetched first.
+                info = {**info, "__files_to_merge": files[::-1], "requested_formats": tracks[::-1]}
+            return super().run_pp(pp, info)
+
         def urlopen(self, request):
-            nonlocal last_http_failure
-            last_http_failure = None
             try:
                 return super().urlopen(request)
             except HTTPError as error:
                 # Metadata extraction can try alternate endpoints. For selected media,
                 # leave range negotiation (416) and ordinary transfer retries to yt-dlp.
                 if transferring and error.status != 416:
-                    last_http_failure = youtube_failure(error, transferring=True)
-                    if (not last_http_failure.retryable or error.status == 429
-                            or last_http_failure.retry_after_us is not None):
+                    failure = http_failures[error.status] = youtube_failure(error, transferring=True)
+                    if not failure.retryable or error.status == 429 or failure.retry_after_us is not None:
                         error.close()
-                        raise last_http_failure from error
+                        raise failure from error
                 raise
 
     source_format = "bestvideo[height<=4096][width<=?4096]+bestaudio/best[height<=4096][width<=?4096]"
+    if sound_path:
+        source_format = "bestaudio+bestvideo[height<=4096][width<=?4096]/" + source_format
     options = {"format": source_format, "outtmpl": payload["output_template"],
                "js_runtimes": {"deno": {}, "node": {}}, "skip_unavailable_fragments": False,
                "merge_output_format": "mp4/mkv", "noplaylist": True, "quiet": True, "no_warnings": True,
                "logger": QuietLogger(), "ffmpeg_location": payload["ffmpeg"], "cachedir": False,
-               "socket_timeout": 15, "retries": 2, "fragment_retries": 2, "extractor_retries": 0,
-               "retry_sleep_functions": {"http": lambda n: n + 1, "fragment": lambda n: n + 1},
-               "file_access_retries": 0, "concurrent_fragment_downloads": 1,
+               "socket_timeout": 15, "retries": TRIES, "fragment_retries": TRIES, "extractor_retries": 0,
+               "retry_sleep_functions": {"http": wait_seconds, "fragment": wait_seconds},
+               "file_access_retries": 0, "concurrent_fragment_downloads": payload.get("pieces", 1),
                "max_filesize": limits.max_bytes or None, "progress_hooks": [progress], "overwrites": False,
                "postprocessor_args": {"ffmpeg": ["-threads", "2"]}}
     def downloader(params):
@@ -227,23 +328,36 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         return SourceDownloader(params)
 
     def download(ydl, info, tracks):
-        nonlocal transferring, last_http_failure, track_count
-        track_count = len(tracks or info.get("requested_formats") or [info])
+        nonlocal transferring, shares, announced
+        tracks_seen.clear()
         fractions.clear()
+        formats = info.get("formats") or []
         preflight = {**info, "requested_formats": tracks} if tracks else info
         validate_youtube_metadata(preflight, payload["url"], limits)
         # Only an explicitly injected fixture can supply replay data. The
         # downloader entry point always uses the default extractor settings.
         heatmap = info.get("heatmap") if synthetic_replay and factory is not None else None
         video_id, duration = info["id"], info["duration"]
+        chosen = tracks or info.get("requested_formats") or [info]
+        if payload.get("sound_path"):
+            chosen = sorted(chosen, key=lambda track: track_kind(track) != "sound")
+        shares = track_shares(chosen, duration)
         if limits.full_hd_only and not tracks:
             raise StoreError("youtube_format_unavailable",
                 "YouTube did not offer a video with audio at 1080p or lower within the import limits.", 422, stage="import")
         if tracks:
             info = {**info, "formats": tracks}
             info.pop("requested_formats", None)  # yt-dlp reselects from these tracks before transfer.
+        if payload.get("details_path"):
+            details = Path(payload["details_path"])
+            draft = details.with_suffix(".tmp")
+            draft.write_text(json.dumps(public_details(info)), encoding="utf-8")
+            os.replace(draft, details)
         ydl.add_post_processor(CaptureResult(ydl), when="after_move")
-        last_http_failure = None
+        if progress_path:
+            announced = announced_size(tracks or info.get("requested_formats") or [info], formats, duration)
+            Path(progress_path).write_text(json.dumps({"percent": 0, "track": "video", "bytes": announced}), encoding="ascii")
+        http_failures.clear()
         transferring = True
         try:
             processed = ydl.process_ie_result(info, download=True)
@@ -252,9 +366,9 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         except Exception as error:
             # The native downloader reduces exhausted HTTP retries to a string.
             # Attach only the matching, actually observed response from this request.
-            if (last_http_failure and isinstance(error, DownloadError)
-                    and f"Got error: HTTP Error {last_http_failure.status_code}:" in str(error)):
-                raise last_http_failure from error
+            for status, failure in http_failures.items():
+                if isinstance(error, DownloadError) and f"Got error: HTTP Error {status}:" in str(error):
+                    raise failure from error
             raise youtube_failure(error, transferring=True) from error
         if len(finished) != 1:
             raise StoreError("invalid_download_result", "YouTube did not finish exactly one media file.", 502)
@@ -270,8 +384,21 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                     del metadata["synthetic_replay"]
         return result
 
+    def video_details(ydl):
+        for failures in range(DETAIL_TRIES + 1):
+            try:
+                return ydl.extract_info(payload["url"], download=False)
+            except Exception as error:
+                failure = youtube_failure(error)
+                # Only a lost connection. An answer from YouTube, also a refusal, is not repeated here.
+                if getattr(failure, "code", None) != "provider_connection" or failures >= DETAIL_TRIES:
+                    raise
+            sleep(wait_seconds(failures))
+
     with downloader(options) as ydl:
-        info = ydl.extract_info(payload["url"], download=False)
+        info = video_details(ydl)
+        if payload.get("details_only"):
+            return {"metadata": public_details(info)}
         tracks = source_formats(info, limits.max_bytes, full_hd_only=limits.full_hd_only)
         try:
             return download(ydl, info, tracks)

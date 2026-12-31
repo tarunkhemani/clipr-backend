@@ -360,7 +360,7 @@ def test_publish_and_read_limits_are_distinct(pair, repo):
     assert len(ig.publishes) == len(ig.requests) == 1
 
 
-@pytest.mark.parametrize("failure", ["link", "account", "container", "product", "id", "unresolved", "expired"])
+@pytest.mark.parametrize("failure", ["link", "account", "container", "product", "id", "unresolved"])
 def test_ambiguous_or_mismatched_result_never_republishes(pair, failure, caplog):
     pair.authorize()
     assert pair.step() and pair.step(60)
@@ -368,10 +368,8 @@ def test_ambiguous_or_mismatched_result_never_republishes(pair, failure, caplog)
     ig.changed = {"link": dict(permalink=ig.url), "account": dict(account_id="another"),
                   "container": dict(container_id="777"), "product": dict(media_product_type="STORY"),
                   "id": dict(id="990")}.get(failure, {})
-    ig.no_match = ig.lost_publish = failure in {"unresolved", "expired"}
+    ig.no_match = ig.lost_publish = failure == "unresolved"
     assert pair.step()
-    if failure == "expired":
-        ig.status_code = "EXPIRED"
     for _ in range(5):
         if pair.reel.state == "needs_review":
             break
@@ -382,12 +380,25 @@ def test_ambiguous_or_mismatched_result_never_republishes(pair, failure, caplog)
     assert_redacted(pair.repo, caplog)
 
 
-def test_lost_create_is_held_without_signing_again(pair, caplog):
+def test_expired_upload_is_not_posted_and_holds_nothing_up(pair, caplog):
+    # Meta: "The container was not published within 24 hours and has expired."
+    pair.authorize()
+    assert pair.step() and pair.step(60)
+    pair.ig.lost_publish = True
+    assert pair.step() and len(pair.ig.publishes) == 1
+    pair.ig.status_code = "EXPIRED"
+    assert pair.step(240) and pair.reel.state == "failed" and pair.reel.error_code == "not_published"
+    assert not pair.step(300) and len(pair.ig.publishes) == len(pair.ig.requests) == 1
+    assert_redacted(pair.repo, caplog)
+
+
+def test_lost_create_is_tried_again_a_limited_number_of_times(pair, caplog):
     pair.authorize()
     pair.ig.lost_create = True
-    assert pair.step() and pair.step(30)
-    assert pair.reel.error_code == "container_unconfirmed" and not pair.step(300)
-    assert len(pair.ig.signed) == 1 and not pair.ig.publishes
+    for _ in range(10):
+        pair.step(240)
+    assert pair.reel.state == "failed" and pair.reel.error_code == "retry_limit"
+    assert len(pair.ig.signed) == 5 and not pair.ig.publishes
     assert_redacted(pair.repo, caplog)
 
 

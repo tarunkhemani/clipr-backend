@@ -5,6 +5,10 @@ x-workspace: &workspace
   restart: unless-stopped
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+  # Clipr writes only to its mounted folders. Temporary files count as memory.
+  read_only: true
+  tmpfs: ["/tmp:size=1g,mode=1777", "/home/clipr/.cache:size=64m,uid=10001,gid=10001"]
+  pids_limit: 1024
   env_file: /etc/freeclip/workspace.env
   logging:
     options: {max-size: 10m, max-file: "3"}
@@ -36,9 +40,27 @@ services:
     command: [python, -B, -m, uvicorn, "main:app", --host, 0.0.0.0, --port, "8000", --no-access-log]
     ports: ["127.0.0.1:8000:8000"]
     volumes: ["/var/lib/freeclip/media:/data"]
+    mem_limit: 1500m
+    healthcheck:
+      test: [CMD, python, -B, -m, tools.healthy, api]
+      interval: 30s
+      timeout: 10s
+      retries: 4
+      start_period: 60s
   worker:
     <<: *workspace
     command: [python, -B, worker.py]
+    stop_grace_period: 45s
+    # A bad video may end the worker, but not the site. The server has 8 GB, and the largest clip measured needed 0.7.
+    mem_limit: ${FREECLIP_WORKER_MEMORY:-5g}
+    memswap_limit: ${FREECLIP_WORKER_MEMORY:-5g}
+    oom_score_adj: 500
+    healthcheck:
+      test: [CMD, python, -B, -m, tools.healthy, worker]
+      interval: 30s
+      timeout: 10s
+      retries: 6
+      start_period: 60s
     environment:
       CLIPR_COOKIE_FILE: ${FREECLIP_YOUTUBE_COOKIE_FILE:-}
     volumes:

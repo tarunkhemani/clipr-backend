@@ -2,7 +2,58 @@
 
 ## Release workflow
 
-Follow **Local → Testing → GitHub → AWS → Live verification**. Test the local changes and verify the published GitHub revision before deploying it. Build from that revision and wait for the queue to be idle before replacing services. Check the running revision, service health and affected feature. Record the results and rollback revision in the workspace handoff. Provision secrets separately.
+Follow **Local → Testing → GitHub → AWS → Live verification**. Test the local changes and verify the published GitHub revision before deploying it. Provision secrets separately.
+
+[install.sh](install.sh) is the one script for a new server, a release, a rebuild and going back. Copy this folder to the server, then run it there.
+
+| Command | What it does |
+|---|---|
+| `sudo bash install.sh --check` | Shows the running release, the free space and whether Clipr is idle. Changes nothing |
+| `sudo bash install.sh <backend> <frontend> --build` | Builds the release. The site keeps running |
+| `sudo bash install.sh <backend> <frontend>` | Builds, copies the database, switches, checks, and removes releases older than the previous one |
+| `sudo bash install.sh --back` | Returns to the previous release and its settings. Read "Going back" first |
+
+It refuses to switch while a job, a download or a Reel is under way, or a Reel is due within 15 minutes. If the new version does not start, the previous one is started again. At the end the worker asks ChatGPT one tiny question, because ChatGPT can stop offering a model.
+
+**Settings of this server** belong in the root-only `/etc/freeclip/release.env`. The installer creates it from what is running.
+
+| Setting | Meaning |
+|---|---|
+| `FREECLIP_PUBLISHER_SEND_ENABLED` | `true` lets Instagram posts go out. Kept from the running server |
+| `FREECLIP_CODEX_MODEL` | The ChatGPT model. Without it the server keeps the model it uses, and a new server gets `gpt-6-luna` |
+| `FREECLIP_WORKER_MEMORY` | Memory limit of the worker, `5g` by default |
+| `FREECLIP_TEXT_PROVIDER` | `codex` or `agentrouter` |
+
+Any other `CLIPR_` setting changed by hand in `/etc/freeclip/workspace.env` stays as well.
+
+**Once a month** run the installer again with the same two commits. It fetches the current system and FFmpeg fixes. yt-dlp and Codex have fixed versions in `pyproject.toml` and [Dockerfile](Dockerfile), so they need a release of their own.
+
+**Going back.** The database copy of each release is in `/var/lib/freeclip/releases`. An earlier version cannot open everything that a later one has saved. The release notes say what is affected. The installer does not put the old database back, because that would lose newer projects. When the previous version does not know clips posted by hand, going back is refused while one still waits in the Instagram queue. Drafts that name a spoken language are saved again without it, because that version could not open them.
+
+## Backups and alerts
+
+Both are off until they are set up once. They need [safety.yml](safety.yml), a small CloudFormation stack with a private bucket, an email topic and one alarm.
+
+1. On your own PC, make the key pair. Keep `backup-key.pem` in your password manager and nowhere on the server. **Without it no backup can be opened.**
+
+   ```sh
+   openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=Freeclip backup" -keyout backup-key.pem -out backup-certificate.pem
+   ```
+
+2. Create the stack in Mumbai with the name of the server's role and your email address. Confirm the email that AWS sends.
+3. Put the certificate at `/etc/freeclip/backup-certificate.pem`. Write `/etc/freeclip/safety.env`, root only, with `FREECLIP_BACKUP_BUCKET` and `FREECLIP_ALERT_TOPIC` from the outputs of the stack.
+4. Run the installer again, then `sudo systemctl start freeclip-backup.service freeclip-watch.service`, and read `journalctl -u freeclip-backup -u freeclip-watch`.
+5. Once a week, run [fetch-backup.ps1](fetch-backup.ps1) on your PC, for example from the Windows Task Scheduler. It keeps twelve encrypted copies outside AWS.
+6. **Practise a restore once:** `python backup.py restore <file> backup-key.pem <empty folder>`. It needs Python 3.12 and OpenSSL 3, and checks the database.
+
+A backup holds the database and the `.env` files of `/etc/freeclip`, with the key for the saved Instagram connection. Videos you uploaded, and the ChatGPT and YouTube sign-ins, are not in it.
+
+[watch.py](watch.py) looks every five minutes at the API, the worker, the publisher, the gateway, the free space, the age of the backup, sign-ins that jobs stopped at, and Reels that are late, refused or waiting for your answer. You get an email when a problem lasts for two checks, once a day while it stays, and when it is over. If the checks themselves stop, the alarm in AWS sends the email. `sudo python3 /opt/freeclip/tools/watch.py --print` shows the current state.
+
+## Limits against misuse
+
+- Ten wrong passwords within ten minutes shut an address out for 15 minutes ([fail2ban](fail2ban)). To let one back in: `sudo fail2ban-client set freeclip unbanip <address>`.
+- The API, worker and publisher cannot change their own system, only their mounted folders. The worker may use 5 GB of memory, so a bad video cannot take the site down with it.
 
 The owner signs in to `https://freeclip.studio` as `owner`. From PowerShell, copy the site password with the signed-in AWS profile.
 
@@ -61,11 +112,11 @@ The owner deployment accepts sources up to three hours long. YouTube downloads p
 
 The API records a 600-second provider retry window for new jobs. Style selection can use up to ten minutes per request, subject to the job deadline and time reserved for rendering. Existing jobs keep their recorded policy. The optional evidence pass has a separate eight-second limit.
 
-Store the AgentRouter key as an SSM SecureString in `/freeclip/owner/agentrouter` and apply the [host template](host.yml). Verify a synthetic JSON request from the host using the Codex CLI with AgentRouter's Responses API and `deepseek-v4.1-flash`. For the owner's workstation route, run [the AgentRouter tunnel](agentrouter_proxy.py) on loopback and forward that port within the private Tailscale network using Tailscale Serve. The workstation must be online and signed into Windows during clip selection. Keep the authenticated proxy URL in the root-only `/etc/freeclip/agentrouter-proxy.url`. When rerunning the installer for this route, set `FREECLIP_TEXT_PROVIDER=agentrouter` and `FREECLIP_AGENTROUTER_PROXY_FILE=/etc/freeclip/agentrouter-proxy.url`. The installer defaults to `codex`. The AgentRouter route uses its own key and has no automatic fallback to ChatGPT.
+Store the AgentRouter key as an SSM SecureString in `/freeclip/owner/agentrouter` and apply the [host template](host.yml). Verify a synthetic JSON request from the host using the Codex CLI with AgentRouter's Responses API and `deepseek-v4.1-flash`. For the owner's workstation route, run [the AgentRouter tunnel](agentrouter_proxy.py) on loopback and forward that port within the private Tailscale network using Tailscale Serve. The workstation must be online and signed into Windows during clip selection. Keep the authenticated proxy URL in the root-only `/etc/freeclip/agentrouter-proxy.url`. For this route, put `FREECLIP_TEXT_PROVIDER=agentrouter` and `FREECLIP_AGENTROUTER_PROXY_FILE=/etc/freeclip/agentrouter-proxy.url` in `/etc/freeclip/release.env`. The installer defaults to `codex`. The AgentRouter route uses its own key and has no automatic fallback to ChatGPT.
 
 ## Download deadlines
 
-The owner deployment sets `CLIPR_CLIP_OUTPUT_RETENTION_MODE=enforce` and `CLIPR_EXPIRE_YOUTUBE_SOURCES=true`. New YouTube Clips jobs get a 20-minute window from completion, including partial results and completed searches with no candidates. A terminal failure also starts the window for a new download. The worker removes downloaded originals, related analysis files and generated media once other uses and active transfers end. The saved link and project records allow a fresh submission. After cleanup, submitting the link requires another download. Direct uploads and pre-policy sources stay in the library.
+The owner deployment sets `CLIPR_CLIP_OUTPUT_RETENTION_MODE=enforce` and `CLIPR_EXPIRE_YOUTUBE_SOURCES=true`. New YouTube Clips jobs get a 20-minute window from completion, including partial results and completed searches with no candidates. A terminal failure also starts the window for a new download. If the job stopped at a used-up limit or a lost sign-in, the download stays for six hours, so that Retry works (`CLIPR_STOPPED_JOB_KEEP_HOURS`). The worker removes downloaded originals, related analysis files and generated media once other uses and active transfers end. The saved link and project records allow a fresh submission. After cleanup, submitting the link requires another download. Direct uploads and pre-policy sources stay in the library.
 
 ## When YouTube declines an import
 
@@ -97,9 +148,9 @@ The tool uses the site's authenticated upload and submission endpoints, verifies
 
 ## Server operations
 
-The CloudFormation stack is `freeclip-owner` in Mumbai. Supply the VPC, subnet, Ubuntu 24.04 amd64 image and reserved Elastic IP allocation to the host template. Name.com's root A record points to that address. The host accepts HTTP for redirection and certificate validation, and HTTPS for the workspace. Use Systems Manager Session Manager for administration. [Host template](host.yml)
+The CloudFormation stack is `freeclip-owner` in Mumbai. Supply the VPC, subnet, Ubuntu 24.04 amd64 image and reserved Elastic IP allocation to the host template. Name.com's root A record points to that address. **Before you update this stack,** look for "Replacement" in the change set. A changed launch template makes CloudFormation start a new server with an empty disk. The host accepts HTTP for redirection and certificate validation, and HTTPS for the workspace. Use Systems Manager Session Manager for administration. [Host template](host.yml)
 
-Store the Groq key in `/freeclip/owner/groq` and a high-entropy site password in `/freeclip/owner/site-password` as SSM SecureString parameters in `ap-south-1`. Place this deployment directory on the instance, then run `sudo bash install.sh <backend-commit> <frontend-commit>` from it with full Git commit IDs. The installer builds the pinned application sources, hashes the site password, starts the services and lets Caddy obtain HTTPS. It can be rerun with the same revisions. [Installer](install.sh)
+Store the Groq key in `/freeclip/owner/groq` and a high-entropy site password in `/freeclip/owner/site-password` as SSM SecureString parameters in `ap-south-1`. Then run the installer as described under [Release workflow](#release-workflow). It hashes the site password and lets Caddy obtain HTTPS.
 
 To renew the worker's personal sign-in, enable device-code sign-in in ChatGPT Settings → Security. In a Systems Manager session, run the following and complete the device flow in the owner's browser.
 

@@ -6,10 +6,10 @@ heads/tails. Audio retains its timestamps and fills uncovered intervals with
 silence. Neither -shortest nor timestamp shifting determines the edit duration.
 """
 from fractions import Fraction
-import json
 import math
 from pathlib import Path
 
+from app.core.settings import get_settings
 from app.domain.base import new_id
 from app.domain.captions import TimedCaptionArea
 from app.domain.export import ExportSpec, seconds_text
@@ -21,15 +21,20 @@ from app.media.arcade_split import (REEL_FRAMES, STOCK_CREDIT, STOCK_ID, acceler
                                   resolve_loop, source_panel_height)
 from app.media.errors import MediaError
 from app.media.framing import framing_filters, layout_mode, panel_filters, project_protected_area, reserved_panels
-from app.media.probe import MediaStream, binary, probe_media, validate_image
-from app.media.process import run_process
+from app.media.framing_regions import crop_at
+from app.media.loudness import LIMITER
+from app.media.probe import MediaStream, probe_media, validate_image
 from app.media.render import render_media
 from app.media.speech_audio import measured_audio_origin
-from app.media.versions import reel_export_enabled
+from app.media.versions import reel_export_enabled, reel_mark
 
 LEGACY_EXPORT_VERSION = "ass-original-export-v4"
 EXPORT_VERSION = "ass-original-export-v5"
 EXPORT_VALIDATOR_VERSION = "decode-frame-count-export-v1"
+SEEK_EARLY_US = 2_000_000
+# Every packet in these files carries its own time, so a jump lands exactly. MP3 and raw AAC only estimate it.
+TIMED_FORMATS = {"mov", "matroska"}
+MAX_CROP_KEYS = 64  # The limit of framing_filters.
 
 
 def fail(code, message):
@@ -60,7 +65,7 @@ def _video_clock(video, offset, rate):
     return [f"settb=expr=1/{denominator}", f"setpts=PTS-({offset * denominator})"]
 
 
-def validate_export(path, media, spec, has_audio, clip_rate=NORMAL_RATE):
+def validate_export(media, pictures, spec, has_audio, clip_rate=NORMAL_RATE):
     video, audio, rate = media.video, media.audio, spec.frame_rate.fraction()
     clock = OutputClock(spec, clip_rate)
     if (video.width, video.height, video.codec, video.pixel_format) != (spec.width, spec.height, "h264", "yuv420p"):
@@ -70,13 +75,9 @@ def validate_export(path, media, spec, has_audio, clip_rate=NORMAL_RATE):
     expected_duration = Fraction(clock.frame_count * 1_000_000, 1) / rate
     if video.duration_us is None or abs(video.duration_us - expected_duration) > 2:
         raise fail("export_video_timing", "Encoded video duration does not match its frame grid.")
-    counted = run_process([binary("ffprobe"), "-v", "error", "-threads", "2", "-select_streams", "v:0", "-count_frames",
-                          "-show_entries", "stream=nb_read_frames", "-of", "json", str(path)], timeout=600)
-    try:
-        count = int(json.loads(counted.stdout)["streams"][0]["nb_read_frames"])
-    except (ValueError, KeyError, IndexError, TypeError) as error:
-        raise fail("export_video_timing", "Encoded video frame count could not be verified.") from error
-    if count != clock.frame_count:
+    if pictures is None:
+        raise fail("export_video_timing", "Encoded video frame count could not be verified.")
+    if pictures != clock.frame_count:
         raise fail("export_video_timing", "Encoded video is missing expected timeline frames.")
     if has_audio:
         if not audio or (audio.codec, audio.sample_rate, audio.channels) != ("aac", spec.sample_rate, spec.channels):
@@ -87,6 +88,58 @@ def validate_export(path, media, spec, has_audio, clip_rate=NORMAL_RATE):
             raise fail("export_audio_timing", "Encoded audio does not cover the intended timeline.")
     elif audio is not None:
         raise fail("export_audio_format", "The export contains unrequested audio.")
+
+
+def join_shots(items, clock):
+    """Neighbouring shots of one video, cropped at the same size, as one part whose crop jumps at each cut.
+
+    Every part needs its own crop and scale filters, so fewer parts need less memory. The jump lies half a frame
+    before the first picture of the new shot, so each picture keeps the crop it had. Only the renderer sees these parts.
+    """
+    def frames(item):
+        return clock.frame_boundary(item.timeline.start_us), clock.frame_boundary(item.timeline.end_us)
+
+    def crops(item):
+        return item.framing == "manual" and item.source and len({(key.width, key.height) for key in item.crop}) == 1
+
+    joined = []
+    for item in items:
+        last = joined[-1] if joined else None
+        first, end = frames(item)
+        if not (last and crops(last) and crops(item) and first < end and last.asset_id == item.asset_id
+                and last.source.end_us == item.source.start_us and last.timeline.end_us == item.timeline.start_us
+                and (last.crop[0].width, last.crop[0].height) == (item.crop[0].width, item.crop[0].height)
+                and frames(last)[0] < first):
+            joined.append(item)
+            continue
+        jump = math.floor((first - Fraction(1, 2)) / clock.source_fps * 1_000_000) - last.timeline.start_us
+        shift = item.timeline.start_us - last.timeline.start_us
+        keys = [*(key for key in last.crop if key.time_us < jump),
+                crop_at(last.crop, jump).model_copy(update={"time_us": jump}),
+                crop_at(item.crop, jump + 1 - shift).model_copy(update={"time_us": jump + 1}),
+                *(key.model_copy(update={"time_us": key.time_us + shift}) for key in item.crop if key.time_us + shift > jump + 1)]
+        if jump < 0 or len(keys) > MAX_CROP_KEYS:
+            joined.append(item)
+            continue
+        joined[-1] = SequenceItem(id=last.id, asset_id=last.asset_id, framing="manual", crop=keys,
+                                  source=Interval(start_us=last.source.start_us, end_us=item.source.end_us),
+                                  timeline=Interval(start_us=last.timeline.start_us, end_us=item.timeline.end_us))
+    return joined
+
+
+def shared_runs(items):
+    """Neighbouring shots that lie one after the other in the same video, as {first number: how many}.
+
+    Opening the video again for each shot costs about 20 MB of memory. A run opens it once.
+    """
+    runs, first = {}, 0
+    for number, item in enumerate(items):
+        last = items[number - 1] if number else None
+        if not (last and last.source and item.source and last.asset_id == item.asset_id and last.source.end_us == item.source.start_us
+                and last.timeline.end_us == item.timeline.start_us):
+            first = number
+        runs[first] = number - first + 1
+    return {first: count for first, count in runs.items() if count > 1}
 
 
 def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str, *, spec: ExportSpec | None = None,
@@ -144,13 +197,23 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
             seek_us = interval.start_us
             if media.video.duration_us is not None and media.video.start_us is not None:
                 seek_us = min(seek_us, media.video.start_us - media.start_us + media.video.duration_us)
-            if seek_us > 2_000_000:
-                args.extend(["-ss", seconds_text(seek_us - 2_000_000), "-noaccurate_seek"])
+            if seek_us > SEEK_EARLY_US:
+                args.extend(["-ss", seconds_text(seek_us - SEEK_EARLY_US), "-noaccurate_seek"])
+        elif kind == "audio" and media.video and media.start_us is not None and TIMED_FORMATS & set(media.format_name.split(",")):
+            # The same jump for sound. The early start lets the decoder and the resampler settle;
+            # the kept timestamps decide the exact sample. A jump after the last sound gives silence.
+            if interval.start_us > SEEK_EARLY_US:
+                args.extend(["-ss", seconds_text(interval.start_us - SEEK_EARLY_US), "-noaccurate_seek"])
         args.extend(["-i", path])
         inputs.append(path)
         return index, media, media_origin(path, media)
 
-    for item in sequence.items:
+    parts, runs = sequence.items, {}
+    if get_settings().join_shots and not {item.asset_id for item in sequence.items} & {*loop_asset_ids, *image_asset_ids}:
+        parts = join_shots(parts, clock) if crop_x is None else parts
+        runs = shared_runs(parts)
+    shared = {}  # The label of the prepared pictures of a shot, by its number.
+    for number, item in enumerate(parts):
         first, end = (clock.frame_boundary(t) for t in (item.timeline.start_us, item.timeline.end_us))
         count = end - first
         if not count:
@@ -173,30 +236,48 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
                 index, input_index = input_index, input_index + 1
                 args.extend(["-loop", "1", "-framerate", _ratio(rate), "-i", path])
                 inputs.append(path)
+                stream = f"{index}:{video.index}"
                 chain = [f"trim=end_frame={count}", f"settb=expr=1/{rate.numerator}", f"setpts=N*{rate.denominator}"]
             else:
                 if item.source is None:
                     raise fail("missing_source_interval", "An export item needs explicit source bounds.")
-                index, media, origin = source(item.asset_id, "video", item.source, item.asset_id in loop_asset_ids)
-                video = media.video
-                # Offset the source to the exact first eligible global frame.
-                # Separately rounding scene durations would accumulate frames.
-                offset = Fraction(origin + item.source.start_us - item.timeline.start_us, 1_000_000) + Fraction(first, 1) / source_fps
-                chain = _video_clock(video, offset, source_fps)
-                chain += [f"tpad=stop_mode=clone:stop_duration={seconds_text(item.source.end_us)}",
-                          f"fps=fps={_ratio(source_fps)}:start_time=0:round=up:eof_action=pass", f"trim=end_frame={count}",
-                          f"settb=expr=1/{rate.numerator}", f"setpts=N*{rate.denominator}"]
+                run = parts[number:number + runs.get(number, 1)]
+                if number in shared:
+                    stream, video = shared[number]
+                    chain = []
+                else:
+                    span = Interval(start_us=item.source.start_us, end_us=run[-1].source.end_us)
+                    index, media, origin = source(item.asset_id, "video", span, item.asset_id in loop_asset_ids)
+                    video, stream = media.video, f"{index}:{media.video.index}"
+                    # Offset the source to the exact first eligible global frame.
+                    # Separately rounding scene durations would accumulate frames.
+                    offset = Fraction(origin + item.source.start_us - item.timeline.start_us, 1_000_000) + Fraction(first, 1) / source_fps
+                    chain = _video_clock(video, offset, source_fps)
+                    chain += [f"tpad=stop_mode=clone:stop_duration={seconds_text(span.end_us)}",
+                              f"fps=fps={_ratio(source_fps)}:start_time=0:round=up:eof_action=pass"]
+                    if len(run) > 1:
+                        # Every shot takes its own pictures from the same grid.
+                        spans = [[clock.frame_boundary(time) - first for time in (part.timeline.start_us, part.timeline.end_us)] for part in run]
+                        shown = [place for place, (begin, stop) in enumerate(spans) if begin < stop]
+                        filters.append(f"[{stream}]" + ",".join([*chain, f"trim=end_frame={spans[-1][1]}", f"split={len(shown)}"])
+                                       + "".join(f"[{label}_every{place}]" for place in shown))
+                        for place in shown:
+                            begin, stop = spans[place]
+                            filters.append(f"[{label}_every{place}]trim=start_frame={begin}:end_frame={stop}[{label}_part{place}]")
+                            shared[number + place] = f"{label}_part{place}", video
+                        stream, chain = shared[number][0], []
+                chain += [f"trim=end_frame={count}", f"settb=expr=1/{rate.numerator}", f"setpts=N*{rate.denominator}"]
             phase = Fraction(first, 1) / source_fps - Fraction(item.timeline.start_us, 1_000_000)
             mode = item.framing or ("manual" if item.crop else default_mode)
             if mode == "panels":
                 if crop_x is not None:
                     raise fail("invalid_framing", "Synchronized panels use their saved source crops.")
                 timed_label = f"{label}_timed"
-                filters.append(f"[{index}:{video.index}]" + ",".join(chain) + f"[{timed_label}]")
+                filters.append(f"[{stream}]" + ",".join(chain) + f"[{timed_label}]")
                 filters.extend(panel_filters(video, picture, item.panels, timed_label, label, phase=phase))
             else:
                 chain += framing_filters(video, picture, mode, crop=item.crop, crop_x=crop_x, phase=phase, speed=speed)
-                filters.append(f"[{index}:{video.index}]" + ",".join(chain) + f"[{label}]")
+                filters.append(f"[{stream}]" + ",".join(chain) + f"[{label}]")
         video_labels.append(f"[{label}]")
     join = "".join(video_labels) + (f"concat=n={len(video_labels)}:v=1:a=0," if len(video_labels) > 1 else "")
     output_timing = f"settb=expr=1/{rate.numerator},setpts=N*{rate.denominator},"
@@ -229,6 +310,9 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
             # Flush the overlap window without reading beyond the source cut.
             mix += (f",apad=pad_dur=0.1,atempo={float(speed)},"
                     f"apad=whole_len={clock.sample_count},atrim=end_sample={clock.sample_count}")
+        if any(item.gain != 1 for item in sequence.audio):
+            # Raised sound can pass the highest level a file can hold, which distorts.
+            mix += f",{LIMITER},apad=whole_len={clock.sample_count},atrim=end_sample={clock.sample_count}"
         filters.append("[silence]" + "".join(audio_labels) + f"{mix},asetpts=N/{spec.sample_rate}/TB[audio]")
 
     visual = "picture"
@@ -298,10 +382,12 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
                     "-movie_timescale", str(spec.movie_timescale), "-avoid_negative_ts", "disabled"]
         if sequence.arcade_loop == STOCK_ID:
             options.extend(["-metadata", f"comment={STOCK_CREDIT}"])
+        elif reel and reel_mark.get():
+            options.extend(["-metadata", f"comment={reel_mark.get()}"])
         from app.media.render_capture import captures_clip_validation, record_render
         result = render_media(options, output_path, inputs=inputs, required=("video", "audio") if audio_labels else ("video",),
                             timeout=600, cancel=cancel, progress=progress, use_job_deadline=True,
-                            validate=lambda path, media: validate_export(path, media, spec, bool(audio_labels), clip_rate),
+                            validate=lambda path, media, pictures: validate_export(media, pictures, spec, bool(audio_labels), clip_rate),
                             validation_version=EXPORT_VALIDATOR_VERSION if captures_clip_validation() else None)
         if capture_ass is not None and output_captions is not None:
             capture_ass(subtitle.read_bytes())
@@ -332,12 +418,13 @@ def layout_item(layout, asset_id, source_start_us):
                         framing=layout["framing"], crop=layout["crop"], panels=layout.get("panels", []),
                         framing_review=layout.get("review"),
                         protected_regions=[FramingRegion(timeline=whole, box=face, role="face", origin="automatic")
-                                           for face in layout.get("faces", ())])
+                                           for face in layout.get("faces", ())] + [
+                                           FramingRegion.model_validate(region) for region in layout.get("beside", ())])
 
 
 def render_source(video_path, output_path, spec: ExportSpec, *, source_start_us=0, audio_path=None,
                   audio_start_us=0, original_audio=True, loop=False, fit="contain", crop_x=None, framing=None,
-                  crop=(), captions=None, cancel=None, shot_layouts=(), arcade_loop=None):
+                  crop=(), captions=None, cancel=None, shot_layouts=(), arcade_loop=None, gain=1.0):
     """Compatibility adapter; all time and stream decisions become a sequence."""
     video_id, audio_id = new_id(), new_id()
     span = Interval(start_us=0, end_us=spec.duration_us)
@@ -372,7 +459,7 @@ def render_source(video_path, output_path, spec: ExportSpec, *, source_start_us=
         audio_span = Interval(start_us=audio_start_us, end_us=audio_start_us + spec.duration_us)
         audio = [AudioItem(id=new_id(), asset_id=audio_id, source=audio_span, timeline=span, role="narration")]
     elif original_audio and media.audio:
-        audio = [AudioItem(id=new_id(), asset_id=video_id, source=source_span, timeline=span, role="original")]
+        audio = [AudioItem(id=new_id(), asset_id=video_id, source=source_span, timeline=span, role="original", gain=gain)]
     sequence = Sequence(id=new_id(), width=spec.width, height=spec.height, frame_rate=spec.frame_rate,
                         duration_us=spec.duration_us, items=items, audio=audio, arcade_loop=arcade_loop)
     return render_sequence(sequence, paths, output_path, spec=spec, fit=fit, crop_x=crop_x, captions=captions,

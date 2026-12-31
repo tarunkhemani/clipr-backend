@@ -14,6 +14,7 @@ from app.domain.narration import Narration
 from app.domain.timeline import EditSnapshot
 from app.media.errors import MediaError
 from app.storage import tables as t
+from app.storage.database import begin_writing
 
 RATE_COLUMNS = (t.clip_rates.c.clip_rate, t.render_transforms.c.gameplay_rate)
 
@@ -40,7 +41,7 @@ class Repository:
         owned = connection is None
         with (self.engine.connect() if owned else nullcontext(connection)) as connection:
             if owned:
-                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                begin_writing(connection)
             try:
                 with storage_transaction(connection):
                     context.owner_check(connection=connection)
@@ -317,12 +318,16 @@ class Repository:
             for position, child_id in enumerate(record.chunk_analysis_ids):
                 row = connection.execute(sa.select(t.speech_analyses.c.record).where(t.speech_analyses.c.id == child_id)).scalar_one_or_none()
                 child = SpeechAnalysis.model_validate(row) if row else None
-                if (child is None or child.chunk_analysis_ids or child.source_asset_id != source.id or child.request != record.request
-                        or child.provider != record.provider or child.model != record.model
+                # A second reading may cover the same time as the first, and comes after it.
+                again = child is not None and child.is_second_reading_for(record)
+                if (child is None or child.chunk_analysis_ids or child.source_asset_id != source.id
+                        or not (again or child.request == record.request)
+                        or child.provider != record.provider or not (again or child.model == record.model)
                         or child.source_interval.start_us < record.source_interval.start_us or child.source_interval.end_us > record.source_interval.end_us
-                        or (previous and (child.source_interval.start_us, child.source_interval.end_us) <= (previous.start_us, previous.end_us))):
+                        or (previous and (child.source_interval.start_us, child.source_interval.end_us, again)
+                            <= (previous[0].start_us, previous[0].end_us, previous[1]))):
                     raise StoreError("invalid_transcription", "Combined analysis requires ordered chunks from the same source and request.")
-                previous = child.source_interval
+                previous = child.source_interval, again
                 connection.execute(t.speech_analysis_chunks.insert().values(analysis_id=record.id, chunk_id=child_id, position=position))
             cache.register("speech", record.input_hash, record, connection=connection)
         return record
@@ -523,13 +528,15 @@ class Repository:
             project = self._project(connection, project_id)
             if project.current_revision != expected_revision:
                 raise StoreError("revision_conflict", "Newer edits exist. Reload the current revision before saving.", 409, current_revision=project.current_revision)
+            same_media = snapshot is None and not add_asset
             if snapshot is None:
                 snapshot = self._revision(connection, project_id).snapshot
             if restore_from_revision is not None and snapshot != self._revision(connection, project_id, restore_from_revision).snapshot:
                 raise StoreError("restore_snapshot_mismatch", "The snapshot does not match the revision being restored.", 409)
             if add_asset and add_asset not in snapshot.asset_ids:
                 snapshot = snapshot.model_copy(update={"asset_ids": [*snapshot.asset_ids, add_asset]})
-            snapshot = self._validate_snapshot(connection, snapshot)
+            if not same_media:  # A file that is gone meanwhile must not stop a new name or the archive.
+                snapshot = self._validate_snapshot(connection, snapshot)
             updated = project.model_copy(update={"current_revision": expected_revision + 1, "updated_at": utc_now(),
                 **({"name": name} if name is not None else {}), **({"archived": archived} if archived is not None else {})})
             claimed = connection.execute(t.projects.update().where(t.projects.c.id == project_id, t.projects.c.current_revision == expected_revision).values(
@@ -639,6 +646,9 @@ class Repository:
     def list_jobs(self, project_id, *, limit=100, offset=0, kind=None, sequence_id=None):
         self.get_project(project_id)
         query = sa.select(t.jobs.c.record).where(t.jobs.c.project_id == project_id)
+        if self.database.clip_posts_ready:
+            # Copies made for Instagram are listed in the Instagram queue. They are not results of the project.
+            query = query.where(t.jobs.c.id.not_in(sa.select(t.clip_posts.c.job_id)))
         if kind is not None:
             query = query.where(t.jobs.c.record["kind"].as_string() == kind)
         if sequence_id is not None:

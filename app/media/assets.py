@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import threading
+import time
 import uuid
 
 from app.core.settings import get_settings
@@ -43,17 +44,20 @@ class AssetStore:
         path = Path(path).absolute()
         if ".." in path.parts or not path.is_relative_to(self.root):
             raise MediaError("unsafe_storage_path", "The media path is outside application storage.", stage="storage")
-        # Refuse junctions/reparse points as well as symlinks, including ancestors.
-        for part in (*reversed(path.parents), path):
-            try:
-                info = part.lstat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                raise MediaError("unsafe_storage_path", "Linked storage paths are not supported.", stage="storage")
-        if not path.resolve().is_relative_to(self.root.resolve()):
-            raise MediaError("unsafe_storage_path", "The media path is outside application storage.", stage="storage")
-        return path
+        for attempt in range(5):
+            # Refuse junctions/reparse points as well as symlinks, including ancestors.
+            for part in (*reversed(path.parents), path):
+                try:
+                    info = part.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise MediaError("unsafe_storage_path", "Linked storage paths are not supported.", stage="storage")
+            if path.resolve().is_relative_to(self.root.resolve()):
+                return path
+            # Windows briefly reports another location for a file that is being deleted. Do the whole check again.
+            time.sleep(.01)
+        raise MediaError("unsafe_storage_path", "The media path is outside application storage.", stage="storage")
 
     def output(self, path, *, inputs=()) -> Path:
         path = self.check(path)
@@ -151,6 +155,7 @@ class Attempt:
 @contextmanager
 def staged_output(output_path, *, inputs=(), required=("video",), image=False, cancel=None, validate=None,
                   validation_version=None):
+    """`validate` gets the path, the metadata and the number of pictures, all from one decode of the file."""
     from app.media.probe import validate_media, validate_image
     store = AssetStore()
     destination = store.output(output_path, inputs=inputs)
@@ -162,9 +167,11 @@ def staged_output(output_path, *, inputs=(), required=("video",), image=False, c
         def validator(path):
             nonlocal checked
             before = sha256_file(path) if validation_version else None
-            metadata = validate_image(path) if image else validate_media(path, required=required)
+            pictures = [] if validate is not None and not image else None
+            metadata = validate_image(path) if image else validate_media(
+                path, required=required, **({} if pictures is None else {"pictures": pictures}))
             if validate is not None:
-                validate(path, metadata)
+                validate(path, metadata, pictures[0] if pictures else None)
             if before is not None:
                 from app.media.render_capture import RenderValidation
                 checked = RenderValidation(validation_version, required, before, metadata)

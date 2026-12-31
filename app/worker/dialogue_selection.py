@@ -522,8 +522,8 @@ def select_dialogue(context, dialogue, options, duration_us, audio, data):
     except MediaError as failure:
         error = ErrorDetail(**failure.public())
         stage = next(s for s in context.claim.job.stages if s.name == "selection")
-        if (ranking_settings and finalists and error.code == "provider_rate_limited"
-                and (not error.retryable or len(stage.attempts) >= context.claim.job.retry_policy.max_attempts)):
+        if (ranking_settings and finalists and error.code in {"provider_rate_limited", "provider_usage_limit"}
+                and not context.queue.runs_again(context.claim.job, stage, error)):
             from app.worker.transcript_drafts import transcript_drafts
             drafts = transcript_drafts(dialogue, options, duration_us, finalists)
             if drafts:

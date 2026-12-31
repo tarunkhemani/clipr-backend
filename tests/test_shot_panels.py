@@ -16,6 +16,7 @@ from app.domain.export import ExportSpec
 from app.domain.hashing import dependency_hashes
 from app.domain.records import JobRequest, ProjectCreate
 from app.domain.timeline import CaptionStyle, CropKeyframe, EditSnapshot, FramingPanel, Interval, ProtectedArea, Sequence, SequenceItem
+from app.media.arcade_split import source_panel_height
 from app.media.ass_captions import layout_group
 from app.media.captions import track_from_entries
 from app.media.errors import MediaError
@@ -66,22 +67,32 @@ def supplied_faces(image):
     return result
 
 
-def marked_frames(path):
+def frame_marks(image):
+    blue, green, red = cv2.split(image)
+    masks = [(red > 170) & (green < 100) & (blue < 100), (green > 170) & (red < 100) & (blue < 100)]
+    faces = [marker_bounds(mask) for mask in masks]
+    caption = ((blue > 125) & (red > 125) & (green < 100)) | ((blue > 180) & (red > 180) & (green > 180))
+    # The word being spoken is yellow, like the marker inside the first face. The marker's own size tells them apart there.
+    spoken = (red > 180) & (green > 150) & (blue < 100)
+    for x, y, w, h in faces:
+        spoken[y:y + h, x:x + w] = False
+    reactions = [(red > 160) & (green > 150) & (blue < 80), (blue > 150) & (green > 150) & (red < 100)]
+    return {"faces": faces,
+        "face_pixels": [int(np.count_nonzero(mask[y:y + h, x:x + w]))
+                        for mask, (x, y, w, h) in zip(masks, faces, strict=True)],
+        "reactions": [int(np.count_nonzero(mask[y:y + h, x:x + w]))
+                      for mask, (x, y, w, h) in zip(reactions, faces, strict=True)],
+        "caption": cv2.boundingRect((caption | spoken).astype(np.uint8))}
+
+
+def marked_frames(path, *, gameplay=False):
+    """Find the faces, reactions and caption. Footage below the video has the same colors, so leave it out."""
     capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
     frames = []
     try:
         while (result := capture.read())[0]:
-            blue, green, red = cv2.split(result[1])
-            masks = [(red > 170) & (green < 100) & (blue < 100), (green > 170) & (red < 100) & (blue < 100)]
-            faces = [marker_bounds(mask) for mask in masks]
-            caption = ((blue > 125) & (red > 125) & (green < 100)) | ((blue > 180) & (red > 180) & (green > 180))
-            reactions = [(red > 160) & (green > 150) & (blue < 80), (blue > 150) & (green > 150) & (red < 100)]
-            frames.append({"faces": faces,
-                "face_pixels": [int(np.count_nonzero(mask[y:y + h, x:x + w]))
-                                for mask, (x, y, w, h) in zip(masks, faces, strict=True)],
-                "reactions": [int(np.count_nonzero(mask[y:y + h, x:x + w]))
-                              for mask, (x, y, w, h) in zip(reactions, faces, strict=True)],
-                "caption": cv2.boundingRect(caption.astype(np.uint8))})
+            image = result[1]
+            frames.append(frame_marks(image[:source_panel_height(image.shape[0])] if gameplay else image))
     finally:
         capture.release()
     return frames
@@ -91,6 +102,22 @@ def overlaps(left, right):
     x, y, w, h = left
     a, b, c, d = right
     return w > 0 and h > 0 and c > 0 and d > 0 and x < a + c and a < x + w and y < b + d and b < y + h
+
+
+def test_caption_marks_notice_a_word_over_a_face():
+    image = np.full((1152, 1080, 3), (96, 48, 32), np.uint8)
+    cv2.rectangle(image, (148, 112), (331, 345), (0, 0, 255), -1)
+    cv2.rectangle(image, (766, 810), (939, 1031), (0, 255, 0), -1)
+    clear, covered, beside = image.copy(), image.copy(), image.copy()
+    cv2.putText(clear, "BOTH", (300, 640), cv2.FONT_HERSHEY_SIMPLEX, 4, (0, 230, 255), 20)
+    cv2.putText(covered, "BOTH", (150, 260), cv2.FONT_HERSHEY_SIMPLEX, 4, (0, 230, 255), 20)
+    cv2.putText(beside, "BOTH", (700, 960), cv2.FONT_HERSHEY_SIMPLEX, 4, (255, 255, 255), 20)
+    marks = frame_marks(clear)
+    assert marks["caption"][2] > 250 and not any(overlaps(face, marks["caption"]) for face in marks["faces"])
+    assert marks["reactions"] == [0, 0]
+    assert frame_marks(covered)["reactions"][0] > 0
+    marks = frame_marks(beside)
+    assert any(overlaps(face, marks["caption"]) for face in marks["faces"])
 
 
 def source_geometry():
@@ -319,6 +346,7 @@ def test_worker_captures_panels_for_both_routes_and_reuses_older_fit_after_resta
     source = tmp_path / "two-face-worker-source.mp4"
     two_face_source(source)
     monkeypatch.setenv("CLIPR_SHOT_FRAMING_ENABLED", "true")
+    monkeypatch.setenv("CLIPR_CLIP_EVEN_LOUDNESS", "false")  # The sound is compared with the source.
     get_settings.cache_clear()
     asset = AssetService(repo).import_source_path(source)
     monkeypatch.setattr(AssetService, "import_youtube", lambda self, url: asset)
@@ -371,13 +399,17 @@ def test_worker_captures_panels_for_both_routes_and_reuses_older_fit_after_resta
                 assert dominant == pytest.approx(frequency, abs=5)
                 original = source_sound[round((start + .4) * 48_000):round((end + .4) * 48_000)]
                 assert np.sqrt(np.mean(window ** 2)) == pytest.approx(np.sqrt(np.mean(original ** 2)), rel=.02)
-            frames = {key: marked_frames(AssetService(repository).resolve(aid)[1])
+            frames = {key: marked_frames(AssetService(repository).resolve(aid)[1], gameplay=True)
                       for key, aid in (("draft", captioned), ("exact", asset_id))}
             for name, values in frames.items():
                 assert len(values) == 96
                 assert all(frame["reactions"] == [0, 0] for frame in values[:48])
                 assert all(all(count > 40 for count in frame["reactions"]) for frame in values[48:])
                 assert all(not overlaps(face, frame["caption"]) for frame in values for face in frame["faces"])
+                # Caption text was really found, and none of it lies on the yellow marker's face.
+                assert sum(frame["caption"][2] > frame["faces"][0][2] for frame in values) > 48
+                markers = [frame["reactions"][0] for frame in values[48:]]
+                assert max(markers) <= 1.1 * min(markers)
             with closing(Database(repository.store.root)) as reopened:
                 recovered = PlaybackService(Repository(reopened)).prepare(job.id, asset_id, job.revision)
                 assert recovered.model_dump(mode="json") == prepared

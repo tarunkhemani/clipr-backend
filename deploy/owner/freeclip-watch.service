@@ -1,0 +1,15 @@
+[Unit]
+Description=Check Freeclip and send an email when it needs the owner
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/freeclip/safety.env
+ExecStart=/usr/bin/python3 -B /opt/freeclip/tools/watch.py
+UMask=0077
+TimeoutStartSec=4min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/freeclip

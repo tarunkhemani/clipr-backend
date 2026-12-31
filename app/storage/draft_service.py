@@ -45,7 +45,8 @@ class DraftService:
         # Old creation projects remain reopenable; no provider or media request.
         row = connection.execute(sa.select(t.job_queue.c.payload).join(t.jobs,
             t.job_queue.c.job_id == t.jobs.c.id).where(t.jobs.c.project_id == project.id,
-            t.job_queue.c.workflow.in_(["clip_extraction", "template_video", "script_video"]))
+            t.job_queue.c.workflow.in_(["clip_extraction", "template_video", "script_video"]),
+            sa.func.json_type(t.job_queue.c.payload, "$.parameters.post_clip").is_(None))
             .order_by(t.jobs.c.record["created_at"].as_string().desc(), t.jobs.c.id.desc()).limit(1)).scalar_one_or_none()
         parameters = row.get("parameters", {}) if row else {}
         if project.kind == "clips":

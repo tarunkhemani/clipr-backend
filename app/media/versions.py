@@ -13,6 +13,8 @@ CAPTION_LOOK_VERSION = "big-yellow-v1"
 caption_fallback_enabled = ContextVar("caption_fallback_enabled", default=True)
 REEL_EXPORT = "reels-mp4-v1"
 reel_export_enabled = ContextVar("reel_export_enabled", default=False)
+# A line in the file's own data. It gives a clip that is posted again its own identity.
+reel_mark = ContextVar("reel_mark", default=None)
 
 
 @lru_cache(maxsize=8)

@@ -7,12 +7,13 @@ from app.domain.hashing import digest
 from app.domain.output_transform import OutputClock, retime_captions
 from app.domain.preview import PreviewRequest
 from app.domain.records import CaptionSidecars, Export, MediaMetadata, Provenance
-from app.media.ass_captions import render_srt
+from app.media.ass_captions import left_out_note, render_srt
 from app.media.captions import track_from_sequence
-from app.media.export import EXPORT_VERSION
+from app.media.export import EXPORT_VALIDATOR_VERSION, EXPORT_VERSION
+from app.media.render_capture import checked_render
 from app.media.preview import PREVIEW_VERSION, preview_spec, render_preview
 from app.media.versions import render_fingerprints
-from app.storage.asset_service import AssetService, CAPTION_SIDECAR_VALIDATOR_VERSION, inspect_asset, sha256_file
+from app.storage.asset_service import AssetService, CAPTION_SIDECAR_VALIDATOR_VERSION, inspect_asset, media_record, sha256_file
 from app.storage.repository import StoreError
 from app.storage.resource_service import bounded_operation, capacity
 
@@ -66,7 +67,8 @@ class PreviewService:
         sequence = next((s for s in revision.snapshot.sequences if s.id == request.sequence_id), None)
         if sequence is None:
             raise StoreError("sequence_missing", "Sequence not found in this revision.", 404)
-        final = request.export_spec or ExportSpec.from_sequence(sequence)
+        from app.storage.framing_service import captured_encoding
+        final = request.export_spec or ExportSpec.from_sequence(sequence, **captured_encoding(self.repository, sequence))
         if (sequence.width, sequence.height, sequence.frame_rate.fraction(), sequence.duration_us) != (
                 final.width, final.height, final.frame_rate.fraction(), final.duration_us):
             raise StoreError("export_spec_mismatch", "The preview export specification must match the saved sequence.")
@@ -79,6 +81,8 @@ class PreviewService:
             if asset.metadata.kind == "image":
                 images.add(asset_id)
         captions, warnings = track_from_sequence(sequence, revision.snapshot.transcripts)
+        if captions and (note := left_out_note(captions)):
+            warnings = [*warnings, note]
         if sequence.captured_clip:
             from app.storage.framing_service import captured_render_options
             captured_render_options(self.repository, sequence)
@@ -124,11 +128,15 @@ class PreviewService:
                 if with_sidecars:
                     ass_path = Path(attempt.path(".ass"))
                     options["capture_ass"] = ass_path.write_bytes
-                render_preview(sequence, paths, temporary, mode=request.mode, export_spec=final,
-                               captions=captions, image_asset_ids=images, **options)
-                metadata, media_type = inspect_asset(temporary)
+                with checked_render(temporary, EXPORT_VALIDATOR_VERSION) as validation:
+                    render_preview(sequence, paths, temporary, mode=request.mode, export_spec=final,
+                                   captions=captions, image_asset_ids=images, **options)
+                    checked = validation()
+                metadata, media_type = media_record(checked.metadata) if checked else inspect_asset(temporary)
                 asset = self.assets._record(temporary, metadata, media_type,
                     Provenance(origin="derived", parent_asset_ids=sorted(paths)))
+                if checked:
+                    checked.verify_hash(asset.sha256)
                 published, sidecars = [], {}
                 try:
                     self._publish(attempt, temporary, asset, paths, published)

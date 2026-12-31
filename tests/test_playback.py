@@ -167,6 +167,33 @@ def test_clean_preview_reuses_retained_media_and_keeps_exact_audio_caption_and_s
         assert record.sequence.items[0].source is None and record.sequence.items[1].timeline.start_us == 800003
 
 
+def test_preparing_playback_decodes_each_new_video_once(repo, media, monkeypatch):
+    from app.media import probe
+    job, output, *_ = saved_job(repo, media)
+    original, decodes = probe.run_process, []
+    def observe(arguments, **kwargs):
+        if "-count_frames" in arguments or list(arguments[-3:]) == ["-f", "null", "-"]:
+            decodes.append(arguments)
+        return original(arguments, **kwargs)
+    monkeypatch.setattr(probe, "run_process", observe)
+    monkeypatch.setattr("app.media.export.run_process", observe, raising=False)
+    record = PlaybackService(repo).prepare(job.id, output, job.revision)
+    assert len(decodes) == 1 + bool(record.captioned_asset_id)
+
+
+def test_left_out_captions_are_named_on_the_result(repo, media):
+    from app.domain.hashing import digest
+    job, output, *_ = saved_job(repo, media)
+    service = PlaybackService(repo)
+    recipe = service._recipe(job, output)
+    groups = [group.model_copy(update={"text": "یہ اچھا", "words": [], "word_ids": []}) if number == 0 else group
+              for number, group in enumerate(recipe.captions.groups)]
+    changed = recipe.model_copy(update={"captions": recipe.captions.model_copy(update={"groups": groups})})
+    assert not any("missing from the video" in warning for warning in service._manifest(recipe).warnings)
+    assert "1 caption is missing from the video, because the caption fonts do not have its letters." in service._manifest(changed).warnings
+    assert service._manifest(changed).captions.groups[0].text == "یہ اچھا" and digest(recipe) != digest(changed)
+
+
 def test_captured_preview_survives_project_edits_database_restart_and_never_rerenders_cached_work(repo, media, monkeypatch):
     job, output, original, _ = saved_job(repo, media)
     service = PlaybackService(repo)

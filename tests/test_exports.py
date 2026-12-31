@@ -312,6 +312,86 @@ def test_late_seek_matches_sequential_decode_on_offset_source_and_audio_tail(env
     np.testing.assert_array_equal(pcm(fast), pcm(reference))
 
 
+def late_sound(folder, name, codec, *options):
+    """Twelve seconds in which the pitch of the sound rises every second, so any wrong moment is heard."""
+    path = folder / name
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=24:duration=12",
+                 "-f", "lavfi", "-i", "aevalsrc='.3*sin(2*PI*(300*t+50*t*t))':s=48000:d=12", "-c:v", "libx264", "-g", "48",
+                 "-c:a", codec, *options, str(path)])
+    return path
+
+
+def sound_delay(samples, reference):
+    """How many samples the first sound comes after the second, from the best match."""
+    size = 2 * len(reference)
+    match = np.fft.irfft(np.fft.rfft(samples, size) * np.conj(np.fft.rfft(reference, size)), size)
+    at = int(np.argmax(match))
+    return at - size if at > size // 2 else at
+
+
+@pytest.mark.parametrize("name,codec,options", [
+    ("aac.mp4", "aac", ()),
+    ("aac.mkv", "aac", ()),
+    ("opus.webm.mkv", "libopus", ()),
+    ("late-start.mkv", "aac", ("-output_ts_offset", "5")),
+    ("late-start.mp4", "aac", ("-output_ts_offset", "5")),
+    ("uneven.mp4", "aac", ("-vf", "select='not(eq(mod(n,7),3))'", "-fps_mode", "vfr")),
+    ("44100.mkv", "aac", ("-ar", "44100")),
+])
+def test_the_sound_jumps_to_a_late_clip_and_stays_in_sync(environment, monkeypatch, name, codec, options):
+    from app.media import export
+
+    source = late_sound(environment.directory("uploads"), name, codec, *options)
+    render, commands, jump = export.render_media, [], True
+
+    def spy(arguments, *args, **kwargs):
+        arguments = list(arguments)
+        inputs = [index for index, value in enumerate(arguments) if value == "-i"]
+        assert len(inputs) == 2 and arguments[inputs[1] - 1] == "-noaccurate_seek", "the sound is read from the start"
+        assert arguments[inputs[1] - 2] == "6.000000"
+        if not jump:
+            del arguments[inputs[1] - 3:inputs[1]]
+        commands.append(arguments)
+        return render(arguments, *args, **kwargs)
+
+    monkeypatch.setattr(export, "render_media", spy)
+    spec = ExportSpec(width=96, height=64, duration_us=2_000_000, preset="ultrafast")
+    quick = render_source(source, destination(environment, "quick.mp4"), spec, source_start_us=8_000_000)
+    jump = False
+    slow = render_source(source, destination(environment, "slow.mp4"), spec, source_start_us=8_000_000)
+    assert commands[0].count("-ss") == 2 and commands[1].count("-ss") == 1
+    np.testing.assert_array_equal(rgb(quick), rgb(slow))
+    quick, slow = pcm(quick), pcm(slow)
+    assert len(quick) == len(slow) and rms(slow) > .1
+    # MKV keeps times in whole milliseconds, so two honest readings can differ by one (48 samples).
+    # Nobody hears that, and one picture lasts 33.
+    assert abs(sound_delay(quick, slow)) <= 48
+
+
+def test_sound_that_ended_before_a_late_clip_stays_silent(environment):
+    source = environment.directory("uploads") / "short-sound.mkv"
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=24:duration=12",
+                 "-f", "lavfi", "-i", "sine=duration=3", "-c:v", "libx264", "-g", "48", "-c:a", "aac", str(source)])
+    output = render_source(source, destination(environment), ExportSpec(width=96, height=64, duration_us=1_000_000, preset="ultrafast"),
+                           source_start_us=8_000_000)
+    samples = pcm(output)
+    assert len(samples) >= 48000 and rms(samples) < .001
+
+
+def test_sound_files_without_exact_times_are_read_from_the_start(environment, monkeypatch):
+    from app.media import export
+
+    folder, render, commands = environment.directory("uploads"), export.render_media, []
+    video = late_sound(folder, "video.mp4", "aac")
+    music = folder / "music.mp3"
+    run_process([binary("ffmpeg"), "-v", "error", "-i", str(video), "-vn", "-c:a", "libmp3lame", "-q:a", "5", str(music)])
+    monkeypatch.setattr(export, "render_media", lambda arguments, *args, **kwargs: (
+        commands.append([str(a) for a in arguments]), render(arguments, *args, **kwargs))[1])
+    render_source(video, destination(environment), ExportSpec(width=96, height=64, duration_us=1_000_000, preset="ultrafast"),
+                  source_start_us=0, audio_path=music, audio_start_us=8_000_000)
+    assert "-ss" not in commands[0]
+
+
 @pytest.mark.parametrize("sample_rate", [44100, 48000])
 def test_looped_background_uses_narration_duration_and_independent_audio_grid(environment, media, sample_rate):
     duration = probe_media(media / "narration.wav").duration_us

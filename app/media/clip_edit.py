@@ -71,6 +71,21 @@ def reviewed_shots(automatic, source, sequence_id, asset_id):
     return items
 
 
+def added_ids(sequence_id):
+    """The items that `reviewed_shots` makes for seconds outside the captured clip, and where the clip's own shots lie."""
+    return {digest({"sequence": sequence_id, "source_part": part})[:32]: neighbour for part, neighbour in (("before", "after"), ("after", "before"))}
+
+
+def continued_crop(item, neighbour, *, at_end):
+    """Show an added part exactly as the neighbouring shot is shown where they meet."""
+    duration = item.timeline.end_us - item.timeline.start_us
+    key = neighbour.crop and crop_at(neighbour.crop, neighbour.timeline.end_us - neighbour.timeline.start_us - 1 if at_end else 0)
+    faces = [region.model_copy(update={"timeline": Interval(start_us=0, end_us=duration)})
+             for region in neighbour.protected_regions if (region.role, region.origin) == ("face", "automatic")] if neighbour.panels else []
+    return item.model_copy(update={"framing": neighbour.framing or "fill", "crop": [key] if key else [], "panels": neighbour.panels,
+                                   "protected_regions": faces})
+
+
 def saved_shots(items, previous, origin):
     corrections = {item.id: item for item in previous if item.framing_override}
     return [rebase_shot(corrections[item.id], item.source, origin)

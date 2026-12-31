@@ -136,14 +136,19 @@ def test_codex_uses_local_login_and_reports_completed_turns(monkeypatch, outcome
             return SimpleNamespace(returncode=1, stdout='{"type":"error","message":"usage limit reached"}', stderr="")
         events = [{"type": "item.completed", "item": {"type": "agent_message", "text": "[]"}}]
         if outcome == "success":
-            events.append({"type": "turn.completed", "usage": {"input_tokens": 13, "output_tokens": 2}})
+            events.append({"type": "turn.completed", "usage": {"input_tokens": 13, "cached_input_tokens": 11,
+                                                                 "output_tokens": 2, "reasoning_output_tokens": 1}})
         return SimpleNamespace(returncode=0, stdout="\n".join(map(json.dumps, events)), stderr="")
 
+    logged = []
+    monkeypatch.setattr("app.core.observability._emit", logged.append)
     monkeypatch.setattr("app.providers.codex_text.run_supervised", run)
     if outcome == "success":
         assert codex_completion(settings, "quoted words", max_tokens=100, json_output=True, timeout=10, receipt=receipt) == "[]"
+        tokens, = [event for event in logged if event["event"] == "model_tokens"]
+        assert (tokens["cached_input_units"], tokens["reasoning_output_units"]) == (11, 1)
         assert (receipt.usage.input_units, receipt.usage.output_units) == (13, 2)
     else:
         with pytest.raises(ProviderError) as error:
             codex_completion(settings, "quoted words", max_tokens=100, json_output=True, timeout=10, receipt=receipt)
-        assert error.value.code == ("provider_rate_limited" if outcome == "quota" else "provider_request_failed")
+        assert error.value.code == ("provider_usage_limit" if outcome == "quota" else "provider_request_failed")

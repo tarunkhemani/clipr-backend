@@ -24,12 +24,15 @@ from app.domain.base import new_id, utc_now
 from app.domain.execution import ExecutionCall, ExecutionUsage, ResourceStatus
 from app.domain.records import Asset
 from app.storage import tables as t
+from app.storage.database import begin_writing, is_busy, patient_writes
 from app.storage.repository import StoreError
 
 _execution = ContextVar("clipr_execution", default=None)
 _held_capacity = ContextVar("clipr_held_capacity", default=())
 _writer_connection = ContextVar("clipr_writer_connection", default=None)
 MEDIA_DIRECTORIES = ("uploads", "downloads", "clips", "shorts", "tmp")
+# Files are counted again this often while a step runs, and always before a file is added or published.
+COUNT_SECONDS = 1.0
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -40,6 +43,21 @@ def time_us(value):
 
 def current_execution():
     return _execution.get()
+
+
+def measured(function, *args, patience=2.0):
+    """Windows refuses access to a file for a moment while it is being deleted or scanned.
+
+    That says nothing about the job, so ask again. A lasting refusal is still an error.
+    """
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            return function(*args)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.02)
 
 
 @contextmanager
@@ -87,7 +105,7 @@ class ResourceService:
     @contextmanager
     def transaction(self):
         with committed_logs(), self.engine.connect() as connection:
-            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            begin_writing(connection)
             try:
                 yield connection
                 connection.commit()
@@ -310,8 +328,16 @@ class ResourceService:
         if storage and record.max_generated_bytes:
             paths = {r["path"]: r["directory"] for r in connection.execute(sa.select(t.execution_paths).where(
                 t.execution_paths.c.execution_id == record.id)).mappings()}
-            if self.owned_bytes(paths) > record.max_generated_bytes:
+            if measured(self.owned_bytes, paths) > record.max_generated_bytes:
                 raise StoreError("job_storage_budget", "This job exceeded its generated-media budget. Original assets are preserved.", 413)
+
+    def extend_deadline(self, connection, job_id, duration_us):
+        """Time spent waiting for something outside Clipr does not use up the job's own time."""
+        record, _ = self._record(connection, job_id)
+        record.deadline_at += timedelta(microseconds=max(0, duration_us))
+        connection.execute(t.executions.update().where(t.executions.c.id == record.id).values(
+            deadline_us=time_us(record.deadline_at), record=record.model_dump(mode="json")))
+        return record
 
     def finish_job(self, connection, job_id, state):
         row = connection.execute(sa.select(t.executions.c.record).where(t.executions.c.job_id == job_id)).scalar_one_or_none()
@@ -458,7 +484,7 @@ class ExecutionContext:
         self.lock, self.stopped = threading.RLock(), threading.Event()
         self.files_lock = threading.RLock()
         self.wait_lock = threading.Lock()
-        self.last_saved = self.last_global = self.last_owner = 0.0
+        self.last_saved = self.last_count = self.last_owner = float("-inf")
         self.waiters = {}
 
     def open(self):
@@ -472,15 +498,18 @@ class ExecutionContext:
     def _monitor(self):
         last_heartbeat = time.monotonic()
         while not self.stopped.wait(.1):
+            asked = time.monotonic()
             try:
                 # Keep an in-flight adapter's slot occupied even after its
                 # deadline. It is released only once the adapter has unwound.
                 if time.monotonic() - last_heartbeat >= self.service.settings.worker_heartbeat_seconds:
                     self.service.heartbeat(self)
-                    last_heartbeat = time.monotonic()
+                    last_heartbeat = asked
                 if self.failure is None:
                     self.check()
             except Exception as error:
+                if is_busy(error) and time.monotonic() - last_heartbeat < self.service.settings.worker_lease_seconds:
+                    continue  # The claim is still good. Ask again.
                 with self.lock:
                     self.failure = self.failure or error
 
@@ -520,14 +549,15 @@ class ExecutionContext:
             self.last_owner = now
         storage_limit = self.service.settings.local_max_storage_bytes
         with self.files_lock:
-            generated = self.service.owned_bytes(paths)
-            stored = self.service.stored_media_bytes() if storage_limit and (force or now - self.last_global >= .25) else self.stored_bytes
+            count = force or additional_bytes or now - self.last_count >= COUNT_SECONDS
+            if count:
+                self.generated_bytes = measured(self.service.owned_bytes, paths)
+                if storage_limit:
+                    self.stored_bytes = measured(self.service.stored_media_bytes)
+                self.last_count = time.monotonic()
+            generated, stored = self.generated_bytes, self.stored_bytes
         with self.lock:
-            self.generated_bytes = generated
             self.peak_bytes = max(self.peak_bytes, generated)
-            if force or now - self.last_global >= .25:
-                self.stored_bytes = stored
-                self.last_global = now
             save = persist and (force or now - self.last_saved >= .25)
             if save:
                 self.last_saved = now
@@ -538,7 +568,13 @@ class ExecutionContext:
         if (generated or additional_bytes) and shutil.disk_usage(self.service.store.root).free < additional_bytes + self.service.settings.import_disk_reserve_bytes:
             self.abort(StoreError("execution_disk_capacity", "Free disk space reached the configured media reserve.", 429, retryable=True))
         if save:
-            self.service.save_statistics(self)
+            try:
+                with patient_writes(0):
+                    self.service.save_statistics(self)
+            except sa.exc.OperationalError as error:
+                # These counts are saved again shortly. The heartbeat decides whether the claim is lost.
+                if not is_busy(error):
+                    raise
 
     @contextmanager
     def capacity(self, resource, *, key="", busy_code=None):
@@ -553,7 +589,7 @@ class ExecutionContext:
         waiting = False
         try:
             while True:
-                self.check(force=True)
+                self.check(force=not waiting)
                 lease_id = self.service.acquire(self, resource, key)
                 if lease_id is not None:
                     break
@@ -590,7 +626,7 @@ class ExecutionContext:
         if self.monitor:
             self.monitor.join(timeout=self.service.settings.worker_heartbeat_seconds + 1)
         with self.files_lock:
-            self.generated_bytes = self.service.owned_bytes(self.paths.copy())
+            self.generated_bytes = measured(self.service.owned_bytes, self.paths.copy())
         self.service.close(self, failed or self.failure is not None)
 
 

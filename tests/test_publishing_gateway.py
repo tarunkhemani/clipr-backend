@@ -96,6 +96,7 @@ def test_owner_session_through_caddy(repo, tmp_path, monkeypatch, platform, queu
             .replace("admin off", '\n\t'.join(("admin off", "auto_https disable_redirects", "skip_install_trust",
                      "servers {\n\t\tprotocols h1 h2\n\t}", f'storage file_system "{storage}"')))
             .replace("freeclip.studio", host)
+            .replace("/data/refused.log", (tmp_path / "refused.log").as_posix())
             .replace(f"{host} {{", f"{host} {{\n\tbind 127.0.0.1\n\ttls internal\n\tlog")
             .replace("127.0.0.1:8000", f"127.0.0.1:{port}")
             .replace("__OWNER_HASH__", password_hash)

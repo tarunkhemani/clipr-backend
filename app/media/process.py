@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from app.media.errors import MediaError
 
 _stage_cancel = ContextVar("clipr_stage_cancel", default=None)
+_beside_import = ContextVar("clipr_beside_import", default=False)
 
 
 @contextmanager
@@ -25,8 +26,25 @@ def process_scope(cancel):
         _stage_cancel.reset(token)
 
 
+@contextmanager
+def beside_import():
+    """Media steps in here belong to a running import, so they leave the render place to previews and Review cut."""
+    token = _beside_import.set(True)
+    try:
+        yield
+    finally:
+        _beside_import.reset(token)
+
+
 def current_cancel():
     return _stage_cancel.get()
+
+
+def check_cancelled():
+    """For pauses between media steps and requests, so that they end as soon as nobody waits for their result."""
+    cancel = current_cancel()
+    if cancel is not None and cancel.is_set():
+        raise MediaError("process_cancelled", "Media processing was cancelled.")
 
 
 class _WindowsJob:
@@ -83,7 +101,7 @@ class ProcessResult:
 
 def run_process(args: Sequence[str], *, timeout: float = 120, cancel: threading.Event | None = None,
                 progress: Callable[[str], None] | None = None, capture_limit: int = 2_000_000,
-                monitor: Callable[[], None] | None = None) -> ProcessResult:
+                monitor: Callable[[], None] | None = None, resource: str = "render") -> ProcessResult:
     from app.storage.resource_service import capacity, current_execution, execution_timeout
     context = current_execution()
     def supervise():
@@ -91,7 +109,7 @@ def run_process(args: Sequence[str], *, timeout: float = 120, cancel: threading.
             context.check()
         if monitor is not None:
             monitor()
-    with capacity("render"):
+    with capacity("import" if _beside_import.get() and resource == "render" else resource):
         if context is not None:
             context.check(force=True)
         result = run_supervised(args, timeout=execution_timeout(timeout), cancel=cancel, progress=progress,
@@ -113,6 +131,7 @@ def run_supervised(args: Sequence[str], *, timeout: float = 120, cancel: threadi
     process = job = None
     threads = []
     tails = [bytearray(), bytearray()]
+    stopped = None
     try:
         if os.name == "nt":
             job = _WindowsJob()
@@ -152,7 +171,8 @@ def run_supervised(args: Sequence[str], *, timeout: float = 120, cancel: threadi
             if cancel is not None and cancel.is_set():
                 raise MediaError("process_cancelled", "Media processing was cancelled.")
             if time.monotonic() - start >= timeout:
-                raise MediaError("process_timeout", "Media processing exceeded its time limit.", retryable=True)
+                stopped = MediaError("process_timeout", "Media processing exceeded its time limit.", retryable=True)
+                raise stopped
             try:
                 process.wait(timeout=min(0.05, timeout))
             except subprocess.TimeoutExpired:
@@ -177,6 +197,8 @@ def run_supervised(args: Sequence[str], *, timeout: float = 120, cancel: threadi
             for stream in (process.stdout, process.stderr):
                 if stream:
                     stream.close()
+        if stopped is not None:
+            stopped.diagnostics = tails[1][-8000:].decode("utf-8", errors="replace")
     result = ProcessResult(process.returncode, tails[0].decode("utf-8", errors="replace"), tails[1].decode("utf-8", errors="replace"), time.monotonic() - start)
     if check and result.returncode:
         raise MediaError("process_failed", "The media process failed.", diagnostics=result.stderr[-8000:])

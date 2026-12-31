@@ -64,6 +64,13 @@ def render_validation(path, version, *, required=None):
         return checked
 
 
+@contextmanager
+def checked_render(path, version):
+    """Yield a function that returns what is known of a render made inside, or None when it was not checked."""
+    with capture_renders(clip_validation=True):
+        yield lambda: render_validation(path, version)
+
+
 def record_render(path, sequence, paths, spec, *, captions, fit, loop_asset_ids, image_asset_ids, crop_x, caption_exclusions, gameplay_rate="1/1"):
     records = _renders.get()
     if records is not None:

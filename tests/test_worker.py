@@ -150,7 +150,15 @@ def test_slow_checkpoint_allows_heartbeat_and_cancellation(repo, monkeypatch, st
         other.close()
 
 
-def test_interrupted_import_recovers_only_its_own_verified_source(repo, media, monkeypatch):
+def reuse_file_checks(monkeypatch, reuse):
+    """The switch as it is by default, and off as in earlier versions."""
+    monkeypatch.setenv("CLIPR_REUSE_FILE_CHECKS", str(reuse).lower())
+    get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+def test_interrupted_import_recovers_only_its_own_verified_source(repo, media, monkeypatch, reuse):
+    reuse_file_checks(monkeypatch, reuse)
     from app.domain.records import Provenance
     from app.storage import asset_service
 
@@ -188,10 +196,12 @@ def test_interrupted_import_recovers_only_its_own_verified_source(repo, media, m
         reads.append(path)
         return sha256_file(path)
     monkeypatch.setattr(asset_service, "sha256_file", verify)
+    time.sleep(.15)  # A file that changed a moment ago is always read again.
     assert retry.run_once()
     assert queue.results(job.id)["import"].artifact_ids == [source.id]
     path = repo.asset_path(source.id)[1]
-    assert reads == [path, path]  # Recovery and independent checkpoint verification.
+    # Recovery and independent checkpoint verification.
+    assert reads == ([path] if reuse else [path, path])
     change_file_without_changing_size_or_mtime(path)
     assert assets.interrupted_youtube_source(job.id, url) is None
 
@@ -565,8 +575,8 @@ def test_automatic_clip_reuses_only_completed_validation_for_unchanged_bytes(rep
                        WorkPlan(workflow="clip_extraction", stages=["render"]))
     source = repo.asset_path(original.id)[1]
     directory = repo.store.root / "clips" / job.id
-    decodes, count_frames = [], []
-    decode, count, extract = probe.run_process, export.run_process, clipper.extract_clip
+    decodes, extract = [], clipper.extract_clip
+    decode = probe.run_process
     validate_export = export.validate_export
 
     def observe_decode(args, **kwargs):
@@ -574,17 +584,13 @@ def test_automatic_clip_reuses_only_completed_validation_for_unchanged_bytes(rep
             decodes.append(args)
         return decode(args, **kwargs)
 
-    def observe_count(args, **kwargs):
-        if "-count_frames" in args:
-            count_frames.append(args)
-        return count(args, **kwargs)
-
-    def verify_export(*args):
-        validate_export(*args)
+    def verify_export(media, pictures, *args):
+        validate_export(media, pictures, *args)
         if fault == "interrupted_validation":
             raise MediaError("validation_interrupted", "Fixture interrupted export checks.", stage="validation")
         if fault == "changed_during_validation":
-            change_file_without_changing_size_or_mtime(args[0])
+            made, = (repo.store.root / "tmp").glob("*/*.mp4")
+            change_file_without_changing_size_or_mtime(made)
 
     def alter(path):
         if fault.endswith("_changed"):
@@ -613,12 +619,11 @@ def test_automatic_clip_reuses_only_completed_validation_for_unchanged_bytes(rep
             return clip_results(context, [item])
 
     monkeypatch.setattr(probe, "run_process", observe_decode)
-    monkeypatch.setattr(export, "run_process", observe_count)
     monkeypatch.setattr(export, "validate_export", verify_export)
     monkeypatch.setattr(clipper, "extract_clip", after_validation)
     assert Worker(repo, handler=render).run_once()
     job = repo.get_job(job.id)
-    assert len(decodes) == len(count_frames) == 1
+    assert len(decodes) == 1  # It also counts the pictures.
     if fault in {"none", "silent"}:
         assert job.state == "completed"
         asset, path = AssetService(repo).resolve(repo.resolve_alias("clip", job.id, 1))
@@ -639,8 +644,10 @@ def test_automatic_clip_reuses_only_completed_validation_for_unchanged_bytes(rep
     assert not list((repo.store.root / "tmp").iterdir())
 
 
+@pytest.mark.parametrize("reuse", [True, False])
 @pytest.mark.parametrize("fault", ["same_size", "missing"])
-def test_checkpoint_hash_reuse_is_local_to_one_verification(repo, media, monkeypatch, fault):
+def test_checkpoint_hash_reuse_notices_a_changed_file(repo, media, monkeypatch, fault, reuse):
+    reuse_file_checks(monkeypatch, reuse)
     from app.storage import asset_service
 
     project_id, revision, source = saved(repo, media)
@@ -660,6 +667,8 @@ def test_checkpoint_hash_reuse_is_local_to_one_verification(repo, media, monkeyp
         return sha256_file(file)
 
     monkeypatch.setattr(asset_service, "sha256_file", observe)
+    time.sleep(.15)
+    monkeypatch.setattr(asset_service, "_process_checks", asset_service.FileChecks())  # As after a restart.
     queue.validate_results(claim)
     assert reads == [path]  # Project revision and both completed stages refer to it.
     if fault == "same_size":

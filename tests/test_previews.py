@@ -149,6 +149,49 @@ def test_decoded_exact_preview_matches_export_and_draft_keeps_audio_clocks_and_s
     assert not list((repo.store.root / "tmp").iterdir())
 
 
+@pytest.fixture
+def decodes(monkeypatch):
+    """Every complete reading of a finished file."""
+    from app.media import process
+    original, commands = process.run_process, []
+    def observe(arguments, **kwargs):
+        if "-count_frames" in arguments or list(arguments[-3:]) == ["-f", "null", "-"]:
+            commands.append(list(arguments))
+        return original(arguments, **kwargs)
+    monkeypatch.setattr("app.media.probe.run_process", observe)
+    monkeypatch.setattr("app.media.export.run_process", observe, raising=False)
+    return commands
+
+
+@pytest.mark.parametrize("kind", ["preview", "export"])
+def test_a_finished_file_is_decoded_once(repo, media, decodes, kind):
+    from app.storage.asset_service import inspect_asset
+    project_id, revision, _, _ = saved(repo, media)
+    request = PreviewRequest(revision=revision.revision, sequence_id=revision.snapshot.sequences[0].id, mode="exact")
+    decodes.clear()
+    service = PreviewService(repo)
+    result = service.create(project_id, request) if kind == "preview" else service.create_export(project_id, request)
+    assert len(decodes) == 1
+    asset, path = repo.asset_path(result.asset_id)
+    assert inspect_asset(path) == (asset.metadata, asset.media_type) and sha256_file(path) == asset.sha256
+
+
+def test_a_render_with_a_missing_picture_is_still_refused(repo, media, monkeypatch):
+    from app.media import probe
+    validate = probe.validate_media
+    def one_less(path, *, pictures=None, **options):
+        metadata = validate(path, pictures=pictures, **options)
+        if pictures:
+            pictures[0] -= 1
+        return metadata
+    project_id, revision, _, _ = saved(repo, media)
+    monkeypatch.setattr(probe, "validate_media", one_less)
+    with pytest.raises(MediaError) as error:
+        PreviewService(repo).create(project_id, PreviewRequest(revision=revision.revision,
+                                                               sequence_id=revision.snapshot.sequences[0].id, mode="exact"))
+    assert error.value.code == "export_video_timing"
+
+
 def test_preview_cache_persists_after_restart_and_old_revision_survives_new_edits(repo, media, encodes):
     project_id, revision, source, visual = saved(repo, media)
     sequence = revision.snapshot.sequences[0]

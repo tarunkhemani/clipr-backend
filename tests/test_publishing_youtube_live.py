@@ -74,7 +74,8 @@ def queue_clip(repo, client, worker, payload, consent):
     claim = claim_render(worker.queue, job_id)
     asset, path = media_fixture(repo, payload)
     worker.queue.register_asset(claim, asset, path, alias=("clip", job_id, 1),
-        clip_card=dict(clip_number=1, title="Who won <the race>?", selection_method="ranked"))
+        clip_card=dict(clip_number=1, title="Who won <the race>?", selection_method="ranked",
+                       recommendation=dict(source=dict(start_us=10_000_000, end_us=40_000_000))))
     complete_render(worker.queue, claim)
     return receipt
 
@@ -101,6 +102,8 @@ def test_queue_posts_a_public_short(repo, live, portrait, both):
     consent = dict(youtube=SHORT) if both else dict(youtube=SHORT, account=None)
     queue_clip(repo, client, worker, portrait, consent)
     publisher.run_once()
+    # The same clip on the other platform is not a repeat.
+    assert not any("repeats" in item for item in client.get(PREFIX + "/overview").json()[0]["reels"])
     publisher.run_once()
     entry, = client.get(PREFIX + "/overview").json()
     reels = {item["platform"]: item for item in entry["reels"]}
@@ -128,6 +131,17 @@ def test_video_that_google_keeps_private_needs_review(repo, live, portrait):
     short, = client.get(PREFIX + "/overview").json()[0]["reels"]
     assert (short["state"], short["reason"], short["link"]) == ("needs_review", "visibility_mismatch", None)
     identity.clock.now += timedelta(hours=2)
+    publisher.run_once()
+    assert sum(call[0] == "POST" for call in google.calls) == 1
+    # The owner can settle it, but a Short is never uploaded a second time.
+    entry, = client.get(PREFIX + "/overview").json()
+    short, = entry["reels"]
+    assert "posted" in short["actions"] and "missing" in short["actions"] and "repost" not in short["actions"]
+    url = f"{PREFIX}/queue/{entry['receipt']['sequence']}/reels/{short['id']}/answer"
+    body = dict(version=short["version"], confirmed=True)
+    assert client.post(url, json=dict(body, action="repost")).status_code == 409
+    assert client.post(url, json=dict(body, action="missing")).status_code == 204
+    assert rows(repo, t.publishing_deliveries)[0].state == "failed"
     publisher.run_once()
     assert sum(call[0] == "POST" for call in google.calls) == 1
 

@@ -1,0 +1,41 @@
+name: Tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      everything:
+        description: Run the slow tests too (over an hour)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  quick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CLIPR_ENV_FILE: ""
+      CLIPR_FFMPEG: /usr/bin/ffmpeg
+      CLIPR_FFPROBE: /usr/bin/ffprobe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.11"
+          enable-cache: true
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+      - run: uv sync --locked
+      - run: uv run python -m tools.generate_fixtures
+      - name: Quick tests
+        run: uv run pytest -q -m "not slow"
+      - name: One full-size clip on Linux
+        run: uv run pytest -q tests/test_publishing_workflow.py -k intake_runs
+      - name: Slow tests
+        if: ${{ inputs.everything }}
+        timeout-minutes: 180
+        run: uv run pytest -q -m slow

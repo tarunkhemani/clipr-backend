@@ -456,7 +456,7 @@ def test_job_outcomes_and_item_failures(media, api, monkeypatch, outcome):
     try:
         repo = Repository(database)
         asset = AssetService(repo).import_source_path(media / "landscape_audio.mp4")
-        monkeypatch.setattr(workflows, "publish_creation", lambda *args, saved_recipe=None: asset)
+        monkeypatch.setattr(workflows, "publish_creation", lambda *args, saved_recipe=None, shot_people=None: asset)
         queue = JobQueue(repo)
         project = repo.create_project(ProjectCreate(name="Aggregation fixture"))
         submitted = queue.submit(JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="fixture"),
@@ -500,3 +500,24 @@ def test_downloads_reject_invalid_paths_and_corrupt_outputs(media, media_env, ap
         import sqlalchemy as sa
         with api.app.state.repository.engine.connect() as connection:
             assert connection.execute(sa.select(sa.func.count()).select_from(tables.job_admissions)).scalar_one() == 0
+
+
+@pytest.mark.parametrize("lasting", [False, True])
+def test_a_path_that_briefly_resolves_elsewhere_is_checked_again(tmp_path, monkeypatch, lasting):
+    """Windows gives a file another location while it is being deleted. A real escape is still refused."""
+    from app.media.assets import AssetStore
+    store = AssetStore(tmp_path)
+    target, real, answers = tmp_path / "clips" / "clip.mp4", Path.resolve, []
+
+    def resolve(path, strict=False):
+        if path == target and (lasting or not answers):
+            answers.append(path)
+            return real(tmp_path.parent / "elsewhere" / "clip.mp4")
+        return real(path, strict)
+    monkeypatch.setattr(Path, "resolve", resolve)
+    if lasting:
+        with pytest.raises(MediaError) as error:
+            store.check(target)
+        assert error.value.code == "unsafe_storage_path" and len(answers) == 5
+    else:
+        assert store.check(target) == target and len(answers) == 1

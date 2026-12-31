@@ -21,7 +21,10 @@ from app.domain.timeline import (CapturedClip, CropKeyframe, FramingRegion, Fram
 from app.media.ass_captions import render_ass
 from app.media.arcade_split import picture_spec
 from app.media.captions import track_from_sequence
-from app.media.clip_edit import caption_cues, reviewed_shots
+from app.core.settings import get_settings
+from app.media.clip_edit import added_ids, caption_cues, continued_crop, rebase_shot, reviewed_shots
+from app.media.errors import MediaError
+from app.media.export import layout_item
 from app.media.framing import fills_picture, framing_filters, layout_mode, panel_filters, reserved_panels, resized_crop_x
 from app.media.framing_regions import project_sequence_regions
 from app.media.probe import probe_media
@@ -31,6 +34,9 @@ from app.storage.playback_service import PlaybackService, clip_edit_sequence
 from app.storage.repository import StoreError
 from app.storage import tables as t
 from app.worker.queue import JobQueue
+
+
+MAX_ITEMS = 60  # An export takes at most 64 parts.
 
 
 def matches(sequence, capture):
@@ -53,9 +59,31 @@ def geometry_for_asset(asset):
         rotation_degrees=round((media.rotation or 0) / 90) * 90 % 360)
 
 
-def _subjects(items, samples):
+def people_in(item, shots):
+    """The shot that was planned for an item of a clip, with the people Clipr followed in it, or None."""
+    return next((shot for shot in shots if shot["source"]["start_us"] <= item.source.start_us
+                 and item.source.end_us <= shot["source"]["end_us"]), None)
+
+
+def planned_shots(repository, capture):
+    """What was saved about each shot when a clip was planned: its people, the crop for the other picture and the rows that were used."""
+    render = JobQueue(repository).results(capture.job_id).get("render")
+    clip = next((clip for clip in (render.data.get("clips", []) if render else []) if clip.get("asset_id") == capture.output_asset_id), None)
+    return render.data.get("shot_people", {}).get(str(clip["clip_number"]), []) if clip else []
+
+
+def used_rows(shots):
+    """The upper part of the picture that a clip shows, without the subtitles that are part of the video."""
+    return next((shot["kept"] for shot in shots if "kept" in shot), 1)
+
+
+def _subjects(items, samples, shots=()):
     subjects = []
     for item in items:
+        if shot := people_in(item, shots):
+            subjects.extend(FramingSubject(item_id=item.id, subject_id=person["id"], box=ProtectedArea.model_validate(person["box"]))
+                            for person in shot["people"])
+            continue
         boxes = defaultdict(list)
         for sample in samples:
             if item.source.start_us <= sample["source_us"] < item.source.end_us:
@@ -72,6 +100,7 @@ def _reset_sequence(repository, automatic, saved):
     source = saved.reviewed_cut.source
     items = reviewed_shots(automatic.items, source, automatic.id, saved.reviewed_cut.source_asset_id)
     items = shaped_shots(repository, automatic, items, saved.arcade_loop)
+    items = _reset_added(repository, automatic, items, saved)
     return saved.model_copy(update={"items": items, "captured_clip": automatic.captured_clip})
 
 
@@ -86,17 +115,105 @@ def shaped_shots(repository, automatic, items, arcade_loop):
         return items
     from app.media.clip_framing import refit_crops
     _, path = AssetService(repository).resolve(automatic.captured_clip.source_asset_id)
-    return refit_crops(items, probe_media(path, required=("video",)).video, picture_spec(ExportSpec.from_sequence(automatic), arcade_loop))
+    video, shots = probe_media(path, required=("video",)).video, planned_shots(repository, automatic.captured_clip)
+    picture, result = picture_spec(ExportSpec.from_sequence(automatic), arcade_loop), []
+    for item in items:
+        shot = people_in(item, shots)
+        if shot and shot.get("other"):
+            planned = layout_item({"source": shot["source"], "crop": [], **shot["other"]}, item.asset_id, shot["source"]["start_us"])
+            planned = planned.model_copy(update={"id": item.id})
+            result.append(rebase_shot(planned, item.source, item.source.start_us - item.timeline.start_us))
+        else:  # Added seconds, and clips from before both crops were saved.
+            result.extend(refit_crops([item], video, picture, kept=used_rows(shots)))
+    return result
 
 
-def halves_clear_of_captions(sequence, spec, video, captions):
+def captions_beside_faces(repository, sequence, spec, video, captions):
+    """Keep captions off faces after an edit, in clips that were planned that way. Only where they find room."""
+    from app.media.clip_framing import marked_items, without_marks
+    capture = sequence.captured_clip
+    plan = JobQueue(repository).plan_for(capture.job_id) if capture else None
+    if not plan or "clip_caption_faces" not in plan.versions:
+        return sequence
+    recipe = PlaybackService(repository)._data(capture.recipe_asset_id, RenderRecipe)
+    items = marked_items(sequence.items, planned_shots(repository, capture), captions, video, picture_spec(spec, sequence.arcade_loop),
+                         spec.height, other=bool(sequence.arcade_loop) != bool(recipe.sequence.arcade_loop))
+    marked = sequence.model_copy(update={"items": items})
+    try:
+        validate_clip_layout(marked, spec, video, captions)
+    except (StoreError, MediaError):
+        return sequence.model_copy(update={"items": [without_marks(item) for item in items]})
+    return marked
+
+
+def plans_added_seconds(repository, job_id):
+    return get_settings().plan_added_seconds and has_shot_crops(repository, job_id)
+
+
+def framed_additions(repository, automatic, items, source, arcade_loop):
+    """Find the shots in seconds that were added to a clip. Returns the items and, by id, the neighbour a part continues."""
+    from app.media.clip_framing import plan_added
+    sides, result, continues = added_ids(automatic.id), [], {}
+    asset, path = AssetService(repository).resolve(automatic.captured_clip.source_asset_id)
+    kept = used_rows(planned_shots(repository, automatic.captured_clip))
+    picture = picture_spec(ExportSpec.from_sequence(automatic), arcade_loop)
+    for number, item in enumerate(items):
+        if item.id not in sides:
+            result.append(item)
+            continue
+        beside = number + 1 if sides[item.id] == "after" else number - 1
+        neighbour = items[beside] if 0 <= beside < len(items) else None
+        parts = plan_added(path, asset.sha256, source, picture, item, neighbour=sides[item.id] if neighbour else None, kept=kept)
+        if len(items) + len(parts) > MAX_ITEMS:
+            parts = [(item.model_copy(update={"framing": "fill"}), neighbour is not None)]
+        # Count away from the clip, so that a correction stays with its shot when the clip gets longer again.
+        order = -1 if sides[item.id] == "after" else 1
+        named = [(part.model_copy(update={"id": digest({"added": item.id, "part": count})[:32] if count else item.id}), joined)
+                 for count, (part, joined) in enumerate(parts[::order])]
+        result.extend(part for part, _ in named[::order])
+        continues.update({part.id: neighbour.id for part, joined in named if joined})
+    return result, continues
+
+
+def continue_neighbours(items, continues):
+    """Parts of the same shot are shown alike, also when the neighbour was corrected by hand."""
+    by_id, places = {item.id: item for item in items}, {item.id: number for number, item in enumerate(items)}
+    return [continued_crop(item, by_id[continues[item.id]], at_end=places[continues[item.id]] < places[item.id])
+            if item.id in continues and item.framing_override is None else item for item in items]
+
+
+def _reset_added(repository, automatic, items, saved):
+    """The automatic framing of added seconds. It is what was saved, except where somebody corrected it."""
+    captured = {item.id: item for item in items if item.id not in added_ids(automatic.id)}
+    if not captured.keys() <= {item.id for item in saved.items}:
+        return items
+    replaced, planned = {}, None
+    for item in saved.items:
+        if item.id in captured:
+            continue
+        if item.framing_override is None:
+            replaced[item.id] = item
+            continue
+        if planned is None:
+            planned = {}
+            if plans_added_seconds(repository, automatic.captured_clip.job_id):
+                parts, continues = framed_additions(repository, automatic, items, saved.reviewed_cut.source, saved.arcade_loop)
+                shown = {item.id: item for item in saved.items if item.id in captured}
+                planned = {part.id: part for part in continue_neighbours([shown.get(part.id, part) for part in parts], continues)}
+        found = planned.get(item.id)
+        replaced[item.id] = found if found and found.source == item.source else SequenceItem(
+            id=item.id, asset_id=item.asset_id, source=item.source, timeline=item.timeline, framing="fit")
+    return [captured.get(item.id) or replaced[item.id] for item in saved.items]
+
+
+def halves_clear_of_captions(sequence, spec, video, captions, kept=1):
     """Show one crop in shots where the captions would cover somebody in the two automatic halves."""
     from app.media.clip_framing import crowded_halves, refit_crops
     picture = picture_spec(spec, sequence.arcade_loop)
     items = list(sequence.items)
     for number in crowded_halves(items, captions, video, picture, spec.height):
         if items[number].framing_override is None:
-            items[number], = refit_crops([items[number]], video, picture, both_sides=False)
+            items[number], = refit_crops([items[number]], video, picture, both_sides=False, kept=kept)
     return sequence.model_copy(update={"items": items})
 
 
@@ -116,6 +233,18 @@ def validate_clip_layout(sequence, spec, video, captions):
     if captions:
         exclusions.extend(reserved_panels(sequence.items))
         render_ass(captions, canvas.width, canvas.height, layout_height=spec.height, exclusions=exclusions)
+
+
+KEPT_WHOLE = "These people do not fit in two halves. The full picture is kept; check both people at phone size."
+
+
+def shown_halves(sequence, item, spec, video, captions):
+    """Halves chosen by hand stay, also when the captions find no place clear of the faces."""
+    from app.media.clip_framing import crowded_halves, without_faces
+    if not crowded_halves([item], captions, video, picture_spec(spec, sequence.arcade_loop), spec.height):
+        return sequence
+    item = item.model_copy(update={"protected_regions": without_faces(item), "framing_review": "Captions can cover part of a face in this shot."})
+    return sequence.model_copy(update={"items": [item if entry.id == item.id else entry for entry in sequence.items]})
 
 
 class FramingService:
@@ -197,10 +326,11 @@ class FramingService:
             if [(group.text, group.timeline, group.word_ids, group.words) for group in restored.groups] != [
                     (group.text, group.timeline, group.word_ids, group.words) for group in recipe.captions.groups]:
                 raise StoreError("framing_caption_mismatch", "The captured caption words or timing disagree with the saved transcript.", 409)
-        return job, recipe, sequence, asset, transcript, samples, edit.revision
+        shots = render.data.get("shot_people", {}).get(str(clip["clip_number"]), [])
+        return job, recipe, sequence, asset, transcript, (samples, shots), edit.revision
 
     def _workspace(self, capture_data, edit_revision=None):
-        job, recipe, automatic, asset, _, samples, captured_revision = capture_data
+        job, recipe, automatic, asset, _, (samples, shots), captured_revision = capture_data
         project = self.repository.get_project(job.project_id)
         revision = self.repository.get_revision(job.project_id, edit_revision or captured_revision)
         sequence = _saved_sequence(revision, automatic) or automatic
@@ -226,22 +356,49 @@ class FramingService:
         return FramingWorkspace(job_id=job.id, project_id=job.project_id, job_revision=job.revision,
             output_asset_id=recipe.output_asset_id, cut_id=automatic.captured_clip.cut_id, recipe_hash=digest(recipe),
             edit_revision=revision.revision, current_revision=project.current_revision, saved=saved,
-             source_asset=asset, sequence=sequence, automatic_sequence=automatic, subjects=_subjects(sequence.items, samples)[:256],
+             source_asset=asset, sequence=sequence, automatic_sequence=automatic, subjects=_subjects(sequence.items, samples, shots)[:256],
             preview=preview, export_job=export_job)
 
     def read(self, job_id, output_id, revision, cut_id, *, edit_revision=None):
         return self._workspace(self._capture(job_id, output_id, revision, cut_id, edit_revision=edit_revision))
 
-    def _resolve(self, original, override, asset, subjects, samples, spec):
+    def _people_layout(self, original, override, shot, asset, spec, kept):
+        """One person, or everybody, as Clipr followed them when it planned the clip."""
+        from app.media.clip_framing import keep_both, refit_crops
+        video = probe_media(self.assets.resolve(asset.id)[1], required=("video",)).video
+        if override.mode == "both":
+            found = keep_both(shot["people"], video, spec, kept=kept)
+            if found is None:
+                return {"framing": "fit", "crop": [], "panels": [], "framing_review": KEPT_WHOLE}
+            layout, faces = found
+            whole = Interval(start_us=0, end_us=original.timeline.end_us - original.timeline.start_us)
+            return {**layout, "framing_review": None, "protected_regions": [FramingRegion(timeline=whole, role="face", origin="automatic",
+                box=ProtectedArea(x=x0, y=y0, width=x1 - x0, height=y1 - y0)) for x0, y0, x1, y1 in faces]}
+        person = next((person for person in shot["people"] if person["id"] == override.subject_id), None)
+        if person is None:
+            raise StoreError("framing_subject_mismatch", "Choose a subject observed in this captured shot.", 409)
+        source = Interval.model_validate(shot["source"])
+        item = SequenceItem(id=original.id, asset_id=original.asset_id, source=source, framing="manual", crop=person["crop"],
+                            timeline=Interval(start_us=0, end_us=source.end_us - source.start_us))
+        item, = refit_crops([rebase_shot(item, original.source, original.source.start_us)], video, spec, kept=kept)
+        return {"framing": item.framing, "crop": item.crop, "panels": [], "framing_review": None, "protected_regions": []}
+
+    def _resolve(self, original, override, asset, subjects, samples, spec, shots=()):
         if override is None:
             return original.model_copy(deep=True)
         duration = original.timeline.end_us - original.timeline.start_us
+        from app.media.clip_framing import without_marks
+        original = without_marks(original)  # The marks belong to the automatic crop.
         if fills_picture(original.panels):
             if override.mode == "both":
                 return original.model_copy(deep=True, update={"framing_override": override})
             # The faces were marked for the two halves. Another choice need not keep both of them.
             original = original.model_copy(update={"protected_regions": [
                 region for region in original.protected_regions if (region.role, region.origin) != ("face", "automatic")]})
+        shot = people_in(original, shots) if override.mode in {"both", "subject"} else None
+        if shot and len(shot["people"]) > (override.mode == "both") and not override.regions and not original.protected_regions:
+            layout = self._people_layout(original, override, shot, asset, spec, used_rows(shots))
+            return SequenceItem.model_validate({**original.model_dump(), **layout, "framing_override": override})
         screen = [region for region in original.protected_regions if region.role == "screen_result"]
         regions = [*original.protected_regions, *override.regions] if override.mode in {"fit", "fill"} else [*screen, *override.regions]
         framing, crop, panels, review = "fit", [], [], None
@@ -283,7 +440,7 @@ class FramingService:
     def save(self, job_id, output_id, request, *, client_id="local"):
         request = FramingSave.model_validate(request.model_dump())
         data = self._capture(job_id, output_id, request.revision, request.cut_id)
-        job, recipe, automatic, asset, transcript, samples, _ = data
+        job, recipe, automatic, asset, transcript, (samples, shots), _ = data
         if request.recipe_hash != digest(recipe):
             raise StoreError("framing_recipe_mismatch", "This correction belongs to another captured render. Reopen this clip's framing.", 409)
         request_hash = digest({"request": request.model_dump(mode="json"), "client_id": client_id})
@@ -307,7 +464,8 @@ class FramingService:
                 if original is None:
                     raise StoreError("framing_item_mismatch", "This correction belongs to another captured shot.", 409)
                 spec = ExportSpec.from_sequence(sequence)
-                resolved = self._resolve(original, request.override, asset, _subjects(reset.items, samples), samples, picture_spec(spec, sequence.arcade_loop))
+                resolved = self._resolve(original, request.override, asset, _subjects(reset.items, samples, shots), samples,
+                                         picture_spec(spec, sequence.arcade_loop), shots)
                 # Resolve from the automatic shot, never from an accumulating crop.
                 sequence.items = [resolved if item.id == original.id else item for item in sequence.items]
                 receipts = [*sequence.captured_clip.receipts, FramingSaveReceipt(save_id=request.save_id, client_id=client_id,
@@ -342,11 +500,32 @@ class FramingService:
                 snapshot.asset_ids = sorted(set(snapshot.asset_ids) | needed)
                 captions, _ = track_from_sequence(sequence, snapshot.transcripts)
                 video = probe_media(self.assets.resolve(asset.id)[1], required=("video",)).video
-                validate_clip_layout(sequence, spec, video, captions)
+                if request.override and request.override.mode == "both":
+                    sequence = shown_halves(sequence, resolved, spec, video, captions)
+                    snapshot.sequences = [sequence if entry.id == sequence.id else entry for entry in snapshot.sequences]
+                marked = sequence
+                try:
+                    validate_clip_layout(sequence, spec, video, captions)
+                except (StoreError, MediaError):
+                    # The new framing leaves no room to go around faces in the shots beside it.
+                    from app.media.clip_framing import without_marks
+                    sequence = sequence.model_copy(update={"items": [without_marks(item) for item in sequence.items]})
+                    if sequence == marked:
+                        raise
+                    validate_clip_layout(sequence, spec, video, captions)
+                    snapshot.sequences = [sequence if entry.id == sequence.id else entry for entry in snapshot.sequences]
                 initial_rates = None if existing else (sequence.id, OutputRates(recipe.clip_rate, recipe.gameplay_rate))
                 saved_revision = self.repository.save(job.project_id, current.revision, snapshot,
                     output_rates_change=initial_rates, connection=connection).revision
         return self._workspace(data, saved_revision)
+
+
+def captured_encoding(repository, sequence):
+    """An edited clip is compressed like the clip it was made from."""
+    if sequence.captured_clip is None:
+        return {}
+    spec = PlaybackService(repository)._data(sequence.captured_clip.recipe_asset_id, RenderRecipe).spec
+    return {"preset": spec.preset, "crf": spec.crf}
 
 
 def captured_render_options(repository, sequence):

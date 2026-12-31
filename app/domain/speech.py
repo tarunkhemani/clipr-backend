@@ -59,6 +59,11 @@ class SpeechAnalysis(Versioned):
                     and self.coverage.covered_intervals and self.coverage.gaps
                     and all(gap.reason == "boundary_conflict" for gap in self.coverage.gaps))
 
+    def is_second_reading_for(self, whole):
+        """A part that was read once more in a named language. The first reading let the provider find the language."""
+        return (whole.request.language is None and self.request.language is not None
+                and self.request.model_copy(update={"language": None}) == whole.request)
+
     @model_validator(mode="after")
     def result(self):
         if (self.outcome in {"failed", "partial"}) != (self.error is not None):

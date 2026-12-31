@@ -4,6 +4,8 @@ A hint makes Whisper spell names well, but it also makes it skip speech and hear
 So the reading without a hint stays the transcript. The hinted one can only respell a word when it heard a known
 name at that same place, the two sound alike, and the word was already written like a name.
 """
+from collections import Counter
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 import re
 
@@ -12,11 +14,15 @@ from app.domain.timeline import Interval
 from app.domain.video_background import COMMON
 from app.providers.word_timing import SHORTEST_WORD_US
 
-SPELLING_VERSION = "name-spelling-v1"
+SPELLING_VERSION = "name-spelling-v2"
 MIN_ALIKE = 0.8
 MIN_SOUNDS = 4  # Shorter skeletons fit too many ordinary words.
 MAX_NAME_WORDS = 3
 NEARBY_US = 1_500_000
+MIN_LETTERS = 0.5  # "Kassanat" shares most of its letters with "Kai Cenat". "South" does not.
+MIN_SPELLING_WINDOWS = 5
+SPELLING_WINDOW_EVERY_US = 600_000_000  # Longer videos get one for every ten minutes.
+SPELLING_WINDOW_US = 30_000_000  # What Whisper reads in one go.
 SOUNDS = (("ph", "f"), ("ck", "k"), ("sch", "s"), ("sh", "s"), ("x", "ks"), ("q", "k"), ("z", "s"), ("w", ""), ("h", ""), ("y", ""))
 
 
@@ -63,18 +69,114 @@ def _names(words, written, heard):
     return sorted(output)
 
 
-def may_misspell(words, hint):
-    """Whether some words sound like a known name without being spelled like it."""
+@dataclass(frozen=True)
+class Doubt:
+    """One to three words that were probably meant to be a known name."""
+    first: int
+    last: int
+    name: str
+    alike: float
+
+
+def doubtful_names(words, hint):
+    """Words that sound and look like a known name without being spelled like it, best first.
+
+    "Sit" and "Say that" also sound a little like "Cenat". They are ordinary words: they appear without a capital
+    elsewhere in the same recording, or their letters have little in common with the name.
+    """
     written, _ = known_names(hint)
-    keys = {key: sound(key) for key in written if len(sound(key)) >= 3}
+    keys = {key: name for key, name in written.items() if len(sound(key)) >= 3}
+    if not keys:
+        return []
+    plain = COMMON | {text_key(word.text) for word in words if word.text[:1].islower()}
+    known = {text_key(part) for name in written.values() for part in name}
+    found = []
     for length in range(1, MAX_NAME_WORDS + 1):
         for start in range(len(words) - length + 1):
-            if not words[start].text[:1].isupper():
+            part = words[start:start + length]
+            if any(not word.text[:1].isupper() for word in part) or any(word.text[-1:] in ".!?," for word in part[:-1]):
                 continue
-            joined = text_key("".join(word.text for word in words[start:start + length]))
-            if joined not in written and any(_alike(joined, key) for key in keys):
-                return True
-    return False
+            texts = [text_key(re.sub(r"['’]s\W*$", "", word.text)) for word in part]
+            joined = "".join(texts)
+            if joined in written or all(text in known for text in texts) or any(text in plain and text not in known for text in texts):
+                continue
+            ratio, name = max(((SequenceMatcher(None, joined, key, autojunk=False).ratio(), key)
+                               for key in keys if _alike(joined, key)), default=(0, ""))
+            if ratio >= MIN_LETTERS:
+                found.append(Doubt(start, start + length, name, round(ratio, 3)))
+    kept = []
+    for doubt in sorted(found, key=lambda d: (-d.alike, d.last - d.first, d.first)):
+        if not any(doubt.first < other.last and other.first < doubt.last for other in kept):
+            kept.append(doubt)
+    return kept
+
+
+def written_form(words):
+    return text_key("".join(re.sub(r"['’]s\W*$", "", word.text) for word in words))
+
+
+class SpellingPlan:
+    """Chooses the short stretches to read again, one at a time.
+
+    A name that was heard goes first. The others take turns, and are dropped after two readings without them.
+    """
+
+    def __init__(self, words, doubts, interval, window_us=SPELLING_WINDOW_US):
+        self.window_us = window_us
+        self.words, self.doubts, self.interval = words, doubts, interval
+        length = interval.end_us - interval.start_us
+        self.left = max(MIN_SPELLING_WINDOWS, -(-length // SPELLING_WINDOW_EVERY_US))
+        self.asked, self.missed, self.windows = Counter(), Counter(), []
+        self.doubt, self.corrections = None, {}
+
+    def _covered(self, doubt):
+        start, end = self.words[doubt.first].source.start_us, self.words[doubt.last - 1].source.end_us
+        return (written_form(self.words[doubt.first:doubt.last]) in self.corrections
+                or any(w.start_us <= start and end <= w.end_us for w in self.windows))
+
+    def next(self):
+        open_doubts = [d for d in self.doubts if self.missed[d.name] < 2 and not self._covered(d)]
+        if not self.left or not open_doubts:
+            return None
+        self.doubt = min(open_doubts, key=lambda d: (self.missed[d.name] >= 0, self.asked[d.name], -d.alike, d.first))
+        self.left -= 1
+        self.asked[self.doubt.name] += 1
+        start, end = self.words[self.doubt.first].source.start_us, self.words[self.doubt.last - 1].source.end_us
+        left = max(self.interval.start_us, min((start + end - self.window_us) // 2, self.interval.end_us - self.window_us))
+        self.windows.append(Interval(start_us=left, end_us=min(self.interval.end_us, left + self.window_us)))
+        return self.windows[-1]
+
+    def heard(self, report):
+        """`report` holds [before, after] for each word this reading corrected."""
+        for before, after in report:
+            texts = [re.sub(r"(?:['’]s)?\W*$", "", text) for text in after.split()]
+            self.corrections[text_key(re.sub(r"['’]s\W*$", "", before))] = texts
+        if report:
+            self.missed[self.doubt.name] = -len(self.doubts)  # Heard in this video, so every other place is worth a look.
+        else:
+            self.missed[self.doubt.name] += 1
+
+
+def respell_same(words, corrections):
+    """Use a confirmed spelling everywhere the name was written in the same wrong way.
+
+    `corrections` maps the written form to the texts of the name.
+    """
+    output, index, count = [], 0, 0
+    while index < len(words):
+        for length in range(MAX_NAME_WORDS, 0, -1):
+            old = words[index:index + length]
+            texts = corrections.get(written_form(old)) if len(old) == length else None
+            if texts and all(word.text[:1].isupper() for word in old):
+                tail = re.search(r"(?:['’]s)?\W*$", old[-1].text).group()
+                if placed := _place(old, [*texts[:-1], texts[-1] + tail]):
+                    output.extend(placed)
+                    index, count = index + length, count + 1
+                    break
+        else:
+            output.append(words[index])
+            index += 1
+    return output, count
 
 
 def _alike(heard, name):

@@ -1,6 +1,9 @@
 """Find source-timed style proposals and run their captured review strategy."""
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import asdict, replace
 from functools import partial
+import threading
 
 from app.domain.clip_evidence import SUPPLIED_EVIDENCE_VERSION
 from app.domain.clip_scan import ClipScanLimits, pack_clip_scan
@@ -9,7 +12,9 @@ from app.domain.hashing import digest
 from app.domain.records import ErrorDetail
 from app.domain.style_budget import REQUEST_ENVELOPE_TOKENS, StyleBudget, StyleTokenProfile, StyleTokens, token_envelope
 from app.media.errors import JobCancelled, MediaError
+from app.media.language_retry import UNSURE
 from app.providers.model_output import MAX_RESPONSE_BYTES
+from app.providers.retry import ProviderError
 from app.providers.text_generation import TextResponse, generate_text
 from app.providers.usage import selection_response_scope
 from app.storage.repository import StoreError
@@ -22,9 +27,11 @@ from app.worker.clip_prompts import StylePrompts, style_proposals
 from app.worker.contracts import StageOutput
 from app.worker.dialogue_selection import request_part, selection_request_key
 from app.worker.moment_look import look_at_moments
-from app.worker.queue import LeaseLost
+from app.worker.moment_ranking import review_compared
+from app.worker.queue import LeaseLost, OWNER_PAUSES, USAGE_LIMIT
 from app.worker.style_review import MANIFEST_KEY as REVIEW_MANIFEST_KEY, fits, review_style, select_finalists
-from app.worker.versions import style_discovery_versions
+from app.worker.versions import planned_selection, style_discovery_versions
+from app.worker.web_notes import pause
 from app.worker.whole_transcript import spread
 
 
@@ -39,11 +46,19 @@ MAX_PLANNED_REQUESTS = 12
 MAX_ACTUAL_ATTEMPTS = 16
 BATCH_FAILURES = {"invalid_model_output", "model_response_too_large", "style_scan_request_too_large", "style_token_budget"}
 EVIDENCE_REQUEST_SECONDS = 8
+BUSY_SECONDS, BUSY_SECONDS_MOST = 5, 30  # Before a busy ChatGPT is asked once more.
 LOOK_SECONDS = 180
 RANK_SECONDS = 180  # Keep time to rank after the optional look.
-SHEET_TOKENS = 1500  # A sheet of six stills, rounded up.
+SHEET_TOKENS = 2200  # A sheet of nine stills, rounded up. Earlier jobs send six.
 MIN_REVIEW_REQUESTS = 3  # viewer, source and final ranking
 REVIEW_REQUEST_RESERVE = 5  # viewer, source and ranking, plus one viewer/source revision round
+# When every cut is compared, the plan grows with the recording. Reading it takes one request for each part. Comparing,
+# looking, ranking and checking take five to seven, and the rest is room for doing one of them again.
+COMPARED_REVIEW_REQUESTS = 12
+SPARE_ATTEMPTS = 4
+MOST_PARTS = 24
+# What each kind of request has to leave for those that must still follow it.
+COMPARED_RESERVE = {"shortlist": 4, "look": 3, "rank_group": 3, "rank": 2, "viewer": 1}
 
 
 def saved_part(parts, key):
@@ -55,7 +70,16 @@ def saved_part(parts, key):
     return entry["data"]
 
 
+def request_limits(plan, parts):
+    """The planned requests and the attempts of a job that reads its transcript in `parts` parts."""
+    if not planned_selection(plan)["compare_all"]:
+        return MAX_PLANNED_REQUESTS, MAX_ACTUAL_ATTEMPTS
+    planned = max(MAX_PLANNED_REQUESTS, min(parts, MOST_PARTS) + COMPARED_REVIEW_REQUESTS)
+    return planned, planned + SPARE_ATTEMPTS
+
+
 def scan_manifest(scan, data, plan, batches, planned, *, scan_hash):
+    planned_requests, attempts = request_limits(plan, len(batches))
     return {
         "scan_version": scan.version,
         "selection": scan_hash,
@@ -69,7 +93,7 @@ def scan_manifest(scan, data, plan, batches, planned, *, scan_hash):
         "limits": {**asdict(scan.limits), "output_tokens": MAX_OUTPUT_TOKENS,
                    "provider_context_tokens": plan.parameters["clip_scan_context_tokens"],
                    "request_envelope_tokens": REQUEST_ENVELOPE_TOKENS,
-                   "planned_requests": MAX_PLANNED_REQUESTS, "actual_attempts": MAX_ACTUAL_ATTEMPTS},
+                   "planned_requests": planned_requests, "actual_attempts": attempts},
         "context_us": scan.context_us,
         "minimum_discovery_requests": len(batches),
         "planned_batch_keys": [batches[index]["key"] for index in planned],
@@ -98,12 +122,14 @@ def checkpoint_reply(key, response, request_bytes):
 
 
 def selection_calls(context):
-    return [call for call in context.queue.usage(context.claim.job.id).calls if call.stage == "selection"]
+    # A request refused for a used-up limit did no work, so it takes nothing from the job's own budgets.
+    return [call for call in context.queue.usage(context.claim.job.id).calls
+            if call.stage == "selection" and call.error_code != USAGE_LIMIT]
 
 
 def attempts_remaining(context, calls=None):
     calls = selection_calls(context) if calls is None else calls
-    return min(MAX_ACTUAL_ATTEMPTS - len(calls),
+    return min(getattr(context, "selection_attempts", MAX_ACTUAL_ATTEMPTS) - len(calls),
                context.queue.resources.remaining_provider_requests(context.claim.job.id))
 
 
@@ -138,18 +164,23 @@ def style_request_timeout(plan, execution, policy):
     return min(available, policy.synchronous_timeout_us / 1_000_000)
 
 
-def generate_style_text(*args, **options):
-    """Send one style request, and send it once more if the connection drops.
+def generate_style_text(context, *args, **options):
+    """Send one style request, and send it once more after a short fault.
 
     The stage retries only when nothing was ranked, so without this a dropped connection leaves
     its lines unread or its cuts unreviewed whenever the other cuts are good enough to deliver.
     """
     try:
-        return send_style_text(*args, **options)
+        return send_style_text(context, *args, **options)
     except MediaError as failure:
-        if failure.code != "provider_connection":
+        if failure.code in OWNER_PAUSES and context.queue.settings.text_provider == "codex":
+            context.chatgpt_stopped = failure  # Every further request would be refused as well.
+        busy = failure.code in {"provider_unavailable", "provider_rate_limited"} and context.queue.settings.text_provider == "codex"
+        if failure.code != "provider_connection" and not busy:
             raise
-    return send_style_text(*args, **options)
+        if busy:
+            pause(context, min(BUSY_SECONDS_MOST, max(BUSY_SECONDS, (getattr(failure, "retry_after_us", None) or 0) / 1_000_000)))
+    return send_style_text(context, *args, **options)
 
 
 def send_style_text(context, batch_key, contents, limits, *, max_tokens, review_send=None, timeout_cap=None,
@@ -177,6 +208,9 @@ def send_style_text(context, batch_key, contents, limits, *, max_tokens, review_
         if status == "invalid_unicode":
             raise MediaError("invalid_model_output", "The model returned text with invalid Unicode encoding.", stage="selection")
         raise StoreError("checkpoint_mismatch", "A saved style reply has an invalid status.", 409)
+    if stopped := getattr(context, "chatgpt_stopped", None):
+        raise ProviderError(stopped.code, str(stopped), stage="model", retryable=stopped.retryable,
+                            retry_after_us=getattr(stopped, "retry_after_us", None))
     calls = selection_calls(context)
     if attempts_remaining(context, calls) <= reserve_attempts:
         raise MediaError("provider_request_budget", "Style selection reached its provider-request limit.", stage="selection")
@@ -223,13 +257,15 @@ def source_proposals(scan, key, choices):
             for choice in choices]
 
 
-def request_style_review(context, selection_hash, limits, planned_discovery, kind, prompt, validate, *, budget=None, images=()):
+def request_style_review(context, selection_hash, limits, planned_discovery, kind, prompt, validate, *, budget=None, images=(),
+                         most_planned=None, compared=False):
     prefix = REVIEW_PREFIX + "validated:"
     key = selection_request_key(selection_hash, kind, prompt, prefix=prefix)
     plan_key = REVIEW_PLAN_PREFIX + key.removeprefix(prefix)
     plan_entry = {"kind": kind, "request": key}
     # Keep space for at least one source check and one ranking after a fresh viewer batch.
-    reserve = {"viewer": 2, "fidelity": 1, "rank_group": 1, "look": 3}.get(kind, 0)
+    reserve = (COMPARED_RESERVE if compared else {"viewer": 2, "fidelity": 1, "rank_group": 1, "look": 3}).get(kind, 0)
+    most_planned = MAX_PLANNED_REQUESTS if most_planned is None else most_planned
 
     def before_send(parts, contents):
         if attempts_remaining(context) <= reserve:
@@ -239,7 +275,7 @@ def request_style_review(context, selection_hash, limits, planned_discovery, kin
                 raise StoreError("checkpoint_mismatch", "The saved style review request has changed.", 409)
         elif contents == prompt:
             planned = planned_discovery + sum(part.startswith(REVIEW_PLAN_PREFIX) for part in parts)
-            if planned + reserve >= MAX_PLANNED_REQUESTS:
+            if planned + reserve >= most_planned:
                 raise MediaError("provider_request_budget", "Style review reached its planned request limit.", stage="selection")
             context.queue.save_selection_part(context.claim, plan_key, plan_entry)
         else:
@@ -251,19 +287,35 @@ def request_style_review(context, selection_hash, limits, planned_discovery, kin
         execution = current_execution()
         if style_request_timeout(context.claim.plan, execution, context.claim.job.retry_policy) is not None:
             left = execution.remaining() - rendering_reserve(context.claim.plan, execution)
-            if left < LOOK_SECONDS + RANK_SECONDS:
+            if left < LOOK_SECONDS + RANK_SECONDS * (2 if compared else 1):  # The winners are checked after the ranking.
                 raise MediaError("style_selection_time_limit", "Too little time is left to look at the moments.", stage="selection")
     if (has_result or plan_key in parts) and saved_part(parts, plan_key) != plan_entry:
         raise StoreError("checkpoint_mismatch", "The saved style review request plan is missing or changed.", 409)
     return request_part(context, parts, selection_hash, kind, prompt, validate, prefix=prefix,
         generate_request=partial(generate_style_text, context, key, limits=limits, review_send=before_send,
-                                 budget=budget, final_ranking=kind == "rank",
+                                 budget=budget, final_ranking=kind == "rank" or compared,
                                  **({"images": images, "timeout_cap": LOOK_SECONDS} if images else {})),
         reserve_repair=lambda number: context.queue.reserve_model_repair(context.claim,
-            selection_key=REVIEW_PREFIX + "repair:" + digest({"request": key, "number": number})))
+            selection_key=REVIEW_PREFIX + "repair:" + digest({"request": key, "number": number}),
+            spare=int(compared and kind == "rank")))
 
 
-def try_evidence_look(context, source, dialogue, data, prompts, scan, planned_count, construction, *, budget=None):
+def review_candidates(plan, construction, proposals):
+    """The cuts that will be looked at: all of them, or the 12 that the earlier review takes."""
+    cuts = construction["cuts"] if planned_selection(plan)["compare_all"] else select_finalists(construction, proposals)
+    return {cut["cut_id"] for cut in cuts}
+
+
+def keeps_cuts(plan, combined, construction):
+    """Whether a lead only adds a cut. The cuts are in source order, so the earlier review took none but the last."""
+    if not planned_selection(plan)["compare_all"]:
+        return combined["cuts"][:len(construction["cuts"])] == construction["cuts"]
+    found = {cut["cut_id"]: cut for cut in combined["cuts"]}
+    return all(found.get(cut["cut_id"]) == cut for cut in construction["cuts"])
+
+
+def try_evidence_look(context, source, dialogue, data, prompts, scan, planned_count, construction, *, budget=None,
+                      most_planned=None):
     """Give a few timed leads one request without displacing the original cuts."""
     plan = context.claim.plan
     adapters = captured_adapters(plan.versions)
@@ -298,7 +350,7 @@ def try_evidence_look(context, source, dialogue, data, prompts, scan, planned_co
     key = selection_request_key(policy_hash, "evidence_discovery", prompt, prefix=REQUEST_PREFIX)
     planned = saved_part(parts, LOOK_KEY)
     if planned is None:
-        if (REVIEW_MANIFEST_KEY in parts or planned_count + REVIEW_REQUEST_RESERVE >= MAX_PLANNED_REQUESTS
+        if (REVIEW_MANIFEST_KEY in parts or planned_count + REVIEW_REQUEST_RESERVE >= (most_planned or MAX_PLANNED_REQUESTS)
                 or attempts_remaining(context) <= REVIEW_REQUEST_RESERVE):
             report["status"] = "request_budget"
             return construction, 0
@@ -341,17 +393,16 @@ def try_evidence_look(context, source, dialogue, data, prompts, scan, planned_co
         return construction, 1
 
     proposals = data["discovery"]["proposals"]
-    original_finalists = {cut["cut_id"] for cut in select_finalists(construction, proposals)}
+    original_finalists = review_candidates(plan, construction, proposals)
     report.update(status="no_additional_cut", returned_proposals=len(choices), accepted_proposals=0)
     if supplied:
         report["reviewed_neighborhoods"] = len(groups)
     for proposal in source_proposals(scan, key, choices):
         combined = build_style_cuts(dialogue, prompts.options, source.metadata.duration_us,
-                                     data["selection_source"]["input_hash"], [*proposals, proposal])
-        if (len(combined["cuts"]) <= len(construction["cuts"])
-                or combined["cuts"][:len(construction["cuts"])] != construction["cuts"]):
+                                     data["selection_source"]["input_hash"], [*proposals, proposal], version=plan.versions["clip_cuts"])
+        if len(combined["cuts"]) <= len(construction["cuts"]) or not keeps_cuts(plan, combined, construction):
             continue
-        finalists = {cut["cut_id"] for cut in select_finalists(combined, [*proposals, proposal])}
+        finalists = review_candidates(plan, combined, [*proposals, proposal])
         if original_finalists < finalists:
             proposals.append(proposal)
             construction = combined
@@ -365,10 +416,49 @@ def try_evidence_look(context, source, dialogue, data, prompts, scan, planned_co
     return construction, 1
 
 
-def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, passages=None):
+def examine_parts(indexes, examine, entries, at_once):
+    """Read the given parts, up to `at_once` together. Return the last failure of a part, or None.
+
+    After a failure that would stop every other request too, the parts that have not begun are left out.
+    """
+    stop, failures = threading.Event(), {}
+
+    def work(index):
+        if stop.is_set():
+            return
+        try:
+            examine(index)
+        except (JobCancelled, LeaseLost, StoreError):
+            stop.set()
+            raise
+        except MediaError as failure:
+            entries[index].update(status="failed", error=failure.public())
+            failures[index] = failure
+            if failure.code not in BATCH_FAILURES:
+                stop.set()
+        except BaseException:
+            stop.set()
+            raise
+
+    if at_once < 2 or len(indexes) < 2:
+        for index in indexes:
+            work(index)
+    else:
+        with ThreadPoolExecutor(at_once, thread_name_prefix="clipr-selection") as pool:
+            futures = [pool.submit(copy_context().run, work, index) for index in indexes]
+        for future in futures:
+            future.result()
+    lasting = [failure for failure in failures.values() if failure.code not in BATCH_FAILURES]
+    return (lasting or list(failures.values()) or [None])[-1]
+
+
+def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, passages=None, language=None):
     context.check()
     plan = context.claim.plan
-    prompts = StylePrompts.from_plan(plan, data.get("background"))
+    prompts = replace(StylePrompts.from_plan(plan, data.get("background")), language=language)
+    if "clip_doubtful" in plan.versions:
+        prompts = replace(prompts, doubtful=tuple((row, unit.source.start_us, unit.source.end_us) for row, unit in enumerate(dialogue.units, 1)
+                                                  if unit.min_confidence is not None and unit.min_confidence < UNSURE))
     limits = ClipScanLimits()
     profile = plan.parameters.get("clip_token_profile")
     provider = plan.parameters["text_provider"]
@@ -376,19 +466,25 @@ def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, p
     budget = StyleBudget(StyleTokenProfile(**profile).limits_for(duration_us), provider,
                          agentrouter_transport=transport) if profile else None
     reserve_review = (budget is not None or passages is not None) and "clip_style_review" in plan.versions
-    review_slots = MIN_REVIEW_REQUESTS if reserve_review else 0
+    compared = planned_selection(plan)["compare_all"]
+    review_slots = MIN_REVIEW_REQUESTS + int(compared) if reserve_review else 0
     # Budget with UTF-8 bytes as a conservative estimate of input tokens.
     envelope = token_envelope(provider, transport) if budget or transport == "codex" else REQUEST_ENVELOPE_TOKENS
     input_room = plan.parameters["clip_scan_context_tokens"] - MAX_OUTPUT_TOKENS - envelope
     limits = replace(limits, request_bytes=min(limits.request_bytes, input_room))
     discovery_prompt = partial(prompts.discovery, passages=passages)
-    scan = pack_clip_scan(dialogue, discovery_prompt, context_us=prompts.options.max_duration_us, limits=limits)
+    scan = pack_clip_scan(dialogue, discovery_prompt, context_us=prompts.options.max_duration_us, limits=limits,
+                          version=plan.versions["clip_scan"])
     requests = [discovery_prompt(lines=scan.prompt_rows(batch), focus=batch.focus_bounds) for batch in scan.batches]
     entries = [{"key": selection_request_key(scan_hash, "discovery", prompt, prefix=REQUEST_PREFIX),
                 "focus": list(batch.focus), "context_before": list(batch.context_before), "context_after": list(batch.context_after),
                 "focus_bytes": batch.focus_bytes, "request_bytes": batch.request_bytes, "budgeted_bytes": batch.budgeted_bytes}
                for batch, prompt in zip(scan.batches, requests, strict=True)]
-    planned = spread(list(range(len(entries))), MAX_PLANNED_REQUESTS - review_slots)
+    most_planned, context.selection_attempts = request_limits(plan, len(entries))
+    if budget is not None and most_planned > MAX_PLANNED_REQUESTS:
+        # A longer recording may also use more tokens, in the same proportion.
+        budget.limits = StyleTokens(*(value * most_planned // MAX_PLANNED_REQUESTS for value in asdict(budget.limits).values()))
+    planned = spread(list(range(len(entries))), min(MOST_PARTS, most_planned - review_slots))
     manifest = scan_manifest(scan, data, plan, entries, planned, scan_hash=scan_hash)
     if passages is not None:
         manifest["passage_inputs_hash"] = data["passage_review"]["input_hash"]
@@ -404,15 +500,16 @@ def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, p
             raise StoreError("checkpoint_mismatch", "The saved style scan manifest is missing.", 409)
         context.queue.save_selection_part(context.claim, MANIFEST_KEY, manifest)
     entries = [{**entry, "status": "pending"} for entry in entries]
-    by_batch, examined = {}, set()
+    by_batch, examined, counting = {}, set(), threading.Lock()
 
     def examine(index):
         batch, entry = scan.batches[index], entries[index]
         by_batch[index] = scan_batch(context, parts, scan_hash, scan, batch, requests[index], entry,
                                      budget=budget, reserve_attempts=review_slots)
-        examined.update(batch.focus)
-        progress = len(examined) / len(scan.eligible)
-        context.report_progress(progress * .6 if "clip_style_review" in plan.versions else progress)
+        with counting:
+            examined.update(batch.focus)
+            progress = len(examined) / len(scan.eligible)
+            context.report_progress(progress * .6 if "clip_style_review" in plan.versions else progress)
 
     pending, received = [], []
     for index, entry in enumerate(entries):
@@ -426,18 +523,11 @@ def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, p
         else:
             pending.append(index)
 
-    error = None
     affordable = max(0, attempts_remaining(context) - review_slots)
-    for index in received + spread(pending, affordable):
-        try:
-            examine(index)
-        except (JobCancelled, LeaseLost, StoreError):
-            raise
-        except MediaError as failure:
-            entries[index].update(status="failed", error=failure.public())
-            error = failure
-            if failure.code not in BATCH_FAILURES:
-                break
+    # The token allowance is counted before each request, so with one the parts are read in turn.
+    at_once = min(context.queue.settings.selection_requests, context.queue.settings.provider_concurrency) if (
+        compared and budget is None and current_execution() is not None) else 1
+    error = examine_parts(received + spread(pending, affordable), examine, entries, at_once)
     missing = sorted(set(scan.eligible) - examined)
     proposals = [proposal for index in sorted(by_batch) for proposal in by_batch[index]]
     gaps = dialogue.coverage.gaps
@@ -459,10 +549,11 @@ def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, p
     evidence_requests = 0
     if "clip_cuts" in plan.versions:
         context.check()
-        construction = build_style_cuts(dialogue, prompts.options, duration_us, data["selection_source"]["input_hash"], proposals)
+        construction = build_style_cuts(dialogue, prompts.options, duration_us, data["selection_source"]["input_hash"], proposals,
+                                        version=plan.versions["clip_cuts"])
         if "clip_evidence" in plan.versions and not error and scan.eligible:
             construction, evidence_requests = try_evidence_look(context, source, dialogue, data, prompts, scan, len(planned), construction,
-                                                                budget=budget)
+                                                                budget=budget, most_planned=most_planned)
         data["cut_construction"] = construction
         needs_review = bool(construction["cuts"])
         if proposals and not needs_review:
@@ -472,15 +563,19 @@ def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, p
     discovery_calls = [call for call in selection_calls(context) if discovery_call_ids is None or call.id in discovery_call_ids]
     data["discovery"]["provider_calls"] = [call.model_dump(mode="json") for call in discovery_calls]
     stage = next(s for s in context.claim.job.stages if s.name == "selection")
-    discovery_can_retry = error and error.retryable and len(stage.attempts) < context.claim.job.retry_policy.max_attempts
+    discovery_can_retry = error and context.queue.runs_again(context.claim.job, stage, error)
     if budget is not None:
         data["style_token_budget"] = {**manifest["token_profile"], "charged": asdict(charged_tokens(selection_calls(context))),
                                       "rank_reserve": asdict(budget.rank_reserve)}
     if needs_review and "clip_style_review" in plan.versions and not discovery_can_retry:
-        request = partial(request_style_review, context, data["selection_input_hash"], limits, len(planned) + evidence_requests, budget=budget)
-        result = review_style(context, dialogue, duration_us, data, prompts, limits, request, scan_error=error,
-                              reserve_ranking=budget.reserve_ranking if budget is not None else None,
-                              look=partial(look_at_moments, context, source, prompts) if "clip_look" in plan.versions else None)
+        request = partial(request_style_review, context, data["selection_input_hash"], limits, len(planned) + evidence_requests, budget=budget,
+                          most_planned=most_planned, compared=compared)
+        look = partial(look_at_moments, context, source, prompts) if "clip_look" in plan.versions else None
+        if compared:
+            result = review_compared(context, dialogue, duration_us, data, prompts, limits, request, scan_error=error, look=look)
+        else:
+            result = review_style(context, dialogue, duration_us, data, prompts, limits, request, scan_error=error,
+                                  reserve_ranking=budget.reserve_ranking if budget is not None else None, look=look)
         discovery_call_ids = {call.id for call in discovery_calls}
         calls = selection_calls(context)
         result.data["style_review"]["provider_calls"] = [call.model_dump(mode="json") for call in calls if call.id not in discovery_call_ids]

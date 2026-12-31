@@ -1,6 +1,7 @@
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 import math
+import re
 import struct
 import wave
 
@@ -43,14 +44,16 @@ class SourceEnergy:
         return {"state": "available", "start_us": self.windows[0].start_us, "end_us": self.windows[-1].end_us}
 
 
-def read_energy_windows(wav_path, start_us: int, end_us: int) -> tuple[EnergyWindow, ...]:
+def read_energy_windows(wav_path, start_us: int, end_us: int, *, skip_us: int = 0) -> tuple[EnergyWindow, ...]:
     """Read one-second audio windows and retain the fractional last window."""
     windows = []
     with wave.open(str(wav_path), "rb") as wav:
         rate = wav.getframerate()
         if wav.getnchannels() != 1 or wav.getsampwidth() != 2 or rate != PCM_RATE:
             raise wave.Error("Expected mono 16 kHz signed 16-bit PCM")
-        remaining = wav.getnframes()
+        skipped = min(wav.getnframes(), round(skip_us * rate / SECOND_US))
+        wav.setpos(skipped)
+        remaining = wav.getnframes() - skipped
         while remaining:
             if len(windows) % 30 == 0:
                 check_execution()
@@ -338,6 +341,10 @@ VIRAL_KEYWORDS = {
 }
 
 
+NUMBER = re.compile(r'\b\d+(?:\.\d+)?(?:%|x|times|million|billion|thousand)?\b')
+DIGIT = re.compile(r'\d')
+
+
 def score_window_keywords(segments: list, start: float, end: float) -> tuple[float, list]:
     """
     Scores a time window based on viral keyword presence.
@@ -358,8 +365,7 @@ def score_window_keywords(segments: list, start: float, end: float) -> tuple[flo
             matched.append(keyword)
 
     # Bonus: detect numbers/statistics
-    import re
-    number_matches = re.findall(r'\b\d+(?:\.\d+)?(?:%|x|times|million|billion|thousand)?\b', window_text)
+    number_matches = NUMBER.findall(window_text) if DIGIT.search(window_text) else []
     if number_matches:
         total_score += min(len(number_matches) * 2, 8)
 

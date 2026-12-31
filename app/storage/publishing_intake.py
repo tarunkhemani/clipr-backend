@@ -47,10 +47,12 @@ def _head(connection):
                               .order_by(queue.c.sequence).limit(1)).one_or_none()
 
 
-def _active_clips(connection):
+def _active_clips(connection, accepted_us):
+    """Whether a clip job is running or came before this link. Links that came later do not delay it."""
     jobs = t.job_queue.c
     return connection.execute(sa.select(jobs.job_id).where(
-        jobs.workflow == "clip_extraction", jobs.state.in_(("queued", "running"))).limit(1)).first() is not None
+        jobs.workflow == "clip_extraction", sa.or_(jobs.state == "running", sa.and_(
+            jobs.state == "queued", jobs.enqueued_us <= accepted_us))).limit(1)).first() is not None
 
 
 class PromotionChanged(Exception):
@@ -60,7 +62,7 @@ class PromotionChanged(Exception):
 def require_turn(connection, sequence, now_us):
     head = _head(connection)
     if (head is None or head.sequence != sequence or
-            (head.next_check_us is not None and head.next_check_us > now_us) or _active_clips(connection)):
+            (head.next_check_us is not None and head.next_check_us > now_us) or _active_clips(connection, head.accepted_us)):
         raise PromotionChanged()
 
 
@@ -83,6 +85,10 @@ def record_job(connection, sequence, job_id):
             raise PromotionChanged()
     connection.execute(queue.update().where(queue.c.sequence == sequence)
                        .values(state="promoted", job_id=job_id, reason=None, next_check_us=None))
+    # It keeps its place in front of links that were added after it.
+    jobs = t.job_queue
+    connection.execute(jobs.update().where(jobs.c.job_id == job_id, jobs.c.enqueued_us > row.accepted_us)
+                       .values(enqueued_us=row.accepted_us))
 
 
 class PublishingIntake:
@@ -245,7 +251,7 @@ class PublishingIntake:
             with self.repository.engine.connect() as connection:
                 head = _head(connection)
                 if (head is None or (head.next_check_us is not None and head.next_check_us > time_us(self.queue.clock()))
-                        or _active_clips(connection)):
+                        or _active_clips(connection, head.accepted_us)):
                     return None
             instagram = "approval" in head.request
             jobs = JobService(self.repository, settings=self.queue.settings, publishing_owner=head.owner_id,
@@ -272,7 +278,7 @@ class PublishingIntake:
 
     def _defer(self, head, error):
         with self.queue.transaction() as connection:
-            if _head(connection) != head or _active_clips(connection):
+            if _head(connection) != head or _active_clips(connection, head.accepted_us):
                 return True
             state, next_check = "failed", None
             checks = head.checks

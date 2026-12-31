@@ -48,7 +48,7 @@ def test_word_occurrences_preserve_pause_confidence_and_microseconds():
     assert first.language == "en" and first.timing_granularity == "word"
     assert [w.source.start_us for w in first.words] == [5_120_000, 5_700_000]
     assert first.words[0].id != first.words[1].id
-    assert first.words[0].confidence == 0.9 and first.words[1].confidence is None
+    assert first.words[0].confidence == 0.9 and first.words[1].confidence == 0.819  # its passage: exp(-0.2)
     assert first.segment_texts == ["Go, go!"] and first.raw_asr_asset_id == "3" * 32
 
 

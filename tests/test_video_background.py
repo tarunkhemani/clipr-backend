@@ -8,7 +8,7 @@ from app.domain.video_background import (
     MAX_DESCRIPTION, MAX_HINT_BYTES, clean_description, names_in, spelling_hint, video_background, with_note,
 )
 from app.media.errors import MediaError
-from app.media.name_spelling import may_misspell, respell
+from app.media.name_spelling import doubtful_names, respell
 from app.providers.groq_speech import GroqTranscriptionProvider, HINTED_MODEL
 from app.providers.speech import AudioInput, ProviderResponse, SpeechLimits
 from app.storage.asset_service import AssetService
@@ -25,6 +25,9 @@ from test_style_delivery import PREFERENCES, enabled, saved_context, script_prov
 from test_style_selection import payload
 from test_word_timing import loud_source
 from test_worker import finish, repo
+
+
+pytestmark = pytest.mark.usefixtures("earlier_selection")
 
 DESCRIPTION = """Mr. Beast Trapped iShowSpeed ft. Logan Paul, Fanum & XQC
 
@@ -82,15 +85,15 @@ def test_only_a_misheard_name_is_respelled(plain, hinted, expected):
 
 
 def test_second_reading_is_only_worth_it_for_a_doubtful_name():
-    assert may_misspell(said("so Kassanat walked in"), "Kai Cenat Live.")
-    assert not may_misspell(said("so Kai Cenat walked in with everyone"), "Kai Cenat Live.")
-    assert not may_misspell(said("so cousin walked in"), None)
+    assert doubtful_names(said("so Kassanat walked in"), "Kai Cenat Live.")
+    assert not doubtful_names(said("so Kai Cenat walked in with everyone"), "Kai Cenat Live.")
+    assert not doubtful_names(said("so cousin walked in"), None)
 
 
 class NamedProvider:
     """Mishears a name. The reading that was given the hint spells it, but skips other words."""
     provider, version = "offline", "v1"
-    limits = SpeechLimits(retry_pause_seconds=0, max_retries=0)
+    limits = SpeechLimits(max_retries=0)
 
     def __init__(self, calls=None, hint=None, busy=False):
         self.calls, self.hint, self.busy = [] if calls is None else calls, hint, busy
@@ -218,3 +221,43 @@ def test_jobs_planned_before_the_background_keep_their_requests(repo, enabled, m
     assert finish(worker, job_id).state in {"completed", "partial"}
     assert calls and not any("background" in payload(contents) or BACKGROUND_RULES in contents for contents in calls)
     assert worker.queue.results(job_id)["import"].data == {"source_asset_id": source.id}
+
+
+@pytest.mark.parametrize("found", [{"title": "Office party"}, None])
+def test_missing_details_are_asked_for_and_the_job_goes_on_without_them(repo, enabled, monkeypatch, found):
+    client, source, _ = enabled
+    url = "https://www.youtube.com/watch?v=AbCdEfGhI_1"
+    saved = source.model_copy(update={"provenance": source.provenance.model_copy(update={"source_identity": url})})
+    monkeypatch.setattr(AssetService, "import_youtube", lambda *_: saved)
+    asked = []
+    monkeypatch.setattr(AssetService, "fetch_details", lambda self, link: asked.append(link) or found)
+    job_id = saved_job(client, **PREFERENCES)["id"]
+    worker = Worker(repo)
+    script_provider(monkeypatch, worker, job_id)
+    assert finish(worker, job_id).state in {"completed", "partial"} and asked == [url]
+    assert worker.queue.results(job_id)["import"].data == {"source_asset_id": source.id, **({"video": found} if found else {})}
+
+
+def test_transcribe_again_listens_to_the_saved_video_once_more(repo, enabled, monkeypatch):
+    client, source, speech = enabled
+    monkeypatch.setattr(AssetService, "import_youtube", lambda *_: source)
+    first = saved_job(client, **PREFERENCES)
+    worker = Worker(repo)
+    script_provider(monkeypatch, worker, first["id"])
+    job = finish(worker, first["id"])
+    asked = []
+    original = SpeechService.create
+    monkeypatch.setattr(SpeechService, "create", lambda self, *a, **k: asked.append(k.get("again")) or original(self, *a, **k))
+    monkeypatch.setattr(AssetService, "import_youtube", lambda *_: pytest.fail("Downloaded again"))
+    path = f"/api/v1/projects/{job.project_id}"
+    body = {"expected_revision": client.get(path + "/draft").json()["project"]["current_revision"], "source_job_id": first["id"],
+            "selection_mode": "transcribe_again", "idempotency_key": "listen"}
+    assert client.post(path + "/creations", json={**body, "source_job_id": None}).status_code in {409, 422}
+    again = client.post(path + "/creations", json=body)
+    assert again.status_code == 202, again.text
+    again_id = again.json()["id"]
+    parameters = worker.queue.plan_for(again_id).parameters
+    assert parameters["transcribe_again"] is True and "retained_analysis_id" not in parameters
+    script_provider(monkeypatch, worker, again_id)
+    assert finish(worker, again_id).state in {"completed", "partial"} and asked == [again_id]
+    assert worker.queue.results(first["id"])["transcription"].data["analysis_id"]  # The first job keeps its transcript.

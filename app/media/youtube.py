@@ -1,11 +1,13 @@
 """Canonical single-video imports for YouTube links."""
 from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict, replace
 import hashlib
 import json
 import math
 from pathlib import Path
 import sys
+import threading
 import time
 
 from app.core.settings import BACKEND_ROOT, get_settings
@@ -15,13 +17,80 @@ from app.domain.youtube import youtube_video_id
 from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
-from app.media.process import run_process
+from app.media.import_progress import IMPORT_CHECK_FROM, write_pieces
+from app.media.process import beside_import, process_scope, run_process
 from app.media.probe import binary
 from app.storage.repository import StoreError
 
 MAX_DOWNLOAD_RESULT_BYTES = 64 * 1024
 SOURCE_METADATA_FIELDS = ("id", "duration", "title", "live_status", "is_live", "channel", "description")
 MAX_DESCRIPTION = 5000  # YouTube's own limit.
+# After YouTube refused something or asked to slow down, videos come one piece at a time for this long.
+CAREFUL_SECONDS = 60 * 60
+_careful_until = float("-inf")
+_early_files = ContextVar("clipr_early_files", default=None)
+
+
+@contextmanager
+def head_start(store, early):
+    """Work that needs no picture, done beside the downloads in here, which then fetch the sound first.
+
+    `early.look(video)` gets the title and channel as soon as YouTube has named them. `early.listen(path, stopped)` gets a
+    copy of the sound once the picture arrives. Whatever goes wrong is left to the usual steps, and never harms the import.
+    """
+    if early is None or not (early.looks or early.listens):
+        yield
+        return
+    from app.core.observability import log_event
+    # `stopped`: the import is done, so nothing new is started. `broken`: it failed, so nobody waits for a search either.
+    stopped, broken = threading.Event(), threading.Event()
+    with store.attempt() as attempt:
+        details, sound = Path(attempt.path(".json")), Path(attempt.path(".mka"))
+
+        def arrived(path):
+            while not path.exists():
+                if stopped.wait(.2):
+                    return False
+            return True
+
+        def attempted(work, event):
+            started = time.monotonic()
+            try:
+                count = work()
+                log_event(event, stage="import", outcome="completed", item_count=count,
+                          duration_us=round((time.monotonic() - started) * 1_000_000))
+            except Exception as error:
+                if not stopped.is_set():
+                    log_event(event, stage="import", code=getattr(error, "code", None), cause=type(error).__name__, outcome="skipped")
+
+        def work():
+            if early.looks and arrived(details):
+                with process_scope(broken):
+                    attempted(lambda: early.look(json.loads(details.read_text(encoding="utf-8"))), "web_search_early")
+            if early.listens and arrived(sound):
+                with process_scope(stopped), beside_import():
+                    attempted(lambda: early.listen(sound, stopped), "sound_heard_early")
+
+        thread = threading.Thread(target=copy_context().run, args=(work,), name="clipr-head-start")
+        thread.start()
+        token = _early_files.set({**({"details_path": str(details)} if early.looks else {}), **({"sound_path": str(sound)} if early.listens else {})})
+        try:
+            yield
+        except BaseException:
+            broken.set()
+            raise
+        finally:
+            _early_files.reset(token)
+            stopped.set()  # A question that was sent is still answered: the next step needs that answer.
+            thread.join()
+
+
+def pieces_at_once():
+    return 1 if time.monotonic() < _careful_until else get_settings().youtube_pieces
+
+
+def refused_by_youtube(error):
+    return getattr(error, "status_code", None) in {403, 429} or error.code == "provider_verification_required"
 
 
 def canonical_youtube_url(value):
@@ -54,11 +123,22 @@ def download_with_retry(attempt, youtube_url, *, limits, started):
     def transfer(receipt):
         # A new extraction can select different tracks. Keep failed transfers out
         # of the next attempt's disk budget and keep only a completed file.
-        with attempt.store.attempt() as transfer_attempt:
-            path, info, url = download_into(transfer_attempt, youtube_url, limits=limits, started=started)
-            source = transfer_attempt.owned(path)
-            destination = source.replace(attempt.path(source.suffix.lower()))
-            return destination, info, url
+        global _careful_until
+        while True:
+            pieces = pieces_at_once()
+            try:
+                with attempt.store.attempt() as transfer_attempt:
+                    path, info, url = download_into(transfer_attempt, youtube_url, limits=limits, started=started,
+                                                    **({"pieces": pieces} if pieces > 1 else {}))
+                    source = transfer_attempt.owned(path)
+                    destination = source.replace(attempt.path(source.suffix.lower()))
+                    return destination, info, url
+            except MediaError as error:
+                if pieces == 1 or not refused_by_youtube(error):
+                    raise
+                _careful_until = time.monotonic() + CAREFUL_SECONDS
+                if getattr(error, "status_code", None) != 403:
+                    raise  # "Slow down" keeps its waiting time. The next try fetches one piece at a time.
 
     try:
         return request_with_retry(transfer, "youtube", "source-download", stage="import",
@@ -103,7 +183,7 @@ def download_commons_copy(attempt, url, limits, started):
                 received += len(chunk)
                 percent = 100 * received // source.size_bytes
                 if recorder and percent >= reported_percent + 2:
-                    recorder.report_progress(0.7 * percent / 100)
+                    recorder.report_progress(IMPORT_CHECK_FROM * percent / 100)
                     reported_percent = percent
 
             with attempt.store.attempt() as scratch:
@@ -140,7 +220,7 @@ def source_validation(limits):
     from app.storage.resource_service import current_execution
     from app.providers.usage import current_recorder
     if recorder := current_recorder():
-        recorder.report_progress(0.7)
+        recorder.report_progress(IMPORT_CHECK_FROM)
     limits = replace(limits, timeout_seconds=get_settings().youtube_validation_timeout_seconds)
     try:
         yield limits, time.monotonic()
@@ -155,7 +235,7 @@ def source_validation(limits):
             "Try again or upload a smaller copy.", 408, stage="import", retryable=True) from error
 
 
-def download_into(attempt, youtube_url, *, limits=None, started=None):
+def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1):
     from app.providers.retry import ProviderError, retry_timeout
     from app.providers.usage import current_recorder
     url = canonical_youtube_url(youtube_url)
@@ -168,30 +248,38 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
     template = str(attempt.directory / (new_id() + ".%(ext)s"))
     payload = {"url": url, "output_template": template, "result_path": str(result_path),
                "ffmpeg": binary("ffmpeg"), "cookie_file": str(settings.cookie_file) if settings.cookie_file else None,
-               "limits": asdict(limits)}
+               "limits": asdict(limits), "pieces": pieces}
+    payload.update(_early_files.get() or {})
     recorder = current_recorder()
     progress_path = Path(attempt.path(".json")) if recorder else None
     if progress_path:
         payload["progress_path"] = str(progress_path)
     request_path.write_text(json.dumps(payload), encoding="utf-8")
     last_check = last_advance = None
-    reported_percent = 0
+    reported_percent, reported, announced = 0, None, None
     media_sizes = {}
     def monitor():
-        nonlocal last_check, last_advance, media_sizes, reported_percent
+        nonlocal last_check, last_advance, media_sizes, reported_percent, reported, announced
         now = time.monotonic()
         if last_check is not None and now - last_check < .2:
             return
         last_check = now
         limits.remaining(started)
-        limits.check_disk(attempt.directory)
+        limits.check_disk(attempt.directory, force=False)
         if progress_path:
             try:
-                percent = int(progress_path.read_text(encoding="ascii"))
-            except (FileNotFoundError, ValueError):
-                percent = 0
+                value = json.loads(progress_path.read_text(encoding="ascii"))
+                percent = value["percent"]
+            except (OSError, ValueError):
+                value, percent = None, 0
+            if value and "bytes" in value and (size := value.pop("bytes")) != announced:
+                announced = size
+                recorder.reserve_download(size)  # Stops the download when the job has to wait for space.
+            if value and value != reported:
+                write_pieces(recorder.repository.store.root, recorder.claim.attempt_id, value)
+                reported = value
             if reported_percent < percent < 100:
-                recorder.report_progress(0.7 * percent / 100)
+                recorder.report_progress(IMPORT_CHECK_FROM * percent / 100)
                 reported_percent = percent
         # Streams plus the merged file can coexist. The child's progress hook
         # separately enforces the sum of received stream bytes.
@@ -220,7 +308,8 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
     process_error = None
     try:
         run_process([sys.executable, "-B", str(BACKEND_ROOT / "tools/download_source.py"), str(request_path)],
-                    timeout=retry_timeout(limits.remaining(started)), monitor=monitor)
+                    timeout=retry_timeout(limits.remaining(started)), monitor=monitor,
+                    resource="import")  # A long transfer must not keep previews waiting for the render place.
     except MediaError as error:
         if error.code != "process_failed":
             raise
@@ -260,6 +349,23 @@ def download_into(attempt, youtube_url, *, limits=None, started=None):
         return path, metadata, url
     except (ValueError, KeyError, TypeError) as error:
         raise StoreError("invalid_download_result", "YouTube did not produce a complete media file.", 502) from error
+
+
+def read_details(attempt, youtube_url, *, timeout=60):
+    """Ask YouTube about a video without downloading it."""
+    settings = get_settings()
+    request_path, result_path = Path(attempt.path(".json")), Path(attempt.path(".json"))
+    request_path.write_text(json.dumps({"url": canonical_youtube_url(youtube_url), "details_only": True, "result_path": str(result_path),
+        "output_template": str(attempt.directory / "details"), "ffmpeg": binary("ffmpeg"),
+        "cookie_file": str(settings.cookie_file) if settings.cookie_file and settings.cookie_file.is_file() else None,
+        "limits": asdict(ImportLimits.configured(youtube=True))}), encoding="utf-8")
+    run_process([sys.executable, "-B", str(BACKEND_ROOT / "tools/download_source.py"), str(request_path)], timeout=timeout, resource="import")
+    try:
+        if result_path.stat().st_size > MAX_DOWNLOAD_RESULT_BYTES:
+            raise ValueError
+        return json.loads(result_path.read_text(encoding="utf-8"))["metadata"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise MediaError("invalid_download_result", "YouTube did not return this video's details.", stage="import") from error
 
 
 def download_video(youtube_url, output_dir=None):

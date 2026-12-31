@@ -1,9 +1,11 @@
 """ASS/libass captions painted on the final canvas; no intermediate overlay video."""
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 from pathlib import Path
 import re
 import shutil
+import unicodedata
 
 from PIL import ImageFont
 
@@ -11,7 +13,7 @@ from app.core.settings import get_settings
 from app.domain.captions import CaptionGroup, CaptionTrack
 from app.domain.timeline import BIG_LOOK
 from app.media.assets import AssetStore
-from app.media.big_captions import HOLD_US, big_events, layout_big
+from app.media.big_captions import HOLD_US, big_events, layout_big, shown
 from app.media.errors import MediaError
 from app.media.probe import probe_media
 from app.media.render import render_media
@@ -48,6 +50,84 @@ def font_for_text(size, text):
         if _supports_text(fallback, text):
             return fallback
     raise MediaError("caption_glyph_unavailable", "The caption fonts do not support some characters. Choose a supported font or correct the text.", stage="captions")
+
+
+# A sentence still reads well without these: notes, emoji, the invisible characters that join them, and punctuation.
+# Letters, their marks, digits, money and arithmetic signs carry meaning.
+_SIGNS = {"So", "Sk", "Cc", "Cf", "Cn", "Co", "Cs", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf", "Po"}
+
+
+def _is_sign(char):
+    return unicodedata.category(char) in _SIGNS or "\ufe00" <= char <= "\ufe0f"
+
+
+def _missing_signs(group, big):
+    # The big look draws capitals, which can need other letters, and drops the last full stop.
+    words = [word.text for word in group.words] or group.text.split()
+    return _undrawable_signs(" ".join(shown(word) for word in words) if big else group.text, caption_font_paths(big))
+
+
+@lru_cache(maxsize=4096)
+def _undrawable_signs(text, paths):
+    """The signs to leave out so that one font can draw the rest. None when a letter is missing from every font."""
+    best = None
+    for path in paths:
+        font = caption_font(24, path)
+        missing = {char for char in set(text) if not char.isspace() and not _supports_text(font, char)}
+        if all(map(_is_sign, missing)) and (best is None or len(missing) < len(best)):
+            best = missing
+    return None if best is None else frozenset(best)
+
+
+def drawable_groups(track):
+    """The cues as they are drawn: without signs the fonts lack, and without cues whose letters they lack.
+
+    A clip is never lost over a letter. The saved track keeps every word, for editing and for the SRT file.
+    """
+    big = track.style.look == BIG_LOOK
+    groups = []
+    for group in track.groups:
+        missing = _missing_signs(group, big)
+        if missing is None:
+            continue
+        if missing:
+            def clean(text):
+                return "".join(char for char in text if char not in missing).strip()
+            if group.words:
+                words = [word.model_copy(update={"text": text}) for word in group.words if (text := clean(word.text))]
+                if not words:
+                    continue
+                group = CaptionGroup(id=group.id, text=" ".join(word.text for word in words), word_ids=[word.id for word in words], words=words,
+                    timeline={"start_us": words[0].timeline.start_us, "end_us": max(word.timeline.end_us for word in words)})
+            elif text := " ".join(clean(group.text).split()):
+                group = group.model_copy(update={"text": text})
+            else:
+                continue
+        groups.append(group)
+    return groups
+
+
+def left_out_captions(track):
+    """How many cues are not drawn because no caption font has their letters."""
+    if track is None:
+        return 0
+    big = track.style.look == BIG_LOOK
+    return sum(_missing_signs(group, big) is None for group in track.groups)
+
+
+def left_out_note(track):
+    count = left_out_captions(track)
+    if not count:
+        return None
+    return (f"{count} caption{'s are' if count > 1 else ' is'} missing from the video, because the caption fonts do not have "
+            f"{'their' if count > 1 else 'its'} letters.")
+
+
+def caption_font_paths(big):
+    primary = get_settings().font_path
+    if big:
+        return BIG_FONT, primary, FALLBACK_FONT
+    return (primary, FALLBACK_FONT) if caption_fallback_enabled.get() else (primary,)
 
 
 def caption_fonts_directory(attempt, *, big=False):
@@ -164,13 +244,16 @@ def render_ass(track: CaptionTrack, width: int, height: int, *, exclusions=(), l
             lines.append(f"Dialogue: {layer},{_stamp(start)},{_stamp(end)},Default,,0,0,0,,{text}")
 
     big = style.look == BIG_LOOK
-    for number, group in enumerate(track.groups):
+    groups = drawable_groups(track)
+    for number, group in enumerate(groups):
         start, end = _ticks(group.timeline.start_us), _ticks(group.timeline.end_us)
         if big and start < end:
-            following = track.groups[number + 1].timeline.start_us if number + 1 < len(track.groups) else track.duration_us
+            following = groups[number + 1].timeline.start_us if number + 1 < len(groups) else track.duration_us
             held = max(end, _ticks(min(following, group.timeline.end_us + HOLD_US)))
-            # Reserved areas were measured for the cue's own time, so only hold a cue when none is near.
-            if not any(area.timeline.start_us < held * 10_000 and start * 10_000 < area.timeline.end_us for area in exclusions):
+            # Hold a cue only for as long as the reserved areas near it were measured, and not into the next one.
+            held = max(end, min([held, *(area.timeline.end_us // 10_000 for area in exclusions
+                                         if area.timeline.start_us < end * 10_000 and start * 10_000 < area.timeline.end_us)]))
+            if not any(end * 10_000 <= area.timeline.start_us < held * 10_000 for area in exclusions):
                 end = held
         # Keep one position through the whole cue, including across shot cuts.
         areas = [exclusion.area for exclusion in exclusions

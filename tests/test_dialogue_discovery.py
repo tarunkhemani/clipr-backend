@@ -131,9 +131,8 @@ def wired(repo, long_source, monkeypatch):
 
     def small_render(video_path, start_time, end_time, output_path, **kwargs):
         return extract(video_path, start_time, end_time, output_path,
-                       spec=ExportSpec(width=90, height=160, frame_rate=Rational(numerator=12, denominator=1),
-                                       duration_us=round((end_time - start_time) * 1_000_000)),
-                       **{**kwargs, "framing": "fit"})
+                       **{**kwargs, "framing": "fit", "spec": ExportSpec(width=90, height=160, frame_rate=Rational(numerator=12, denominator=1),
+                                                                         duration_us=round((end_time - start_time) * 1_000_000))})
 
     monkeypatch.setattr(clipper, "extract_clip", small_render)
     with TestClient(main.app) as client:

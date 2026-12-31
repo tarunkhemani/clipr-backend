@@ -10,6 +10,7 @@ from app.api.uploads import import_slot, offload, receive_upload, upload_body
 from app.api.v1 import artifact_response, install_errors, router as project_router
 from app.core.capabilities import inspect_capabilities
 from app.core.settings import get_settings, initialize_storage
+from app.core.failures import failure_scope, record_failure
 from app.core.observability import configure_logging, log_event, trace_scope
 from app.domain.base import Id, new_id
 from app.domain.narration import VOICES
@@ -91,8 +92,12 @@ app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
 @app.middleware("http")
 async def request_trace(request, call_next):
     trace_id = new_id()
-    with trace_scope(trace_id):
-        response = await call_next(request)
+    with trace_scope(trace_id), failure_scope(settings.data_dir, settings.failure_details_days):
+        try:
+            response = await call_next(request)
+        except Exception as error:
+            record_failure(error, stage="api")
+            raise
         response.headers["X-Clipr-Trace-ID"] = trace_id
         return response
 
@@ -271,181 +276,3 @@ def list_voices():
 if __name__ == "__main__":
     from run import main
     main()
-
-# import os
-# import shutil
-# import asyncio
-# import uuid
-# from fastapi import FastAPI, HTTPException, BackgroundTasks
-# from fastapi.middleware.cors import CORSMiddleware
-# from fastapi.responses import FileResponse
-# from pydantic import BaseModel
-# from dotenv import load_dotenv
-
-# from downloader import download_video, cleanup_file
-# from transcriber import transcribe_audio
-# from analyzer import find_viral_clips
-# from clipper import process_all_clips
-
-# load_dotenv()
-
-# app = FastAPI(title="Clipr API", version="1.0.0")
-
-# app.add_middleware(
-#     CORSMiddleware,
-#     allow_origins=["*"],
-#     allow_credentials=True,
-#     allow_methods=["*"],
-#     allow_headers=["*"],
-# )
-
-# jobs: dict = {}
-
-# DOWNLOADS_DIR = "downloads"
-# CLIPS_DIR = "clips"
-# os.makedirs(DOWNLOADS_DIR, exist_ok=True)
-# os.makedirs(CLIPS_DIR, exist_ok=True)
-
-
-# class ProcessRequest(BaseModel):
-#     youtube_url: str
-
-
-# async def process_video_job(job_id: str, youtube_url: str):
-#     video_path = None
-
-#     try:
-#         jobs[job_id].update({
-#             "status": "processing",
-#             "progress": 10,
-#             "message": "Downloading video from YouTube...",
-#         })
-
-#         loop = asyncio.get_event_loop()
-#         video_info = await loop.run_in_executor(
-#             None, download_video, youtube_url, DOWNLOADS_DIR
-#         )
-#         video_path = video_info["video_path"]
-#         unique_id = video_info["unique_id"]
-#         duration = video_info["duration"]
-
-#         jobs[job_id].update({
-#             "progress": 30,
-#             "message": f"Downloaded. Now transcribing audio...",
-#         })
-
-#         segments = await loop.run_in_executor(
-#             None, transcribe_audio, video_path
-#         )
-
-#         jobs[job_id].update({
-#             "progress": 55,
-#             "message": f"Transcribed. Finding viral moments with AI...",
-#         })
-
-#         viral_clips = await loop.run_in_executor(
-#             None, find_viral_clips, segments, duration
-#         )
-
-#         if not viral_clips:
-#             raise ValueError("No viral clips found in this video. Try a different video.")
-
-#         jobs[job_id].update({
-#             "progress": 70,
-#             "message": f"Found {len(viral_clips)} viral clips! Processing video...",
-#         })
-
-#         clip_output_dir = os.path.join(CLIPS_DIR, unique_id)
-#         processed = await loop.run_in_executor(
-#             None,
-#             process_all_clips,
-#             video_path,
-#             viral_clips,
-#             segments,
-#             clip_output_dir,
-#             unique_id,
-#             True,
-#         )
-
-#         result_clips = []
-#         for clip in processed:
-#             if clip["status"] == "success":
-#                 result_clips.append({
-#                     "clip_number": clip["clip_number"],
-#                     "title": clip["title"],
-#                     "hook": clip["hook"],
-#                     "why_viral": clip["why_viral"],
-#                     "viral_score": clip["viral_score"],
-#                     "duration": clip["duration"],
-#                     "download_url": f"/download/{unique_id}/{clip['clip_number']}",
-#                 })
-
-#         jobs[job_id].update({
-#             "status": "done",
-#             "progress": 100,
-#             "message": f"Done! {len(result_clips)} clips ready.",
-#             "clips": result_clips,
-#         })
-
-#     except Exception as e:
-#         jobs[job_id].update({
-#             "status": "error",
-#             "progress": 0,
-#             "message": "Something went wrong.",
-#             "error": str(e),
-#         })
-
-#     finally:
-#         if video_path and os.path.exists(video_path):
-#             cleanup_file(video_path)
-
-
-# @app.get("/")
-# def root():
-#     return {"message": "Clipr API is running!"}
-
-
-# @app.post("/process")
-# async def start_processing(request: ProcessRequest, background_tasks: BackgroundTasks):
-#     url = request.youtube_url.strip()
-#     if not url:
-#         raise HTTPException(status_code=400, detail="YouTube URL is required")
-#     if "youtube.com" not in url and "youtu.be" not in url:
-#         raise HTTPException(status_code=400, detail="Please provide a valid YouTube URL")
-
-#     job_id = str(uuid.uuid4())[:12]
-#     jobs[job_id] = {
-#         "job_id": job_id,
-#         "status": "pending",
-#         "progress": 0,
-#         "message": "Starting...",
-#         "clips": [],
-#         "error": "",
-#     }
-
-#     background_tasks.add_task(process_video_job, job_id, url)
-#     return jobs[job_id]
-
-
-# @app.get("/status/{job_id}")
-# def get_status(job_id: str):
-#     if job_id not in jobs:
-#         raise HTTPException(status_code=404, detail="Job not found")
-#     return jobs[job_id]
-
-
-# @app.get("/download/{unique_id}/{clip_number}")
-# def download_clip(unique_id: str, clip_number: int):
-#     clip_path = os.path.join(CLIPS_DIR, unique_id, f"{unique_id}_clip{clip_number}.mp4")
-#     if not os.path.exists(clip_path):
-#         raise HTTPException(status_code=404, detail="Clip not found or expired")
-#     return FileResponse(
-#         path=clip_path,
-#         media_type="video/mp4",
-#         filename=f"viral_clip_{clip_number}.mp4",
-#     )
-
-
-# if __name__ == "__main__":
-#     import uvicorn
-#     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)

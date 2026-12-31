@@ -10,7 +10,7 @@ class MediaError(RuntimeError):
         self.retryable = retryable
         from app.core.observability import current_trace_id
         self.trace_id = current_trace_id() or uuid.uuid4().hex
-        # For a debugger only: callers must not serialize raw process/provider output.
+        # Only for the private file in app/core/failures.py. Callers must not serialize raw process/provider output.
         self.diagnostics = diagnostics
 
     def public(self) -> dict:
@@ -24,6 +24,10 @@ class JobCancelled(MediaError):
 
 
 def public_error(error: Exception, stage: str) -> dict:
+    from app.core.failures import record_failure
     if isinstance(error, MediaError):
+        record_failure(error, stage=stage)
         return error.public()
-    return MediaError(f"{stage}_failed", f"The {stage.replace('_', ' ')} step failed. Please retry or check local diagnostics.", stage=stage).public()
+    shown = MediaError(f"{stage}_failed", f"The {stage.replace('_', ' ')} step failed. Please retry or check local diagnostics.", stage=stage)
+    record_failure(error, stage=stage, trace_id=shown.trace_id)
+    return shown.public()

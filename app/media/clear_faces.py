@@ -12,10 +12,11 @@ SIDE = 640  # Longest side while detecting. Faces that matter to a caption are s
 _lock = threading.Lock()
 
 
-@lru_cache(maxsize=1)
-def _detector():
+@lru_cache(maxsize=4)
+def _detector(size):
+    """One detector for each picture size, because changing the size of one costs time in every picture."""
     import cv2
-    return cv2.FaceDetectorYN.create(str(MODEL), "", (SIDE, SIDE), CONFIDENCE)
+    return cv2.FaceDetectorYN.create(str(MODEL), "", size, CONFIDENCE)
 
 
 def find_faces(image, side=SIDE):
@@ -25,9 +26,7 @@ def find_faces(image, side=SIDE):
     scale = side / max(width, height)
     size = max(16, round(width * scale)), max(16, round(height * scale))
     with _lock:
-        detector = _detector()
-        detector.setInputSize(size)
-        _, found = detector.detect(image if size == (width, height) else cv2.resize(image, size))
+        _, found = _detector(size).detect(image if size == (width, height) else cv2.resize(image, size))
     return [(float(x / size[0]), float(y / size[1]), float((x + w) / size[0]), float((y + h) / size[1]), float(row[-1]))
             for row in (found if found is not None else ()) for x, y, w, h in (row[:4],)]
 

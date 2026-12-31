@@ -29,7 +29,8 @@ class ProviderReply(Contract):
     outcome: Literal["published", "processing", "transient", "token_expired", "account_unavailable", "rejected",
                      "unknown", "private_ready", "visibility_mismatch", "invalid_short", "upload_unconfirmed",
                      "metadata_required", "quota_exhausted", "invalid_reel", "container_unconfirmed",
-                     "processing_timeout", "reel_unconfirmed", "fetch_window_expired"]
+                     "processing_timeout", "reel_unconfirmed", "fetch_window_expired",
+                     "not_published", "already_posted"]
     provider_operation_id: ProviderId | None = None
     post_id: ProviderId | None = None
     published_at: AwareDatetime | None = None
@@ -70,8 +71,11 @@ def decide(reply: ProviderReply, *, checking: bool, retries: int, polls: int, sc
     """Only a definite refusal of an initial send can schedule another send."""
     outcome = reply.outcome
     if outcome in {"visibility_mismatch", "invalid_short", "upload_unconfirmed", "metadata_required", "private_ready",
-                   "invalid_reel", "container_unconfirmed", "processing_timeout", "reel_unconfirmed", "fetch_window_expired"}:
+                   "invalid_reel", "container_unconfirmed", "processing_timeout", "reel_unconfirmed", "fetch_window_expired",
+                   "already_posted"}:
         return Decision("needs_review", outcome)
+    if outcome == "not_published":
+        return Decision("failed", outcome)
     if outcome == "published":
         if not scheduled_at <= reply.published_at <= now:
             return Decision("needs_review", "invalid_publication_time")

@@ -16,9 +16,11 @@ from app.domain.submissions import ProviderCall
 from app.domain.execution import ExecutionCall
 from app.media.errors import JobCancelled, MediaError
 from app.providers.retry import automatic, delay_us
+from app.providers.groq_speech import SPEECH_LIMIT
 from app.storage import tables as t
 from app.storage.asset_service import AssetService
-from app.storage.admission_service import AdmissionService
+from app.storage.admission_service import AdmissionService, SPACE_ERRORS, STORAGE_WAIT, downloads
+from app.storage.database import begin_writing
 from app.storage.publishing_service import capture_batch
 from app.storage.repository import StoreError
 from app.storage.retention_service import assert_output_current
@@ -28,8 +30,19 @@ from app.worker.contracts import Claim, StageOutput, WorkPlan, WORKFLOW_VERSION
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 SLOT = "local-processing"
 CHECKPOINT_VERSION = "validated-stage-v1"
+OUTPUT_WINDOW_SECONDS = 20 * 60
 OUTPUT_WORKFLOWS = {"clip_extraction", "preview", "export"}
 SELECTION_PARTS = "_selection_parts"
+USAGE_LIMIT = "provider_usage_limit"
+LIMITS = {USAGE_LIMIT: "ChatGPT", SPEECH_LIMIT: "Groq"}  # A job waits for these by itself.
+WORKER_STOPPED = "worker_stopped"
+# When a used-up limit names no time, ask again this often.
+LIMIT_CHECK_US = 30 * 60 * 1_000_000
+# A download without enough free space looks again this often, for at most a day.
+SPACE_CHECK_US = 10 * 1_000_000
+SPACE_WAIT_US = 24 * 3600 * 1_000_000
+# Only the owner can end these, so the job's clock stands still until Retry.
+OWNER_PAUSES = {*LIMITS, "provider_authentication", *SPACE_ERRORS}
 
 
 def stage_results(values):
@@ -39,6 +52,28 @@ def stage_results(values):
 def time_us(value):
     delta = value - EPOCH
     return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def counted_attempts(stage):
+    """Attempts that say something about the step. Waiting for a limit or for space, or restarting the worker, does not."""
+    return sum(attempt.error is None or attempt.error.code not in {*LIMITS, WORKER_STOPPED, STORAGE_WAIT} for attempt in stage.attempts)
+
+
+def limit_waited_us(stage):
+    """How long this step has waited by itself for a limit since the owner last pressed Retry."""
+    total, following = 0, None
+    for attempt in reversed(stage.attempts):
+        if attempt.retry_reason == "manual":
+            break
+        if following and attempt.error and attempt.error.code in LIMITS and attempt.finished_at:
+            total += max(0, time_us(following.started_at) - time_us(attempt.finished_at))
+        following = attempt
+    return total
+
+
+def paused_us(detail, attempt, now):
+    """How long a failed step has been standing still for a reason only the owner can end."""
+    return max(0, time_us(now) - time_us(attempt.finished_at)) if detail.code in OWNER_PAUSES and attempt.finished_at else 0
 
 
 def retry_error(job, stage):
@@ -62,13 +97,14 @@ class JobQueue:
         self.settings, self.clock = settings or get_settings(), clock
         self.admission = AdmissionService(repository, self.settings)
         self.resources = ResourceService(repository, self.settings, lambda: self.clock())
+        self._space_checked = {}
 
     @contextmanager
     def transaction(self):
         # Acquire SQLite's writer reservation before reading mutable job state.
         # This works between independently started API/worker processes, too.
         with committed_logs(), self.engine.connect() as connection:
-            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            begin_writing(connection)
             try:
                 with storage_transaction(connection):
                     yield connection
@@ -94,6 +130,12 @@ class JobQueue:
         if job.kind in OUTPUT_WORKFLOWS and job.state in {"completed", "partial", "failed"}:
             windows = t.clip_output_windows
             completed = time_us(job.updated_at)
+            if (job.state == "failed" and self.settings.stopped_job_keep_hours
+                    and {error.code for error in job.errors} & OWNER_PAUSES):
+                # Only the owner can end this. Keep the download, so that Retry is still possible afterwards.
+                connection.execute(windows.update().where(
+                    windows.c.job_id == job.id, windows.c.completed_us.is_(None), windows.c.policy_version == 2
+                ).values(window_seconds=self.settings.stopped_job_keep_hours * 3600))
             connection.execute(windows.update().where(
                 windows.c.job_id == job.id, windows.c.completed_us.is_(None),
                 sa.or_(published, windows.c.policy_version == 2)
@@ -184,12 +226,12 @@ class JobQueue:
                     raise StoreError("idempotency_conflict", "This submission key already identifies different inputs.", 409)
                 return job
             now = self.clock()
-            estimate = estimate or self.admission.estimate(plan.workflow)
+            estimate = estimate or self.admission.estimate(plan.workflow, download=downloads(plan))
             mode = self.settings.clip_output_retention_mode
             capture_window = (mode != "off" and request.kind in OUTPUT_WORKFLOWS
                               and self.repository._project(connection, request.project_id).kind == "clips")
             if capture_window:
-                estimate = self.admission.for_clip_output(estimate)
+                estimate = self.admission.for_clip_output(estimate, download=downloads(plan))
             if not admission_checked:
                 self.admission.check(connection, estimate, now)
             stages, previous = [], input_hash
@@ -204,7 +246,7 @@ class JobQueue:
                 expire_source = (self.settings.expire_youtube_sources and request.kind == "clip_extraction"
                                  and bool(plan.parameters.get("url")))
                 connection.execute(t.clip_output_windows.insert().values(
-                    job_id=job.id, policy_version=2 if expire_source else 1, mode=mode, window_seconds=1200))
+                    job_id=job.id, policy_version=2 if expire_source else 1, mode=mode, window_seconds=OUTPUT_WINDOW_SECONDS))
             connection.execute(t.job_queue.insert().values(job_id=job.id, workflow=plan.workflow,
                 payload=plan.model_dump(mode="json"), results={}, state="queued", enqueued_us=time_us(now)))
             self._event(connection, job.id, "queued", "Processing queued.")
@@ -398,9 +440,9 @@ class JobQueue:
             interrupted = MediaError("worker_interrupted", "The worker stopped before this stage was saved. Its completed earlier stages are preserved; an unfinished provider request may have an unknown remote outcome.",
                                      stage=stage.name, retryable=True)
             attempt.state, attempt.finished_at, attempt.error = "stale", now, ErrorDetail(**interrupted.public())
-            crashed_out = sum(a.state == "stale" for a in stage.attempts) >= self.settings.worker_recovery_limit
+            crashed_out = sum(a.state == "stale" and a.error.code != WORKER_STOPPED for a in stage.attempts) >= self.settings.worker_recovery_limit
             policy = job.retry_policy or RetryPolicy.configured(self.settings)
-            exhausted = crashed_out or len(stage.attempts) >= policy.max_attempts
+            exhausted = crashed_out or counted_attempts(stage) >= policy.max_attempts
             stage.state, stage.progress = ("failed" if exhausted else "pending"), 0
             terminal = "partial" if job.kind == "clip_extraction" and job.artifact_ids else "failed"
             job.state, job.updated_at = (terminal if exhausted else "queued"), now
@@ -432,8 +474,8 @@ class JobQueue:
             return self._reconcile(connection, self.clock())
 
     def claim(self, worker_id):
-        now = self.clock()
         with self.transaction() as connection:
+            now = self.clock()  # After any wait for the database, so that the claim lasts its full time.
             self._reconcile(connection, now)
             if connection.execute(sa.select(t.worker_slots.c.name).where(t.worker_slots.c.name == SLOT)).first():
                 return None
@@ -442,6 +484,8 @@ class JobQueue:
             for row in rows:
                 job = self._job(connection, row["job_id"])
                 plan = WorkPlan.model_validate(row["payload"])
+                if not self._has_space(connection, job, plan, now):
+                    continue
                 self.resources.ensure_job(connection, job, now, plan=plan)
                 try:
                     self.resources.check_job(connection, job.id)
@@ -474,9 +518,73 @@ class JobQueue:
                 attempt_id=attempt.id, worker_id=worker_id,
                 results=stage_results(row["results"]))
 
-    def _active(self, connection, claim, *, allow_cancel=False):
+    def _has_space(self, connection, job, plan, now):
+        """Whether a download may start. It waits in line otherwise, and its own time does not run."""
+        step = next((s for s in job.stages if s.state in {"pending", "waiting_retry"}), None)
+        if not (self.settings.reserve_by_work and downloads(plan) and step and step.name == "import"):
+            return True
+        last = step.attempts[-1] if step.attempts else None
+        known = bool(last and last.error and last.error.code == STORAGE_WAIT)
+        if (checked := self._space_checked.get(job.id)) and 0 <= time_us(now) - checked < SPACE_CHECK_US:
+            return False
+        if self.admission.starts(connection, job.id, now, known=known):
+            self._space_checked.pop(job.id, None)
+            if known:
+                self.resources.extend_deadline(connection, job.id, max(0, time_us(now) - time_us(last.finished_at)))
+            return True
+        self._space_checked[job.id] = time_us(now)
+        since = self.waiting_for_space(job.id, connection=connection)
+        if since is None:
+            self._event(connection, job.id, "waiting", "Waiting for free space.", stage="import")
+        elif time_us(now) - time_us(since) >= SPACE_WAIT_US:
+            self._space_checked.pop(job.id, None)
+            self._no_space(connection, job, step, now)
+        return False
+
+    def waiting_for_space(self, job_id, *, connection=None):
+        """Since when a job in line has been waiting for free space, or None."""
+        with (self.engine.connect() if connection is None else nullcontext(connection)) as connection:
+            last = connection.execute(sa.select(t.job_events.c.record).where(t.job_events.c.job_id == job_id)
+                                      .order_by(t.job_events.c.id.desc()).limit(1)).scalar_one_or_none()
+        # A running step waits for its turn with the same kind of event, but such a job is not in line.
+        return datetime.fromisoformat(last["created_at"]) if last and last["kind"] == "waiting" else None
+
+    def _no_space(self, connection, job, step, now):
+        detail = ErrorDetail(**MediaError("job_storage_limit", "There was not enough free space for this video for a whole day. "
+            "Delete videos or projects you no longer need, then press Retry.", stage="import", retryable=True).public())
+        if not step.attempts:  # Retry needs an attempt that it can repeat.
+            self.resources.ensure_job(connection, job, now)
+            step.attempts.append(Attempt(id=new_id(), trace_id=new_id(), number=1, state="failed", worker_id=new_id(),
+                started_at=now, heartbeat_at=now, lease_expires_at=now))
+        attempt = step.attempts[-1]
+        if attempt.finished_at:
+            self.resources.extend_deadline(connection, job.id, max(0, time_us(now) - time_us(attempt.finished_at)))
+        attempt.state, attempt.finished_at, attempt.error = "failed", now, detail
+        step.state, job.state, job.errors, job.updated_at = "failed", "failed", [detail], now
+        self._save(connection, job)
+        self._clear_lease(connection, job.id, "failed")
+        self._event(connection, job.id, "failed", "Not enough free space.", stage=step.name, attempt_id=attempt.id, error=detail)
+
+    def reserve_download(self, claim, size_bytes):
+        """Reserve what this video really needs, or say that the job has to wait for it."""
+        with self.transaction() as connection:
+            self._active(connection, claim, results=False)
+            error = self.admission.reserve_download(connection, claim.job.id, size_bytes, self.clock())
+        if error is not None:  # After the size was saved, so that YouTube is not asked again.
+            raise error
+
+    def jobs_ahead(self, job_id):
+        with self.engine.connect() as connection:
+            own = connection.execute(sa.select(t.job_queue.c.enqueued_us).where(t.job_queue.c.job_id == job_id)).scalar_one_or_none()
+            return 0 if own is None else connection.execute(sa.select(sa.func.count()).select_from(t.job_queue).where(
+                t.job_queue.c.state.in_(["queued", "running"]), t.job_queue.c.job_id != job_id,
+                sa.or_(t.job_queue.c.enqueued_us < own, t.job_queue.c.state == "running",
+                       sa.and_(t.job_queue.c.enqueued_us == own, t.job_queue.c.job_id < job_id)))).scalar_one()
+
+    def _active(self, connection, claim, *, allow_cancel=False, results=True):
+        """Set results=False for the frequent checks: a long video's saved results are megabytes to read."""
         now = time_us(self.clock())
-        row = connection.execute(sa.select(t.job_queue).where(t.job_queue.c.job_id == claim.job.id,
+        row = connection.execute(sa.select(t.job_queue if results else t.job_queue.c.job_id).where(t.job_queue.c.job_id == claim.job.id,
             t.job_queue.c.state == "running", t.job_queue.c.worker_id == claim.worker_id,
             t.job_queue.c.attempt_id == claim.attempt_id, t.job_queue.c.lease_expires_us > now)).mappings().one_or_none()
         slot = connection.execute(sa.select(t.worker_slots.c.name).where(t.worker_slots.c.name == SLOT,
@@ -494,11 +602,11 @@ class JobQueue:
 
     def assert_active(self, claim, *, connection=None):
         with (self.engine.connect() if connection is None else nullcontext(connection)) as connection:
-            self._active(connection, claim)
+            self._active(connection, claim, results=False)
 
     def waiting(self, claim, resource):
         with self.transaction() as connection:
-            job, _, _ = self._active(connection, claim)
+            job, _, _ = self._active(connection, claim, results=False)
             if job.waiting_for != resource:
                 job.waiting_for, job.updated_at = resource, self.clock()
                 self._save(connection, job)
@@ -508,7 +616,7 @@ class JobQueue:
 
     def report_progress(self, claim, fraction):
         with self.transaction() as connection:
-            job, stage, _ = self._active(connection, claim)
+            job, stage, _ = self._active(connection, claim, results=False)
             if stage.progress < fraction < 1:
                 stage.progress, job.updated_at = fraction, self.clock()
                 self._save(connection, job)
@@ -524,7 +632,7 @@ class JobQueue:
 
     def heartbeat(self, claim):
         with self.transaction() as connection:
-            job, stage, _ = self._active(connection, claim, allow_cancel=True)
+            job, stage, _ = self._active(connection, claim, allow_cancel=True, results=False)
             now = self.clock()
             expires = now + timedelta(seconds=self.settings.worker_lease_seconds)
             stage.attempts[-1].heartbeat_at, stage.attempts[-1].lease_expires_at = now, expires
@@ -625,6 +733,25 @@ class JobQueue:
             if stage.checkpoint_hash is not None and actual != stage.checkpoint_hash:
                 raise StoreError("checkpoint_mismatch", "A saved stage no longer matches its validated inputs and results.", 409)
 
+    def hand_back(self, claim):
+        """The worker is stopping. Its step starts again at once in the next worker, instead of after the claim runs out."""
+        with self.transaction() as connection:
+            job, stage, _ = self._active(connection, claim, allow_cancel=True, results=False)
+            if job.cancel_requested_at is not None:
+                return self._cancelled(connection, job)
+            now, attempt = self.clock(), stage.attempts[-1]
+            self._unknown_calls(connection, job.id, attempt.id)
+            stopped = MediaError(WORKER_STOPPED, "The worker was restarted during this step. Finished steps and clips are kept.",
+                                 stage=stage.name, retryable=True)
+            attempt.state, attempt.finished_at, attempt.error = "stale", now, ErrorDetail(**stopped.public())
+            stage.state, stage.progress = "pending", 0
+            job.state, job.updated_at = "queued", now
+            saved = self._save(connection, job)
+            self._clear_lease(connection, job.id, "queued")
+            self._event(connection, job.id, "recovered", "Worker restarted; the step starts again and finished work is kept.",
+                        stage=stage.name, attempt_id=attempt.id, error=attempt.error)
+            return saved
+
     def _budget_failed(self, connection, job, error, now):
         detail, first = ErrorDetail(**error.public()), True
         terminal = "partial" if job.kind == "clip_extraction" and job.artifact_ids else "failed"
@@ -637,22 +764,37 @@ class JobQueue:
         self._clear_lease(connection, job.id, terminal)
         self._event(connection, job.id, "failed", "Execution budget exhausted; completed stages retained.", error=detail)
 
-    def _schedule_retry(self, connection, job, stage, details, now, lease_expires_us):
+    def limit_wait_us(self, stage, detail):
+        """How long to wait for a used-up ChatGPT or Groq limit, or None when the job should stop instead."""
+        if detail.code not in LIMITS:
+            return None
+        delay = max(60_000_000, detail.retry_after_us or LIMIT_CHECK_US)
+        return delay if limit_waited_us(stage) + delay <= self.settings.chatgpt_wait_hours * 3_600_000_000 else None
+
+    def runs_again(self, job, stage, error):
+        """Whether this running step will be repeated by itself after the failure."""
+        if error.code == STORAGE_WAIT:
+            return True
+        if error.code in LIMITS:
+            return self.limit_wait_us(stage, error) is not None
         policy = job.retry_policy or RetryPolicy.configured(self.settings)
-        busy = (job.kind == "clip_extraction" and stage.name == "render" and len(details) == 1
-                and details[0].code == "render_database_busy" and details[0].retryable)
-        if not details or len(stage.attempts) >= policy.max_attempts or not (busy or all(map(automatic, details))):
+        return bool(error.retryable and error.code not in OWNER_PAUSES and counted_attempts(stage) < policy.max_attempts)
+
+    def _wait_for_limit(self, connection, job, stage, details, now, lease_expires_us):
+        delay = self.limit_wait_us(stage, details[0])
+        if delay is None:
             return False
-        execution = self.resources.ensure_job(connection, job, now)
-        guidance = max((detail.retry_after_us or 0 for detail in details), default=0)
-        failure = details[0].model_copy(update={"retry_after_us": guidance})
-        delay = delay_us(policy, len(stage.attempts), failure)
-        if delay >= max(0, time_us(execution.deadline_at) - time_us(now)):
-            return False
+        self.resources.ensure_job(connection, job, now)
         try:
             self.resources.check_job(connection, job.id)
         except StoreError:
             return False
+        self.resources.extend_deadline(connection, job.id, delay)
+        self._requeue(connection, job, stage, details[0], now, delay, lease_expires_us,
+                      f"Waiting for the {LIMITS[details[0].code]} limit to reset. Completed stages are preserved.")
+        return True
+
+    def _requeue(self, connection, job, stage, detail, now, delay, lease_expires_us, message):
         stage.state, stage.progress = "waiting_retry", 0
         stage.retry_at = now + timedelta(microseconds=delay)
         attempt = stage.attempts[-1]
@@ -660,16 +802,47 @@ class JobQueue:
         job.state, job.updated_at, job.errors = "queued", now, []
         self._save(connection, job)
         self._clear_lease(connection, job.id, "queued")
-        reason = "Database busy" if busy else "Transient provider failure"
-        self._event(connection, job.id, "retry_scheduled", f"{reason}; retry scheduled. Completed stages and the execution deadline are preserved.",
-            stage=stage.name, attempt_id=attempt.id, error=details[0])
+        self._event(connection, job.id, "retry_scheduled", message, stage=stage.name, attempt_id=attempt.id, error=detail)
         if time_us(self.clock()) >= lease_expires_us:
             raise LeaseLost()
+
+    def _schedule_retry(self, connection, job, stage, details, now, lease_expires_us):
+        if details and details[0].code in LIMITS:
+            return self._wait_for_limit(connection, job, stage, details, now, lease_expires_us)
+        if details and details[0].code == STORAGE_WAIT:
+            # Back in line. The next claim looks at the free space, and YouTube is not asked again before that.
+            stage.state, stage.progress = "pending", 0
+            job.state, job.updated_at, job.errors = "queued", now, []
+            self._save(connection, job)
+            self._clear_lease(connection, job.id, "queued")
+            self._event(connection, job.id, "waiting", "Waiting for free space.", stage=stage.name,
+                        attempt_id=stage.attempts[-1].id, error=details[0])
+            if time_us(self.clock()) >= lease_expires_us:
+                raise LeaseLost()
+            return True
+        policy = job.retry_policy or RetryPolicy.configured(self.settings)
+        busy = (job.kind == "clip_extraction" and stage.name == "render" and len(details) == 1
+                and details[0].code == "render_database_busy" and details[0].retryable)
+        if not details or counted_attempts(stage) >= policy.max_attempts or not (busy or all(map(automatic, details))):
+            return False
+        execution = self.resources.ensure_job(connection, job, now)
+        guidance = max((detail.retry_after_us or 0 for detail in details), default=0)
+        failure = details[0].model_copy(update={"retry_after_us": guidance})
+        delay = delay_us(policy, max(1, counted_attempts(stage)), failure)
+        if delay >= max(0, time_us(execution.deadline_at) - time_us(now)):
+            return False
+        try:
+            self.resources.check_job(connection, job.id)
+        except StoreError:
+            return False
+        reason = "Database busy" if busy else "Transient provider failure"
+        self._requeue(connection, job, stage, details[0], now, delay, lease_expires_us,
+                      f"{reason}; retry scheduled. Completed stages and the execution deadline are preserved.")
         return True
 
     @staticmethod
     def _terminal_errors(job, stage, details):
-        if details and all(automatic(detail) for detail in details) and job.retry_policy and len(stage.attempts) >= job.retry_policy.max_attempts:
+        if details and all(automatic(detail) for detail in details) and job.retry_policy and counted_attempts(stage) >= job.retry_policy.max_attempts:
             cause = details[0]
             name = stage.name.partition(":")[0]
             label = "Clip selection" if name == "selection" else name.replace("_", " ").capitalize()
@@ -678,7 +851,8 @@ class JobQueue:
                 "retryable": False, "retry_after_us": None})]
         return details
 
-    def reserve_model_repair(self, claim, *, selection_key=None):
+    def reserve_model_repair(self, claim, *, selection_key=None, spare=0):
+        """`spare` keeps a repair for the one answer that decides the order, after other answers used up theirs."""
         with self.transaction() as connection:
             job, stage, row = self._active(connection, claim)
             self._check_execution(connection, claim)
@@ -686,7 +860,7 @@ class JobQueue:
                 self._save_selection_part(connection, claim, row, selection_key, True)
                 return True
             policy = job.retry_policy or RetryPolicy.configured(self.settings)
-            if stage.model_repair_count >= policy.max_model_repairs:
+            if stage.model_repair_count >= min(2, policy.max_model_repairs + spare):
                 return False
             # Reserve before sending; a crash or lost response consumes this
             # repair allowance and cannot reset it on the next stage attempt.
@@ -698,8 +872,24 @@ class JobQueue:
                 stage=stage.name, attempt_id=claim.attempt_id)
             return True
 
+    def _read_files_before_retry(self, job_id):
+        """Read large files before the database is locked. The checks under the lock then find them known.
+
+        Those checks still decide: a missing or changed file is reported there.
+        """
+        try:
+            job = self.repository.get_job(job_id)
+            if job.state not in {"failed", "partial"}:
+                return
+            self._validate_checkpoints(job, self.results(job_id))
+            for asset_id in self.repository.get_revision(job.project_id, job.revision).snapshot.asset_ids:
+                AssetService(self.repository).resolve(asset_id)
+        except (MediaError, OSError):
+            pass
+
     def retry(self, job_id, request):
         request = JobRetryRequest.model_validate(request.model_dump(mode="json"))
+        self._read_files_before_retry(job_id)
         with self.transaction() as connection:
             job = self._job(connection, job_id)
             stage = next((s for s in job.stages if any(a.id == request.expected_attempt_id for a in s.attempts)), None)
@@ -713,16 +903,19 @@ class JobQueue:
             if job.state not in {"failed", "partial"} or stage.state != "failed" or stage.attempts[-1].id != attempt.id or attempt.state != "failed":
                 raise StoreError("job_not_retryable", "Only the current failed attempt can be retried. Reload the job status.", 409)
             policy = job.retry_policy or RetryPolicy.configured(self.settings)
-            if len(stage.attempts) >= policy.max_attempts:
+            if counted_attempts(stage) >= policy.max_attempts:
                 raise StoreError("retry_limit", "This stage reached its attempt limit. Review the failure before starting a new submission.", 409)
             detail = retry_error(job, stage)
             if detail is None:
                 raise StoreError("job_not_retryable", "This failure requires corrected input or configuration before a new submission.", 409)
             now = self.clock()
             assert_output_current(connection, job.id, self.settings, now)
+            if paused := paused_us(detail, attempt, now):
+                self.resources.extend_deadline(connection, job.id, paused)
             self.resources.check_job(connection, job.id)
             execution, _ = self.resources._record(connection, job.id)
-            guidance = detail.retry_after_us or 0
+            # The owner may have raised the ChatGPT limit, and a refused request costs nothing.
+            guidance = 0 if detail.code in LIMITS else detail.retry_after_us or 0
             # Guidance was received when the failed attempt finished, not when
             # this request arrived. Never move its minimum retry time earlier.
             due = max(now, (attempt.finished_at or now) + timedelta(microseconds=guidance))
@@ -743,6 +936,9 @@ class JobQueue:
                     dependent.state, dependent.progress = "pending", 0
             if job.state == "failed":
                 job.artifact_ids = []
+                # Nothing was delivered yet, so the time to download starts again with the results of this retry.
+                connection.execute(t.clip_output_windows.update().where(t.clip_output_windows.c.job_id == job.id).values(
+                    completed_us=None, expires_us=None, window_seconds=OUTPUT_WINDOW_SECONDS))
             job.state, job.errors, job.updated_at = "queued", [], now
             job.retry_policy = policy
             self._save(connection, job)
@@ -750,6 +946,18 @@ class JobQueue:
             self._event(connection, job.id, "retry_requested", "Failed stage retry accepted; completed stages, usage and the original deadline are preserved.",
                 stage=stage.name, attempt_id=attempt.id)
             return job
+
+    def retry_expired(self, job, stage):
+        """Whether the job's own time ends before a retry of this failed stage could start."""
+        detail, attempt = retry_error(job, stage), stage.attempts[-1]
+        with self.engine.connect() as connection:
+            deadline = connection.execute(sa.select(t.executions.c.deadline_us).where(
+                t.executions.c.job_id == job.id)).scalar_one_or_none()
+        now = self.clock()
+        if detail.code in OWNER_PAUSES:
+            return deadline is not None and time_us(attempt.finished_at or now) >= deadline
+        due = max(now, (attempt.finished_at or now) + timedelta(microseconds=detail.retry_after_us or 0))
+        return deadline is not None and time_us(due) >= deadline
 
     def results_from(self, connection, job_id):
         row = connection.execute(sa.select(t.job_queue.c.results).where(t.job_queue.c.job_id == job_id)).scalar_one_or_none()
@@ -869,8 +1077,10 @@ class JobQueue:
                 and getattr(original, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY):
             limit = (claim.job.retry_policy or RetryPolicy.configured(self.settings)).max_attempts
             stage = next(s for s in claim.job.stages if s.name == claim.stage)
-            error = MediaError("render_database_busy", "The database was busy while saving render progress.",
-                               stage="render", retryable=len(stage.attempts) < limit)
+            busy = MediaError("render_database_busy", "The database was busy while saving render progress.",
+                              stage="render", retryable=counted_attempts(stage) < limit)
+            busy.__cause__ = error
+            error = busy
         detail = ErrorDetail(**public_error(error, claim.stage))
         with self.transaction() as connection:
             job, stage, row = self._active(connection, claim)
@@ -913,7 +1123,7 @@ class JobQueue:
             return result
 
     def register_asset(self, claim, asset, path, *, alias=None, cache_hash=None, playback_recipe=None,
-                       clip_card=None, shot_analysis=None):
+                       clip_card=None, shot_analysis=None, shot_people=None):
         if cache_hash:
             from app.storage.cache_service import CacheService
             cache = CacheService.for_publication(self.repository, asset.provenance.parent_asset_ids)
@@ -937,6 +1147,8 @@ class JobQueue:
                 progress = StageOutput(artifact_ids=[card["asset_id"] for card in clips], data={"clips": clips, "failures": []})
                 if shot_analysis is not None:
                     progress.data["shot_analysis"] = shot_analysis
+                if shot_people:
+                    progress.data["shot_people"] = shot_people
                 connection.execute(t.job_queue.update().where(t.job_queue.c.job_id == job.id).values(
                     results={**row["results"], stage.name: progress.model_dump(mode="json")}))
                 job.artifact_ids = stage.artifact_ids = progress.artifact_ids

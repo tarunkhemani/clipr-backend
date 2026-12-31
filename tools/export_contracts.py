@@ -21,7 +21,9 @@ from app.domain.execution import ExecutionUsage, ResourceStatus
 from app.domain.retry import JobRetryRequest, RetryPolicy
 from app.domain.retention import AssetLifecycle, RetentionStatus
 from app.domain.drafts import DraftSave, InstagramQueueReceipt, InstagramQueueRequest, ProjectCreationRequest, ProjectWorkspace
-from app.storage.instagram_queue_dashboard import InstagramQueueStatus, ReelCaptionChange, ReelQueueChange
+from app.storage.project_summaries import ProjectSummary
+from app.storage.clip_posts import ClipPostCheck, ClipPostRequest
+from app.storage.instagram_queue_dashboard import InstagramQueueStatus, ReelAnswer, ReelCaptionChange, ReelQueueChange
 from app.domain.records import (Asset, AssetReference, ErrorResponse, Export, Job, JobEvent, JobRequest, Project,
                                 ProjectCreate, ProjectRevision, ProjectUpdate, RevisionSave)
 
@@ -33,7 +35,9 @@ MODELS += [JobUsage, LocalLimits, ExecutionUsage, ResourceStatus, JobRetryReques
 MODELS += [AssetLifecycle, RetentionStatus]
 MODELS += [DraftSave, ProjectCreationRequest, ProjectWorkspace]
 MODELS += [InstagramQueueRequest, InstagramQueueReceipt]
-MODELS += [InstagramQueueStatus, QueueRecovery, ReelCaptionChange, ReelQueueChange]
+MODELS += [ClipPostCheck, ClipPostRequest]
+MODELS += [ProjectSummary]
+MODELS += [InstagramQueueStatus, QueueRecovery, ReelAnswer, ReelCaptionChange, ReelQueueChange]
 MODELS += [PlaybackManifest, PlaybackRequest]
 MODELS += [FramingWorkspace, FramingSave]
 MODELS += [ClipReview, ClipReviewEdit, ClipReviewFrames, ClipReviewSave, ClipOutput, ClipOutputOptions]

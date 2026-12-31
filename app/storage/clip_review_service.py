@@ -242,7 +242,9 @@ class ClipReviewService:
                                                  output_asset_id=output_id, interval=interval, **changes), context)
 
     def _edit(self, job_id, request, context):
-        from app.storage.framing_service import FramingService, halves_clear_of_captions, has_shot_crops, shaped_shots, validate_clip_layout
+        from app.storage.framing_service import (FramingService, captions_beside_faces, continue_neighbours, framed_additions, halves_clear_of_captions,
+                                                 has_shot_crops, planned_shots, plans_added_seconds, shaped_shots, used_rows,
+                                                 validate_clip_layout)
 
         workspace, current, analysis, recipe, original_loop = context
         source, asset = request.interval, workspace.source_asset
@@ -306,8 +308,12 @@ class ClipReviewService:
             items = base.items if kept else reviewed_shots(automatic.items if automatic else [], source, sequence_id, asset.id)
             if automatic and not kept:
                 items = shaped_shots(self.repository, automatic, items, arcade_loop)
+            continues = {}
+            if automatic and not kept and plans_added_seconds(self.repository, job_id):
+                items, continues = framed_additions(self.repository, automatic, items, source, arcade_loop)
             if not kept and previous:
                 items = saved_shots(items, previous.items, source.start_us)
+            items = continue_neighbours(items, continues)
             if request.manual_framing:
                 items = [framing._resolve(items[0], request.manual_framing, asset, [], [],
                                           picture)]
@@ -351,7 +357,9 @@ class ClipReviewService:
             captions = reflow_fit_captions(captions, video, picture_spec(spec, base.arcade_loop), picture, canvas_height=spec.height)
             sequence = sequence.model_copy(update={"caption_style": captions.style})
         if not kept and not request.manual_framing:
-            sequence = halves_clear_of_captions(sequence, spec, video, captions)
+            kept_rows = used_rows(planned_shots(self.repository, sequence.captured_clip)) if sequence.captured_clip else 1
+            sequence = halves_clear_of_captions(sequence, spec, video, captions, kept_rows)
+        sequence = captions_beside_faces(self.repository, sequence, spec, video, captions)
         validate_clip_layout(sequence, spec, video, captions)
         needed = {asset.id}
         if sequence.captured_clip:

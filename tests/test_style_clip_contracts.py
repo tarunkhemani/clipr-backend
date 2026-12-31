@@ -7,7 +7,7 @@ import pytest
 
 from app.core.settings import get_settings
 from app.domain.base import new_id
-from app.domain.clip_scan import CLIP_SCAN_VERSION
+from app.domain.clip_scan import TIMED_SCAN_VERSION
 from app.domain.dialogue import PASSAGE_PROMPT_VERSION, TRANSCRIPT_SELECTOR_VERSION
 from app.domain.dialogue_discovery import wire
 from app.domain.drafts import FAN_CLIP_AUDIENCE
@@ -26,14 +26,20 @@ from test_worker import finish, repo
 
 @pytest.mark.parametrize("single_pass", [False, True])
 @pytest.mark.parametrize("shot_composition", [False, True])
-def test_style_plan_keeps_the_current_shot_configuration(single_pass, shot_composition):
+def test_style_plan_analyses_the_whole_video_only_when_asked(single_pass, shot_composition):
     settings = replace(get_settings(), single_pass_clips=single_pass, whole_transcript_clips=False,
                        shot_framing_enabled=shot_composition)
-    control = workflow_versions("clip_extraction", settings, style_clips=False)
     candidate = workflow_versions("clip_extraction", settings, style_clips=True)
-    framing_keys = {key for key in control.keys() | candidate.keys()
-                    if key.startswith("shot_") or key in {"subject_tracking", "transcript_framing"}}
-    assert {key: control.get(key) for key in framing_keys} == {key: candidate.get(key) for key in framing_keys}
+    assert ("shot_detection" in candidate) == ("shot_composition" in candidate) == shot_composition
+    assert "clip_shot_crop" in candidate
+    # A job submitted earlier keeps the analysis it was planned with.
+    earlier = workflow_versions("clip_extraction", settings, style_clips=True, shot_analysis=True, shot_composition=False)
+    assert "shot_detection" in earlier and "shot_composition" not in earlier
+    if shot_composition:
+        control = workflow_versions("clip_extraction", replace(settings, single_pass_clips=True), style_clips=False)
+        framing = {key: value for key, value in control.items()
+                   if key.startswith("shot_") or key in {"subject_tracking", "transcript_framing"}}
+        assert framing.items() <= candidate.items()
 
 
 def test_local_style_plan_captures_passages_and_audio():
@@ -102,7 +108,7 @@ def test_style_changes_selection_identity_and_restart_uses_each_captured_strateg
         assert finish(worker, omitted_id).outcome == "no_candidates"
         plan = worker.queue.plan_for(first["id"])
         assert plan.versions["clip_selector"] == STYLE_SELECTOR_VERSION
-        assert plan.versions["clip_scan"] == CLIP_SCAN_VERSION
+        assert plan.versions["clip_scan"] == TIMED_SCAN_VERSION
         assert plan.parameters["clip_scan_context_tokens"] == 96 * 1024
         assert plan.versions["clip_prompt"] == STYLE_PROMPT_VERSION and plan.versions["clip_response"] == STYLE_RESPONSE_VERSION
         assert plan.versions["clip_phrase_review"] == "covered-phrases-v1" and "shot_composition" in plan.versions

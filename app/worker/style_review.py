@@ -5,10 +5,11 @@ from itertools import zip_longest
 from app.domain.dialogue_discovery import revise_style_cut, wire
 from app.domain.records import ErrorDetail
 from app.media.errors import JobCancelled, MediaError
-from app.providers.model_output import ModelOutputRuleError, strict_json
+from app.providers.model_output import ModelOutputRuleError, model_json
 from app.worker.clip_prompts import ranked_style_cuts
 from app.worker.contracts import StageOutput
-from app.worker.dialogue_review import MEDIA, fidelity_decision, fidelity_payload, fidelity_request, viewer_account
+from app.worker.dialogue_review import MEDIA, exact_quote, fidelity_decision, fidelity_payload, fidelity_request, viewer_account
+from app.worker.dialogue_selection import cut_labels, resolve_cut_label
 from app.worker.whole_transcript import spread
 
 
@@ -60,8 +61,12 @@ def prompt_batches(items, build_prompt, limits):
         yield from prompt_batches(items[middle:], build_prompt, limits)
 
 
-def review_records(raw, validators, accepted):
-    records = strict_json(raw)
+def review_records(raw, validators, accepted, aliases=None):
+    records = model_json(raw)
+    if aliases and isinstance(records, list):
+        # Saved answers already hold the full ids, and both forms pass the same checks.
+        records = [resolve_cut_label(item, aliases) for item in records]
+    labels = {cut_id: label for label, cut_id in (aliases or {}).items()}
     if not isinstance(records, list):
         raise ModelOutputRuleError("Return one JSON array of review objects with the supplied cut IDs.")
     current, seen, invalid = {}, set(), False
@@ -80,7 +85,7 @@ def review_records(raw, validators, accepted):
             except ModelOutputRuleError as error:
                 invalid = True
                 if not hint:
-                    hint = f" For cut {cut_id} fix this issue. {error}"
+                    hint = f" For cut {labels.get(cut_id, cut_id)} fix this issue. {error}"
             except (ValueError, TypeError, UnicodeError):
                 invalid = True
     # A repair can recover the missing siblings. It cannot replace an account
@@ -92,11 +97,13 @@ def review_records(raw, validators, accepted):
     return [accepted[cut_id] for cut_id in validators]
 
 
-def batch_reviews(kind, inputs, build_prompt, limits, request, report, failures):
+def batch_reviews(kind, inputs, build_prompt, limits, request, report, failures, *, short_labels=False):
     offered = {payload["cut_id"]: validate for payload, validate in inputs}
     results = {}
-    for batch, prompt in prompt_batches([payload for payload, _ in inputs], build_prompt, limits):
-        validators = {item["cut_id"]: offered[item["cut_id"]] for item in batch}
+    items, aliases = cut_labels([payload for payload, _ in inputs], short_labels)
+    for batch, prompt in prompt_batches(items, build_prompt, limits):
+        ids = [aliases.get(item["cut_id"], item["cut_id"]) for item in batch]
+        validators = {cut_id: offered[cut_id] for cut_id in ids}
         entry = {"kind": kind, "cut_ids": list(validators)}
         report["batches"].append(entry)
         accepted = {}
@@ -104,7 +111,7 @@ def batch_reviews(kind, inputs, build_prompt, limits, request, report, failures)
             if prompt is None:
                 raise MediaError("style_review_request_too_large", "A complete style review exceeds the request limit.",
                                  stage="selection")
-            key, records, reused = request(kind, prompt, lambda raw: review_records(raw, validators, accepted))
+            key, records, reused = request(kind, prompt, lambda raw: review_records(raw, validators, accepted, aliases))
             entry.update(key=key, reused=reused, status="completed")
         except JobCancelled:
             raise
@@ -144,11 +151,18 @@ def depends_on_media(cut, review):
     return bool(cut["needs_media"] or (review.get("fidelity") or {}).get("needs_media"))
 
 
-def review_round(cuts, dialogue, prompts, limits, request, report, failures):
+def review_round(cuts, dialogue, prompts, limits, request, report, failures, *, short_labels=False):
     reviews = report["reviews"]
+
+    def check_viewer(item, cut):
+        if short_labels and prompts.fan and item.get("payoff_quote") is not None:
+            # A quote that is not in the cut proves nothing, and for a fan a missing one is no reason to reject the cut.
+            item = {**item, "payoff_quote": exact_quote(item["payoff_quote"], cut["text"])}
+        return validate_viewer(item, cut)
+
     viewers = [({"cut_id": cut["cut_id"], "text": cut["text"]},
-                lambda item, cut=cut: validate_viewer(item, cut)) for cut in cuts]
-    accounts = batch_reviews("viewer", viewers, prompts.viewer_batch, limits, request, report, failures)
+                lambda item, cut=cut: check_viewer(item, cut)) for cut in cuts]
+    accounts = batch_reviews("viewer", viewers, prompts.viewer_batch, limits, request, report, failures, short_labels=short_labels)
     source_checks = []
     for cut in cuts:
         cut_id = cut["cut_id"]
@@ -168,7 +182,8 @@ def review_round(cuts, dialogue, prompts, limits, request, report, failures):
         review.update(before_refs=[line["ref"] for line in payload["before"]],
                       after_refs=[line["ref"] for line in payload["after"]])
         source_checks.append((labeled, lambda item, payload=payload, aliases=aliases: validate_fidelity(item, payload, aliases)))
-    decisions = batch_reviews("fidelity", source_checks, prompts.fidelity_batch, limits, request, report, failures)
+    decisions = batch_reviews("fidelity", source_checks, prompts.fidelity_batch, limits, request, report, failures,
+                              short_labels=short_labels)
     for cut in cuts:
         cut_id = cut["cut_id"]
         if decision := decisions.get(cut_id):
@@ -223,7 +238,7 @@ def media_dependency(item):
 
 
 def validate_ranking(raw, batch, limit):
-    records = strict_json(raw)
+    records = model_json(raw)
     if not isinstance(records, list) or not all(isinstance(item, dict) for item in records):
         raise ModelOutputRuleError("Return a JSON array of ranked cuts.")
     cuts = {cut["cut_id"]: cut for cut in batch}
@@ -349,7 +364,9 @@ def review_style(context, dialogue, duration_us, data, prompts, limits, request,
                         for rank, choice in enumerate(ranked, 1)]
     report["outcomes"] = dict(Counter(review["outcome"] for review in report["reviews"].values()))
     exhausted_repairs = {"repair_limit", "repair_variant_limit"} & report["outcomes"].keys()
-    review_incomplete = bool(failures or report["unreviewed"] or exhausted_repairs
+    # Cuts beyond the limit of 12 were never meant to be reviewed, so they are not unfinished work.
+    unfinished = [item for item in report["unreviewed"] if item["reason"] != "finalist_limit"]
+    review_incomplete = bool(failures or unfinished or exhausted_repairs
                              or (report["needs_media"] and not prompts.fan))
     report["complete"] = not (scan_error or review_incomplete)
     warning = None

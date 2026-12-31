@@ -44,9 +44,21 @@ class Settings:
     youtube_validation_timeout_seconds: int = 2 * 60 * 60
     import_disk_reserve_bytes: int = 256 * 1024 * 1024
     import_concurrency: int = 2
+    import_check: str = "light"
+    reuse_file_checks: bool = True
+    # Pieces of a YouTube video that are fetched at the same time.
+    youtube_pieces: int = 1
     render_concurrency: int = 1
     shot_framing_enabled: bool = False
     clip_shot_crop: bool = True
+    clip_fast_encode: bool = True
+    clip_even_loudness: bool = True
+    clip_dark_cuts: bool = True
+    clip_still_people: bool = True
+    clip_trim_subtitles: bool = True
+    clip_captions_beside_faces: bool = True
+    plan_added_seconds: bool = True
+    join_shots: bool = True
     provider_concurrency: int = 2
     scene_concurrency: int = 3
     job_timeout_seconds: int = 30 * 60
@@ -66,7 +78,31 @@ class Settings:
     retention_grace_seconds: int = 24 * 60 * 60
     retention_interval_seconds: int = 60
     retention_batch_size: int = 50
+    failure_details_days: int = 14
+    # Where results expire, how long the video of a job stays that stopped at a used-up limit or a lost login.
+    stopped_job_keep_hours: int = 6
+    # Parts of one video that are transcribed at the same time.
+    transcription_requests: int = 2
+    # Fetch the sound of a link first, and transcribe it while the picture is still on its way.
+    transcribe_while_downloading: bool = True
+    # Compare every moment that was found, and check only the winners. False compares at most 12, as before.
+    clip_compare_all: bool = True
+    # Tell the finder when each line starts, and complete a cut that is slightly too short.
+    clip_line_times: bool = True
+    # How many parts of a transcript ChatGPT reads at the same time.
+    selection_requests: int = 2
+    # Read uncertain passages of videos with Hindi once more as Hindi. False keeps the first reading, as before.
+    hindi_second_reading: bool = True
+    # Tell the finder which lines the transcription is unsure of.
+    clip_doubtful_lines: bool = True
+    # How long what a web search found about a video is reused. 0 searches for every job.
+    keep_web_notes_days: int = 3
+    # Groq's replies are used again when the same sound comes back within this many days. 0 keeps nothing.
+    keep_transcripts_days: int = 30
     provider_retry_attempts: int = 3
+    # The longest wait for a used-up ChatGPT or Groq limit. 0 ends the job at once, as before.
+    chatgpt_wait_hours: int = 6
+    check_chatgpt_login: bool = True
     provider_retry_base_ms: int = 1000
     provider_retry_max_delay_seconds: int = 30
     provider_retry_timeout_seconds: int = 180
@@ -76,6 +112,10 @@ class Settings:
     local_max_reserved_seconds: int = 12 * 60 * 60
     local_job_reserve_seconds: int = 30 * 60
     local_job_reserve_bytes: int = 512 * 1024 * 1024
+    # Reserve space for what a job is about to do. False reserves the largest amount for every job, as before.
+    reserve_by_work: bool = True
+    post_finished_clips: bool = True
+    name_projects_after_video: bool = True
     local_daily_job_limit: int = 0
     local_spend_limit_microunits: int = 0
     local_job_cost_reserve_microunits: int = 0
@@ -186,6 +226,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         style_token_profile = S10_PROFILE if budget_profile == "s10" else None
     else:
         raise ValueError("CLIPR_STYLE_CLIP_TOKEN_PROFILE must be legacy, s10 or local")
+    import_check = value("CLIPR_IMPORT_CHECK", Settings.import_check).lower()
+    if import_check not in {"light", "full"}:
+        raise ValueError("CLIPR_IMPORT_CHECK must be light or full")
     origins = tuple(origin.strip().rstrip("/") for origin in value("CLIPR_CORS_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173").split(",") if origin.strip())
     if "*" in origins:
         raise ValueError("CLIPR_CORS_ORIGINS must list explicit origins")
@@ -249,9 +292,20 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         youtube_validation_timeout_seconds=validation_timeout,
         import_disk_reserve_bytes=positive("CLIPR_IMPORT_DISK_RESERVE_BYTES", 256 * 1024 * 1024),
         import_concurrency=positive("CLIPR_IMPORT_CONCURRENCY", 2),
+        import_check=import_check,
+        reuse_file_checks=boolean("CLIPR_REUSE_FILE_CHECKS", Settings.reuse_file_checks),
+        youtube_pieces=bounded("CLIPR_YOUTUBE_PIECES", Settings.youtube_pieces, 1, 8),
         render_concurrency=positive("CLIPR_RENDER_CONCURRENCY", 1),
         shot_framing_enabled=boolean("CLIPR_SHOT_FRAMING_ENABLED", False),
         clip_shot_crop=boolean("CLIPR_CLIP_SHOT_CROP", True),
+        clip_fast_encode=boolean("CLIPR_CLIP_FAST_ENCODE", True),
+        clip_even_loudness=boolean("CLIPR_CLIP_EVEN_LOUDNESS", True),
+        clip_dark_cuts=boolean("CLIPR_CLIP_DARK_CUTS", True),
+        clip_still_people=boolean("CLIPR_CLIP_STILL_PEOPLE", True),
+        clip_trim_subtitles=boolean("CLIPR_CLIP_TRIM_SUBTITLES", True),
+        clip_captions_beside_faces=boolean("CLIPR_CLIP_CAPTIONS_BESIDE_FACES", True),
+        plan_added_seconds=boolean("CLIPR_PLAN_ADDED_SECONDS", True),
+        join_shots=boolean("CLIPR_JOIN_SHOTS", True),
         provider_concurrency=positive("CLIPR_PROVIDER_CONCURRENCY", 2),
         scene_concurrency=positive("CLIPR_SCENE_CONCURRENCY", 3),
         job_timeout_seconds=job_timeout,
@@ -267,6 +321,19 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         retention_grace_seconds=positive("CLIPR_RETENTION_GRACE_SECONDS", 24 * 60 * 60),
         retention_interval_seconds=positive("CLIPR_RETENTION_INTERVAL_SECONDS", 60),
         retention_batch_size=bounded("CLIPR_RETENTION_BATCH_SIZE", 50, 1, 500),
+        failure_details_days=bounded("CLIPR_FAILURE_DETAILS_DAYS", Settings.failure_details_days, 0, 90),
+        stopped_job_keep_hours=bounded("CLIPR_STOPPED_JOB_KEEP_HOURS", Settings.stopped_job_keep_hours, 0, 48),
+        chatgpt_wait_hours=bounded("CLIPR_CHATGPT_WAIT_HOURS", Settings.chatgpt_wait_hours, 0, 168),
+        check_chatgpt_login=boolean("CLIPR_CHECK_CHATGPT_LOGIN", Settings.check_chatgpt_login),
+        clip_compare_all=boolean("CLIPR_CLIP_COMPARE_ALL", Settings.clip_compare_all),
+        clip_line_times=boolean("CLIPR_CLIP_LINE_TIMES", Settings.clip_line_times),
+        hindi_second_reading=boolean("CLIPR_HINDI_SECOND_READING", Settings.hindi_second_reading),
+        clip_doubtful_lines=boolean("CLIPR_CLIP_DOUBTFUL_LINES", Settings.clip_doubtful_lines),
+        selection_requests=bounded("CLIPR_SELECTION_REQUESTS", Settings.selection_requests, 1, 2),
+        keep_web_notes_days=bounded("CLIPR_KEEP_WEB_NOTES_DAYS", Settings.keep_web_notes_days, 0, 30),
+        transcribe_while_downloading=boolean("CLIPR_TRANSCRIBE_WHILE_DOWNLOADING", Settings.transcribe_while_downloading),
+        transcription_requests=bounded("CLIPR_TRANSCRIPTION_REQUESTS", Settings.transcription_requests, 1, 4),
+        keep_transcripts_days=bounded("CLIPR_KEEP_TRANSCRIPTS_DAYS", Settings.keep_transcripts_days, 0, 90),
         provider_retry_attempts=bounded("CLIPR_PROVIDER_RETRY_ATTEMPTS", 3, 1, 5),
         provider_retry_base_ms=retry_base,
         provider_retry_max_delay_seconds=retry_delay,
@@ -277,6 +344,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         local_max_reserved_seconds=positive("CLIPR_LOCAL_MAX_RESERVED_SECONDS", 12 * 60 * 60),
         local_job_reserve_seconds=positive("CLIPR_LOCAL_JOB_RESERVE_SECONDS", 30 * 60),
         local_job_reserve_bytes=positive("CLIPR_LOCAL_JOB_RESERVE_BYTES", 512 * 1024 * 1024),
+        post_finished_clips=boolean("CLIPR_POST_FINISHED_CLIPS", Settings.post_finished_clips),
+        name_projects_after_video=boolean("CLIPR_NAME_PROJECTS_AFTER_VIDEO", Settings.name_projects_after_video),
+        reserve_by_work=boolean("CLIPR_RESERVE_BY_WORK", Settings.reserve_by_work),
         local_daily_job_limit=nonnegative("CLIPR_LOCAL_DAILY_JOB_LIMIT"),
         local_spend_limit_microunits=nonnegative("CLIPR_LOCAL_SPEND_LIMIT_MICROUNITS"),
         local_job_cost_reserve_microunits=nonnegative("CLIPR_LOCAL_JOB_COST_RESERVE_MICROUNITS"),
