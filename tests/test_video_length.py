@@ -42,6 +42,11 @@ def test_without_a_usable_length_it_says_so_and_asks_again_next_time(lengths, an
     assert len(lengths.questions) == 2
 
 
+def test_a_video_of_less_than_a_second_has_a_length_too(lengths):
+    lengths.answer = {"title": None, "duration": .4, "live": False}
+    assert lengths.length().json()["duration_seconds"] == 1
+
+
 def test_a_refusal_is_an_error_and_does_not_block_the_next_question(lengths):
     good, lengths.answer = lengths.answer, MediaError("process_failed", "YouTube refused.", stage="import")
     assert lengths.length().status_code == 422

@@ -421,7 +421,7 @@ def video_length(repository, youtube_url):
             info = read_details(attempt, url, timeout=LENGTH_CHECK_SECONDS, run=run_supervised)
         duration, live = info.get("duration"), info.get("live") is True
         usable = isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration) and duration > 0
-        found = {"duration_seconds": int(duration) if usable and not live else None, "live": live, "title": info.get("title")}
+        found = {"duration_seconds": max(1, int(duration)) if usable and not live else None, "live": live, "title": info.get("title")}
         if found["duration_seconds"]:
             while len(_lengths) >= LENGTHS_KEPT:
                 del _lengths[next(iter(_lengths))]
