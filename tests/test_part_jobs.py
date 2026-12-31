@@ -204,7 +204,8 @@ def test_an_uploaded_replacement_must_be_the_part(server, media, monkeypatch):
         response = server.client.post(f"/api/v1/jobs/{job}/source-upload", content=body, headers=RAW)
         assert response.status_code == status, response.text
         assert len(list((server.repo.store.root / "uploads").iterdir())) == before + (status == 201)
-    assert "1:00" not in response.text and response.json()["provenance"]["source_identity"] == URL + "#t=7200-7202"
+        assert status == 201 or "2:00:00 to 4:00:00" in response.json()["error"]["message"]
+    assert response.json()["provenance"]["source_identity"] == URL + "#t=7200-7202"
     again = imported(server, project, server.repo.get_job(job).revision, "upload", source_job_id=job,
                      replacement_asset_id=response.json()["id"])
     assert server.worker.queue.results(again)["import"].data["source_asset_id"] == response.json()["id"]
