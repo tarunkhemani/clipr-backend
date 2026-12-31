@@ -339,3 +339,61 @@ def test_the_owners_upload_tool_takes_the_part_and_not_the_whole_video(server, m
         else:
             with pytest.raises(StoreError, match="only that part"):
                 resume(*call)
+
+
+def test_a_job_on_a_part_makes_its_clip_and_a_retry_keeps_the_part(api, tmp_path, monkeypatch):
+    from app.media.probe import binary, validate_media
+    from app.media.process import run_process
+    from app.providers.speech import ProviderResponse
+    from test_speech import FakeProvider
+    from test_worker import finish
+    app, client = api
+    monkeypatch.setenv("CLIPR_SINGLE_PASS_CLIPS", "true")
+    get_settings.cache_clear()
+    monkeypatch.setattr(app, "settings", get_settings())
+    source = tmp_path / "part.mkv"
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=c=navy:s=160x90:r=10", "-f", "lavfi", "-i",
+                 "sine=r=16000", "-t", "64", "-c:v", "libx264", "-g", "10", "-c:a", "flac", str(source)])
+    asked = []
+
+    def download(attempt, url, *, limits, started, part, **rest):
+        asked.append((url, part))
+        path = Path(attempt.path(".mkv"))
+        shutil.copyfile(source, path)
+        return path, {**INFO, "duration": 64, "part": {"start": 7196.0, "end": 7260.0, "video_duration": 20_000.0}}, url
+    monkeypatch.setattr(youtube, "download_into", download)
+    line, speech = "That last decision changed the result.", FakeProvider()
+
+    def transcribe(audio):
+        return ProviderResponse(json.dumps({"language": "en", "text": line, "segments": [{"start": 20, "end": 27, "text": line}]}).encode())
+    monkeypatch.setattr(speech, "transcribe", transcribe)
+    monkeypatch.setattr("app.storage.speech_service.GroqTranscriptionProvider", lambda: speech)
+    working = [False]
+
+    def choose(contents, **kwargs):
+        if not working[0]:
+            raise ProviderError("provider_rejected", "The choice failed.", stage="model")
+        passage, = json.loads(contents.split("\nPassages:\n", 1)[1])
+        row, = passage["lines"]
+        return SimpleNamespace(text=json.dumps([{"start_line": row[0], "end_line": row[0], "title": "The last decision",
+            "why_viral": "The speaker explains the result.", "content_type": "fact", "viral_score": 8}]))
+    monkeypatch.setattr("analyzer.generate_text", choose)
+    repository = app.app.state.repository
+    server = SimpleNamespace(client=client, repo=repository, worker=Worker(repository))
+    project, revision = saved_draft(server, part_start_seconds=7200, part_end_seconds=7260, min_duration_seconds=4,
+                                    max_duration_seconds=12, max_clips=1, include_captions=True)
+    first = finish(server.worker, submitted(server, project, revision).json()["id"])
+    assert first.state == "failed", first.errors
+    working[0] = True
+    retried = submitted(server, project, first.revision, "again", source_job_id=first.id)
+    assert retried.status_code == 202, retried.text
+    job = finish(server.worker, retried.json()["id"])
+    assert job.state == "completed", job.errors
+    assert asked == [(URL, (7200, 7260))]  # Downloaded once.
+    status = client.get(f"/status/{job.id}").json()
+    assert status["selection_source"] == {"url": URL + "#t=7200-7260"}
+    assert server.worker.queue.results(job.id)["import"].data["part"]["start_us"] == 7196 * SECOND
+    clip, = status["clips"]
+    output = tmp_path / "clip.mp4"
+    output.write_bytes(client.get(clip["download_url"]).content)
+    assert abs(validate_media(output, required=("video", "audio")).duration - 7) < .2
