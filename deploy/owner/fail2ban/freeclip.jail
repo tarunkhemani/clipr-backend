@@ -1,0 +1,10 @@
+# Ten wrong passwords within ten minutes shut an address out for fifteen minutes.
+[freeclip]
+enabled = true
+filter = freeclip
+backend = polling
+logpath = /var/lib/freeclip/caddy-data/refused.log
+port = http,https
+maxretry = 10
+findtime = 10m
+bantime = 15m

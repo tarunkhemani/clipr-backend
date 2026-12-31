@@ -1,0 +1,4 @@
+# Wrong passwords at the gateway. The first visit of every browser is refused too, but carries no password.
+[Definition]
+failregex = ^.*"remote_ip":"<ADDR>".*"Authorization":\["REDACTED"\].*"status":401\b
+datepattern = "ts":{EPOCH}

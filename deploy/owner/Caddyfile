@@ -3,11 +3,26 @@
 }
 
 freeclip.studio {
+	# Holds only refused visits, so that fail2ban can shut out whoever keeps guessing the password.
+	log {
+		output file /data/refused.log {
+			roll_size 5MiB
+			roll_keep 2
+		}
+		format filter {
+			wrap json
+			request>uri delete
+			request>headers>Referer delete
+			request>headers>Cookie delete
+		}
+	}
 	route {
-		log_skip /api/v1/publishing/*
+		encode zstd gzip
+		header Strict-Transport-Security max-age=31536000
 		basic_auth {
 			owner __OWNER_HASH__
 		}
+		log_skip
 		@crossSite {
 			not method GET HEAD OPTIONS
 			header Sec-Fetch-Site cross-site
@@ -42,8 +57,18 @@ freeclip.studio {
 				header_up -X-Clipr-Owner-Gateway
 			}
 		}
+		root * /srv/site
+		handle /assets/* {
+			# Their names change with their content. A missing one is an old tab, not a page.
+			@found file
+			header @found Cache-Control "private, max-age=31536000, immutable"
+			file_server
+		}
 		handle {
-			root * /srv/site
+			header {
+				Cache-Control no-cache
+				Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+			}
 			try_files {path} /index.html
 			file_server
 		}
