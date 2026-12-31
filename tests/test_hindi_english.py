@@ -146,6 +146,28 @@ def test_a_translation_that_sounds_sure_is_corrected_when_hindi_was_said(repo, t
     assert listener.hindi_calls == [0, 13]  # The part that is Hindi already is left alone.
 
 
+def test_the_second_reading_also_fills_the_gaps(repo, talk):
+    """Speech that the first reading left out is taken from the reading as Hindi, instead of asking for each gap."""
+    listener = Listener(ENGLISH + TRANSLATED[:1] + HINDI, REALLY + HINDI)
+    result = heard(repo, talk, listener)
+    assert result.transcript.text == " ".join(l[2] for l in ENGLISH + REALLY + HINDI) and result.outcome == "speech"
+    assert listener.hindi_calls == [13] and len(listener.calls) == 4  # Three parts, and one of them again.
+
+
+def test_a_gap_is_not_filled_with_a_guess(repo, talk):
+    unsure = [REALLY[0], (*REALLY[1][:3], UNSURE)]
+    result = heard(repo, talk, Listener(ENGLISH + TRANSLATED[:1] + HINDI, unsure + HINDI))
+    assert REALLY[0][2] in result.transcript.text and REALLY[1][2] not in result.transcript.text
+
+
+@pytest.mark.parametrize(("first", "kept"), [("he was very nervous bro", False), ("please subscribe to my channel bro", True)])
+def test_an_invented_call_to_subscribe_is_left_out(repo, talk, first, kept):
+    """Whisper likes to write "subscribe" where a Hindi speaker pauses."""
+    again = [REALLY[0], line(20, "वो बहुत डरा हुआ था सब्सक्राइब", SURE)]
+    result = heard(repo, talk, Listener(ENGLISH + [TRANSLATED[0], line(20, first, UNSURE)] + HINDI, again + HINDI))
+    assert "डरा हुआ था" in result.transcript.text and ("सब्सक्राइब" in result.transcript.text) == kept
+
+
 def test_groq_reads_hindi_with_the_larger_model():
     from app.providers.groq_speech import GroqTranscriptionProvider
     first = GroqTranscriptionProvider(model="whisper-large-v3-turbo", client_factory=lambda: None)

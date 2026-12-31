@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from contextvars import copy_context
+from dataclasses import replace
 import hashlib
 from pathlib import Path
 import threading
@@ -22,7 +23,7 @@ from app.media.process import run_process
 from app.media.speech_audio import AUDIO_VERSION, SourceSound
 from app.media.speech_chunks import CHUNK_VERSION, MERGE_VERSION, complement, coverage_for, merge_chunks, plan_chunks, tail_repair_window
 from app.media.name_spelling import SPELLING_VERSION, SPELLING_WINDOW_US, SpellingPlan, doubtful_names, respell, respell_same
-from app.media.language_retry import LANGUAGE_RETRY_VERSION, SECOND_LANGUAGE, in_hindi, keep_surer, speaks_hindi, weak_passages, worth_a_second_reading
+from app.media.language_retry import LANGUAGE_RETRY_VERSION, SECOND_LANGUAGE, fill_gaps, in_hindi, keep_surer, speaks_hindi, weak_passages, without_inventions, worth_a_second_reading
 from app.media.speech_retry import MIN_HOLE_US, MIN_REQUESTS_LEFT, RETRY_VERSION, fill_stretches, missing_stretches, plan_retries
 from app.providers.groq_speech import SPEECH_LIMIT, GroqTranscriptionProvider
 from app.providers.speech import AudioInput, ProviderResponse
@@ -231,13 +232,13 @@ class SpeechService:
         except MediaError as error:
             # Every completed chunk is already durable even if merging fails.
             return self._failed(source, request, interval, input_hash, error, chunks=chunks)
-        transcript, conflicts, retried = self._recover(source, sound, request, proxy, context, interval, chunks, transcript,
-                                                      conflicts, analysis_id)
+        second, used = [], set()  # The parts that were read again as Hindi, and which of those readings the transcript needs.
         if may_be_hindi:
-            transcript, second = self._read_as_hindi(source, sound, request, proxy, context, windows, chunks, transcript, analysis_id, hindi)
-            retried = [*retried, *second]
-        else:
-            second = []
+            transcript, second, used = self._read_as_hindi(source, sound, request, proxy, context, windows, chunks, transcript, analysis_id, hindi)
+        transcript, conflicts, retried = self._recover(source, sound, request, proxy, context, interval, chunks, transcript,
+                                                      conflicts, analysis_id, second, used)
+        second = [reading for reading in second if reading.id in used]
+        retried = [*retried, *second]
         named = False
         if hint:
             transcript, named = self._respell(source, sound, request, proxy, context, chunks, transcript, analysis_id, hint)
@@ -277,7 +278,7 @@ class SpeechService:
         """Read parts with uncertain passages once more as Hindi, and keep whichever reading of each passage is surer."""
         if (transcript is None or transcript.timing_granularity != "word" or any(c.outcome == "failed" for c in chunks)
                 or not (hindi or speaks_hindi(c.transcript for c in chunks))):
-            return transcript, []
+            return transcript, [], set()
         provider = self.provider.for_mixed_speech() if hasattr(self.provider, "for_mixed_speech") else self.provider
         doubtful, middle = {}, lambda passage: (passage.interval.start_us + passage.interval.end_us) // 2
         for passage in weak_passages(transcript.words, said=bool(hindi)):
@@ -289,20 +290,21 @@ class SpeechService:
             spare = min(spare, execution.service.remaining_provider_requests(execution.record.id) - MIN_REQUESTS_LEFT)
         doubtful = doubtful[:max(0, spare)]
         if not doubtful:
-            return transcript, []
+            return transcript, [], set()
         spoken = request.model_copy(update={"language": SECOND_LANGUAGE})
         context = {**context, "model": provider.model, "request": spoken.model_dump(mode="json")}
         readings = {reading.source_interval.start_us: reading for reading in self._first_readings(
             [window for window, _ in doubtful], lambda window: self._chunk(source, sound, spoken, proxy, window, context, provider), first=False)}
-        used = []
+        usable, used = [], set()
         for window, passages in doubtful:
             reading = readings.get(window.start_us)  # Without one, for example at a used-up limit, the first reading stands.
             if reading is None or reading.outcome != "speech":
                 continue
-            transcript, replaced = keep_surer(transcript, passages, reading.transcript, analysis_id=analysis_id)
+            usable.append(reading)
+            transcript, replaced = keep_surer(transcript, passages, without_inventions(reading.transcript, transcript), analysis_id=analysis_id)
             if replaced:
-                used.append(reading)
-        return transcript, used
+                used.add(reading.id)
+        return transcript, usable, used
 
     def _respell(self, source, sound, request, proxy, context, chunks, transcript, analysis_id, hint):
         """Read a few short stretches with a doubtful name once more, with the names given, and keep only their spelling."""
@@ -342,8 +344,12 @@ class SpeechService:
         return Transcript(id=uuid5(UUID(analysis_id), "transcript").hex, asset_id=transcript.asset_id, language=transcript.language,
                           timing_granularity="word", text=" ".join(word.text for word in words), words=words), True
 
-    def _recover(self, source, sound, request, proxy, context, interval, chunks, transcript, conflicts, analysis_id):
-        """Transcribe audible seconds without words once more. Never lose the first reading over it."""
+    def _recover(self, source, sound, request, proxy, context, interval, chunks, transcript, conflicts, analysis_id,
+                 second=(), used=None):
+        """Transcribe audible seconds without words once more. Never lose the first reading over it.
+
+        Parts that were read again as Hindi are looked at first, and only what they leave open is asked for.
+        """
         if transcript is None or transcript.timing_granularity != "word" or any(c.outcome == "failed" for c in chunks):
             return transcript, conflicts, []
         execution, limits = current_execution(), self.provider.limits
@@ -355,8 +361,22 @@ class SpeechService:
         if any(b - a >= MIN_HOLE_US for a, b in zip(edges[::2], edges[1::2])):
             from audio_analyzer import measure_source_energy
             energy = (sound.energy() or measure_source_energy(sound.path, self.store)).windows
-        retried = []
-        for window in plan_retries(missing_stretches(transcript, conflicts, interval, energy), interval, limits.max_retries):
+        retried, stretches = [], missing_stretches(transcript, conflicts, interval, energy)
+
+        def settled(filled):
+            return [c for c in conflicts if not any(s.disputed and s.interval.start_us <= c.start_us
+                                                    and c.end_us <= s.interval.end_us for s in filled)]
+
+        for reading in second:
+            part = reading.source_interval
+            inside = [replace(s, interval=Interval(start_us=max(part.start_us, s.interval.start_us), end_us=min(part.end_us, s.interval.end_us)))
+                      for s in stretches if s.interval.start_us < part.end_us and part.start_us < s.interval.end_us]
+            transcript, filled = fill_gaps(transcript, without_inventions(reading.transcript, transcript), inside, analysis_id=analysis_id)
+            if filled:
+                used.add(reading.id)
+                conflicts = settled(filled)
+                stretches = missing_stretches(transcript, conflicts, interval, energy)
+        for window in plan_retries(stretches, interval, limits.max_retries):
             length = window.interval.end_us - window.interval.start_us
             if (len(chunks) + len(retried) >= limits.max_chunks or length > limits.max_duration_us
                     or any(c.source_interval == window.interval for c in chunks)):
@@ -367,8 +387,7 @@ class SpeechService:
             transcript, filled = fill_stretches(transcript, reading.transcript, window.stretches, analysis_id=analysis_id)
             if filled:
                 retried.append(reading)
-                conflicts = [c for c in conflicts if not any(s.disputed and s.interval.start_us <= c.start_us
-                                                             and c.end_us <= s.interval.end_us for s in filled)]
+                conflicts = settled(filled)
         return transcript, conflicts, retried
 
     def _failed(self, source, request, interval, input_hash, error, *, chunks=()):

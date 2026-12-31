@@ -15,7 +15,7 @@ from app.domain.speech import text_key
 from app.domain.timeline import Interval
 from app.media.speech_retry import Stretch, fill_stretches
 
-LANGUAGE_RETRY_VERSION = "hindi-second-reading-v1"
+LANGUAGE_RETRY_VERSION = "hindi-second-reading-v2"  # v2 also fills gaps, and leaves out an invented "subscribe".
 SECOND_LANGUAGE = "hi"
 UNSURE = math.exp(-.6)  # Whisper's mean log probability. English videos have 0 to 4% of their speech below it.
 SURER = 1.25  # The second reading of a weak passage has to be this much surer.
@@ -25,6 +25,8 @@ MIN_ENGLISH_WORDS, MIN_ENGLISH = 5, .3  # Of a passage that sounded sure. A few 
 MIN_WORDS_KEPT = .4  # A reading that skips most of the talk is no improvement.
 MIN_DIFFERENT = .25  # One word over and over is what Whisper writes when it is lost, and it is very sure of it.
 MIN_HINDI = .03  # The share of words that shows that Hindi is spoken in a recording.
+SUBSCRIBE = re.compile("s[au]bscri|सब्स्?क्राइब", re.I)
+NEAR_US = 5_000_000
 DEVANAGARI, LATIN = re.compile("[\u0900-\u097f]"), re.compile("[A-Za-z]")
 
 
@@ -80,6 +82,22 @@ def weak_passages(words, *, said=False):
 
 def worth_a_second_reading(passages):
     return sum(p.interval.end_us - p.interval.start_us for p in passages) >= MIN_WEAK_US
+
+
+def without_inventions(second, first):
+    """Drop each "subscribe" that the first reading did not hear nearby. Whisper writes it where a Hindi speaker pauses."""
+    if second is None or second.timing_granularity != "word":
+        return second
+    heard = [word.source.start_us for word in first.words if SUBSCRIBE.search(word.text)]
+    words = [word for word in second.words if not SUBSCRIBE.search(word.text) or any(abs(word.source.start_us - at) <= NEAR_US for at in heard)]
+    return second if len(words) == len(second.words) else second.model_copy(update={"words": words, "text": " ".join(w.text for w in words)})
+
+
+def fill_gaps(transcript, second, stretches, *, analysis_id):
+    """Put the sure words of the second reading into stretches where the first one has none."""
+    sure = [word for word in second.words if word.confidence is None or word.confidence >= UNSURE]
+    transcript, filled = fill_stretches(transcript, second.model_copy(update={"words": sure}), stretches, analysis_id=analysis_id)
+    return (transcript.model_copy(update={"language": spoken_language(transcript)}) if filled else transcript), filled
 
 
 def surer_passages(passages, second):
