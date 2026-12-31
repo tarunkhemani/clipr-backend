@@ -11,7 +11,7 @@ from app.domain.drafts import ClipPreferences, DEFAULT_CLIP_AUDIENCE, FAN_CLIP_A
 from app.domain.hashing import digest
 from app.domain.narration import VOICES
 from app.domain.preview import PreviewRequest
-from app.domain.publishing import InstagramBinding, PublishingAccount, PublishingDestination, PublishingInstruction, SimulationBinding
+from app.domain.publishing import InstagramBinding, PublishingDestination, PublishingInstruction, SimulationBinding
 from app.domain.records import JobRequest, ProjectCreate
 from app.domain.timeline import EditSnapshot, ProjectSettings, ScriptWord
 from app.media.versions import CAPTION_LOOK_VERSION
@@ -109,9 +109,8 @@ class JobService:
         if link.original is not None and (original is None or link.original != original_identity(original)):
             raise StoreError("publishing_original_required", "Attach an authorized original before publishing.", 409)
         consent = approval.consent
-        account = PublishingAccount(platform="instagram", account_id=consent.account.account_id)
         instruction = PublishingInstruction(enabled=True, source_eligible=True,
-            destinations=(PublishingDestination(account=account, authorized=True),),
+            destinations=tuple(PublishingDestination(account=account, authorized=True) for account in consent.accounts),
             interval_minutes=consent.interval_minutes, instagram=InstagramBinding(owner_id=self.publishing_owner,
                 sequence=sequence, approved_us=approved_us, video_id=video_id, original=link.original, consent=consent))
         parameters = link.draft.model_dump(exclude={"kind", "file_mode", "url"})

@@ -8,7 +8,7 @@ from pydantic import AwareDatetime, ConfigDict, Field, StrictBool, StringConstra
 
 from app.domain.base import Contract, Digest, Id, PositiveInt, TimeUs, unique
 from app.domain.hashing import digest
-from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption
+from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption, CaptionText, short_title
 
 
 class PublishingAccount(Contract):
@@ -22,8 +22,22 @@ class InstagramAccount(PublishingAccount):
     platform: Literal["instagram"]
 
 
+class YouTubeAccount(PublishingAccount):
+    platform: Literal["youtube"]
+
+
+class YouTubePost(Contract):
+    """Shorts take the clip's own title and use the approved Reel caption as their description."""
+    account: YouTubeAccount
+    visibility: Literal["private", "unlisted", "public"]
+    made_for_kids: StrictBool
+    contains_synthetic_media: StrictBool
+
+
 class InstagramConsent(Contract):
-    account: InstagramAccount
+    """Owner approval for one queued link. It can post Reels, YouTube Shorts or both."""
+    account: InstagramAccount | None = Field(default=None, exclude_if=lambda value: value is None)
+    youtube: YouTubePost | None = Field(default=None, exclude_if=lambda value: value is None)
     rights_confirmed: StrictBool
     confirmed: StrictBool
     interval_minutes: int = Field(strict=True, ge=60, le=60)
@@ -36,8 +50,28 @@ class InstagramConsent(Contract):
             return self.metadata[number - 1]
         return self.metadata
 
+    @property
+    def accounts(self) -> tuple[PublishingAccount, ...]:
+        chosen = (self.account, self.youtube and self.youtube.account)
+        return tuple(PublishingAccount(platform=a.platform, account_id=a.account_id) for a in chosen if a)
+
+    def record_for(self, platform: str, number: int, title: str) -> ApprovedReelCaption | ApprovedMetadata:
+        caption = self.for_clip(number)
+        if platform != "youtube":
+            return caption
+        post = self.youtube
+        return ApprovedMetadata(visibility=post.visibility, made_for_kids=post.made_for_kids,
+            contains_synthetic_media=post.contains_synthetic_media,
+            text=CaptionText(title=short_title(title, caption.reel_caption, f"Clip {number}"),
+                             description=caption.reel_caption, reel_caption="", language="en"))
+
     @model_validator(mode="after")
     def explicit_consent(self):
+        if not self.accounts:
+            raise ValueError("Choose Instagram, YouTube or both")
+        captions = self.metadata if isinstance(self.metadata, tuple) else (self.metadata,)
+        if self.youtube and any(len(caption.reel_caption.encode("utf-8")) > 5000 for caption in captions):
+            raise ValueError("Shorten the caption to fit a YouTube description")
         if not self.rights_confirmed or not self.confirmed:
             raise ValueError("Confirm publishing rights and this batch")
         return self
@@ -125,10 +159,9 @@ class PublishingInstruction(Contract):
         unique((destination.account for destination in self.destinations), "publishing destinations")
         if self.instagram and (self.simulation or self.review_first or self.start_at is not None
                 or self.interval_minutes != self.instagram.consent.interval_minutes
-                or len(self.destinations) != 1 or not self.destinations[0].authorized
-                or self.destinations[0].account.platform != "instagram"
-                or self.destinations[0].account.account_id != self.instagram.consent.account.account_id):
-            raise ValueError("The Instagram instruction must match the approved account and interval")
+                or not all(destination.authorized for destination in self.destinations)
+                or tuple(destination.account for destination in self.destinations) != self.instagram.consent.accounts):
+            raise ValueError("The queue instruction must match the approved accounts and interval")
         return self
 
 

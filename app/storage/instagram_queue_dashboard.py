@@ -8,7 +8,7 @@ from pydantic import StrictBool
 from app.domain.base import Contract, Digest, utc_now
 from app.domain.drafts import AcceptedInstagramLink, InstagramQueueReceipt
 from app.domain.publishing import PublishingInstruction
-from app.domain.publishing_metadata import ApprovedReelCaption
+from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption
 from app.domain.records import Job
 from app.storage import tables as t
 from app.storage.publishing_dashboard import PublishingDashboard, _item, _rows, conflict
@@ -22,6 +22,7 @@ from app.storage.repository import StoreError
 class ReelStatus(Contract):
     id: Digest
     version: Digest
+    platform: Literal["youtube", "instagram"]
     clip_number: int
     state: str
     reason: str | None
@@ -32,7 +33,7 @@ class ReelStatus(Contract):
     in_flight: bool
     preparing: bool
     link: str | None
-    metadata: ApprovedReelCaption
+    metadata: ApprovedReelCaption | ApprovedMetadata
     editable: bool
 
 
@@ -102,7 +103,7 @@ class InstagramQueueDashboard:
 
     def _status(self, db, row, position):
         link = AcceptedInstagramLink.model_validate(row.request)
-        account = connected(db, row.owner_id, link.approval.consent.account)
+        account = all(connected(db, row.owner_id, account) for account in link.approval.consent.accounts)
         job, batches, pending = self._activity(db, row)
         control = instagram_control(db, row.sequence)
         reels = _reels(db, row, _binding(db, row), self.clock())
@@ -129,7 +130,8 @@ class InstagramQueueDashboard:
         items = []
         for _, item in reels:
             payload = {name: item[name] for name in ReelStatus.model_fields if name != "editable"}
-            items.append(ReelStatus(**payload, editable=control != "cancelled" and "edit" in item["actions"]))
+            items.append(ReelStatus(**payload, editable=control != "cancelled"
+                                    and item["platform"] == "instagram" and "edit" in item["actions"]))
         return InstagramQueueStatus(receipt=receipt(row), position=position, stage=stage,
             processing_state=("stopping" if job.cancel_requested_at and job.state == "running" else job.state) if job else row.state,
             processing_reason=reason, subtitles=link.draft.include_captions is not False, max_clips=link.draft.max_clips or 5,
@@ -158,7 +160,8 @@ class InstagramQueueDashboard:
                 if action in item["actions"] and not item["in_flight"]:
                     dispatch.change(item["id"], action, transaction=db, reschedule=False)
             if action == "resume" and binding:
-                move_pending_slots(db, binding.consent.account, now)
+                for account in binding.consent.accounts:
+                    move_pending_slots(db, account, now)
 
     def edit(self, owner, sequence, delivery_id, change):
         with self.intake.queue.transaction() as db:
@@ -169,7 +172,7 @@ class InstagramQueueDashboard:
                 raise StoreError("delivery_missing", "This delivery is unavailable.", 404)
             now = self.clock()
             item = _item(db, binding, record, now)
-            if (item["version"] != change.version or "edit" not in item["actions"] or
+            if (item["platform"] != "instagram" or item["version"] != change.version or "edit" not in item["actions"] or
                     instagram_control(db, sequence) == "cancelled"):
                 raise conflict()
             PublishingDashboard._edit(db, record, change, now)

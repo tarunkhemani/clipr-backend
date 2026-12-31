@@ -68,8 +68,7 @@ def _due(platform, now, prepare, instagram_owner, sending_enabled):
     if instagram_owner is None:
         eligible = sa.func.json_type(instagram, "$.instagram").is_distinct_from("object")
     else:
-        eligible = sa.and_(r.c.platform == "instagram",
-            sa.func.json_extract(instagram, "$.instagram.owner_id") == instagram_owner)
+        eligible = sa.func.json_extract(instagram, "$.instagram.owner_id") == instagram_owner
     # Only the oldest unresolved slot on each account may progress, even while
     # that slot is preparing, leased, paused, or waiting for a status check.
     enabled = sa.exists().where(control.c.id == 1, control.c.paused.is_(False)) if sending_enabled else sa.false()
@@ -284,7 +283,9 @@ class PublishingDispatch:
         if published:
             connection.execute(reservations.update().where(reservations.c.delivery_id == operation.delivery_id)
                 .values(published_us=time_us(reply.published_at)))
-        if published or decision.state == "failed" or (decision.state == "retrying" and not claim.preparing):
+        # A provider limit can outlast the private copy, so move the slot and extend that copy with it.
+        limited = decision.error == "quota_exhausted"
+        if published or decision.state == "failed" or (decision.state == "retrying" and (limited or not claim.preparing)):
             move_pending_slots(connection, operation.account, now, earliest=decision.next_attempt)
 
     def change(self, delivery_id, action, *, transaction=None, reschedule=True):

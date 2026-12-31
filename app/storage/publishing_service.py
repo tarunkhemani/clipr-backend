@@ -107,6 +107,14 @@ def authorization_error(connection, operation, *, instagram_owner=None):
     return None
 
 
+def clip_titles(connection, job_id):
+    queue = t.job_queue.c
+    results = connection.scalar(sa.select(queue.results).where(queue.job_id == job_id)) or {}
+    cards = results.get("render", {}).get("data", {}).get("clips")
+    return {card["asset_id"]: card.get("title") for card in (cards if isinstance(cards, list) else ())
+            if isinstance(card, dict) and isinstance(card.get("asset_id"), str)}
+
+
 def valid_clip_number(value):
     return type(value) is int and 0 < value <= 2_147_483_647
 
@@ -283,9 +291,11 @@ class PublishingQueue:
                 instruction = instruction.model_copy(update={"enabled": False})
             elif not instagram_source_approved(connection, batch["job_id"], binding):
                 instruction = instruction.model_copy(update={"source_eligible": False})
-            elif not connected(connection, binding.owner_id, binding.consent.account):
+            else:
+                # One disconnected account must not hold back the other platform.
                 instruction = instruction.model_copy(update={"destinations": tuple(
-                    destination.model_copy(update={"authorized": False}) for destination in instruction.destinations)})
+                    destination.model_copy(update={"authorized": connected(connection, binding.owner_id, destination.account)})
+                    for destination in instruction.destinations)})
         accounts = authorized_accounts(instruction)
         rows = connection.execute(sa.select(files).where(files.c.batch_id == batch_id).order_by(files.c.position)).all()
         protected_checksums = {row.sha256 for row in rows if row.protected_until_us and row.protected_until_us > now_us}
@@ -317,9 +327,11 @@ class PublishingQueue:
                 connection.execute(t.publishing_dispatch.insert(), [
                     dict(delivery_id=item.id, error_code="metadata_required") for item in planned])
             elif instruction.instagram or consent:
+                titles = clip_titles(connection, batch["job_id"]) if instruction.instagram else {}
                 connection.execute(t.publishing_metadata.insert(), [
                     dict(delivery_id=item.id, approved_us=instruction.instagram.approved_us if instruction.instagram else now_us,
-                         record=(instruction.instagram.consent.for_clip(item.clip.clip_number) if instruction.instagram
+                         record=(instruction.instagram.consent.record_for(item.account.platform, item.clip.clip_number,
+                                                                          titles.get(item.clip.asset_id, "")) if instruction.instagram
                                  else consent.for_platform(item.account.platform)).model_dump(mode="json"))
                     for item in planned])
             connection.execute(t.publishing_reservations.insert(), [dict(delivery_id=delivery.id, platform=delivery.account.platform,

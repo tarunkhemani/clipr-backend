@@ -20,6 +20,18 @@ def check_reel_hashtags(caption):
         raise ValueError("Choose up to five Reel hashtags")
 
 
+def short_title(*candidates):
+    """The first usable line, within YouTube's 100-character limit and allowed characters."""
+    for candidate in candidates:
+        text = "".join(" " if c in "<>" or unicodedata.category(c) in {"Cc", "Cs"} else c for c in str(candidate or ""))
+        text = " ".join(text.split())
+        while len(text) > 100 or len(text.encode("utf-16-le")) > 200:
+            text = text[:-1]
+        if text.strip():
+            return text.strip()
+    raise ValueError("A YouTube title is required")
+
+
 class ClipContext(Contract):
     title: str
     hook: str

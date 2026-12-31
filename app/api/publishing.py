@@ -220,9 +220,9 @@ def install_publishing(app, service, access, *, simulation=False, connections_on
         return account_service(request).start(session, platform, redirect_uri(platform))
 
     if connections_only:
-        @router.post("/instagram/authorization")
-        def instagram_authorization(request: Request):
-            return {"url": start_authorization(request, "instagram")}
+        @router.post("/{platform}/authorization")
+        def authorization(platform: str, request: Request):
+            return {"url": start_authorization(request, platform)}
 
     @router.post("/{platform}/connect")
     def connect(platform: str, request: Request):

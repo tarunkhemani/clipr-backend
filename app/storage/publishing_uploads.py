@@ -40,8 +40,8 @@ class PreparationJournal:
 
 
 class UploadJournal(PreparationJournal):
-    def __init__(self, repository, *, key, clock=utc_now):
-        super().__init__(repository, "youtube", clock)
+    def __init__(self, repository, *, key, clock=utc_now, instagram_owner=None):
+        super().__init__(repository, "youtube", clock, instagram_owner=instagram_owner)
         self.cipher = Fernet(key)
 
     def load(self, delivery_id):

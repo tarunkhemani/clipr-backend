@@ -11,8 +11,8 @@ from app.domain.publishing_delivery import ProviderId
 
 
 SCOPES = {
-    "youtube": ("https://www.googleapis.com/auth/youtube.upload",
-                "https://www.googleapis.com/auth/youtube.readonly"),
+    # Making a private upload public needs videos.update, which the upload-only scope refuses.
+    "youtube": ("https://www.googleapis.com/auth/youtube.force-ssl",),
     "instagram": ("instagram_business_basic", "instagram_business_content_publish"),
 }
 

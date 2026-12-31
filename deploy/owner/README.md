@@ -28,6 +28,21 @@ The callback registered with Meta is `https://freeclip.studio/api/v1/publishing/
 
 This configuration enables account connections while publishing stays disabled. If the token expires or Meta removes access, reconnect. `DELETE /api/v1/publishing/instagram/connection` removes the saved credential and returns `manual_revocation_required`. To revoke the remote grant, remove Freeclip under Meta Business settings → Integrations → Connected apps. To disable the connection routes after disconnecting, remove the five settings and recreate the API after checking for active work. [Meta token management](https://developers.facebook.com/documentation/facebook-login/facebook-login-for-business#supported-access-tokens)
 
+## YouTube Shorts connection
+
+The posting queue can send each clip to Instagram Reels, YouTube Shorts or both. It needs the Instagram settings above plus two more, in both `owner-session.env` for the API and `publisher.env` for the live publisher. Leave them out to keep YouTube off.
+
+| Setting | Value |
+| --- | --- |
+| `CLIPR_GOOGLE_CLIENT_ID` | Client ID of the Google web client for Freeclip Publishing |
+| `CLIPR_GOOGLE_CLIENT_SECRET` | Its secret, kept in `/freeclip/owner/youtube-client-secret` as a SecureString |
+
+Register `https://freeclip.studio/api/v1/publishing/youtube/callback` on the Google client. Under Google Auth Platform → Audience, set the publishing status to **In production**. While it is **Testing**, Google expires the connection after seven days. An app with one user can stay unverified, and Google shows a warning that the owner clicks through. [Token expiry](https://developers.google.com/identity/protocols/oauth2#expiration) · [Verification exceptions](https://support.google.com/cloud/answer/13464323)
+
+Open the [YouTube connection page](https://freeclip.studio/api/v1/publishing/youtube/setup) and choose the channel. Freeclip asks for `youtube.force-ssl` because making a private upload public needs `videos.update`.
+
+Each clip is uploaded as private up to 15 minutes before its slot and made public when the slot is due. Google's documentation says uploads from an unaudited project can be public within the default quota of 100 uploads a day. If YouTube keeps a video private anyway, the post stops at **Needs attention** and later Shorts wait. [Quota and audits](https://developers.google.com/youtube/v3/guides/quota_and_compliance_audits)
+
 ## Private Reel staging and dry run
 
 Apply [the publishing storage stack](publishing-s3.yml) in Mumbai with the existing EC2 instance role name. It adds a private bucket and two temporary-credential roles with separate object prefixes. The host role can assume them. Only the matching publisher container mounts each credential directory. Both roles can list the dedicated bucket so S3 returns 404 for a missing object. The bucket denies query-signed access to dry-run objects. [AWS process credentials](https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html)

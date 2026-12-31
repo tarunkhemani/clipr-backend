@@ -1,4 +1,4 @@
-"""Run the owner Instagram publisher or an isolated staging-only dry run."""
+"""Run the owner Instagram and YouTube publisher or an isolated staging-only dry run."""
 import argparse
 import os
 from pathlib import Path
@@ -11,6 +11,7 @@ from app.core.settings import get_settings, initialize_storage
 from app.publisher.instagram_login import instagram_from_environment
 from app.publisher.instagram_runtime import build_instagram_publisher
 from app.publisher.runtime import Publisher
+from app.publisher.youtube_data import google_from_environment
 from app.publisher.s3_media import S3PublishingStore
 from app.publisher.simulation import MARKER as SIMULATION_MARKER
 from app.storage.database import Database
@@ -57,9 +58,10 @@ def main():
             PublishingDispatch(repository).set_paused(options.pause)
             return
         if options.dry_run:
-            login = key = None
+            login = google = key = None
         else:
             login, key = instagram_from_environment()
+            google = google_from_environment()
             if login is None:
                 parser.error("Provision the Instagram Unified Login settings before starting the live publisher.")
         bucket = os.environ.get("CLIPR_PUBLISHING_S3_BUCKET", "")
@@ -75,12 +77,12 @@ def main():
             publisher = Publisher(repository, store, {}, max_bytes=DEFAULT_STAGING_BYTES)
         else:
             publisher = build_instagram_publisher(repository, store, login, owner="owner", key=key,
-                                                  sending_enabled=sending == "true")
+                                                  sending_enabled=sending == "true", google=google)
         stop = threading.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stop.set())
         HEARTBEAT.touch()
-        log_event("instagram_publisher_ready", worker_id=publisher.worker_id, sending=sending == "true",
+        log_event("instagram_publisher_ready", platforms=sorted(publisher.providers), worker_id=publisher.worker_id, sending=sending == "true",
                   dry_run=options.dry_run)
         try:
             publisher.run(stop, heartbeat=HEARTBEAT.touch)

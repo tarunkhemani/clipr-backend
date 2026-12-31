@@ -177,7 +177,7 @@ class PublishingIntake:
 
     @staticmethod
     def _check_account(connection, owner_id, request):
-        if not connected(connection, owner_id, request.consent.account):
+        if not all(connected(connection, owner_id, account) for account in request.consent.accounts):
             raise StoreError("account_changed", "The connected account changed. Refresh and confirm again.", 409)
 
     def _enqueue(self, owner_id, project_id, request):

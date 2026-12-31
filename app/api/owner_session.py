@@ -76,8 +76,13 @@ class OwnerSessions:
             raise denied()
         return setup_page()
 
+    def youtube_setup(self, request: Request):
+        if not self._behind_gateway(request):
+            raise denied()
+        return setup_page("youtube")
 
-def install_owner_sessions(app, *, clock=time, instagram_enabled=False):
+
+def install_owner_sessions(app, *, clock=time, instagram_enabled=False, youtube_enabled=False):
     gateway_token = os.environ.get("CLIPR_OWNER_GATEWAY_TOKEN", "")
     session_key = os.environ.get("CLIPR_OWNER_SESSION_KEY", "")
     origin = os.environ.get("CLIPR_OWNER_ORIGIN", "")
@@ -89,4 +94,6 @@ def install_owner_sessions(app, *, clock=time, instagram_enabled=False):
     if instagram_enabled:
         app.add_api_route(PREFIX + "/instagram/setup", sessions.instagram_setup, methods=["GET"],
                           include_in_schema=False)
+    if youtube_enabled:
+        app.add_api_route(PREFIX + "/youtube/setup", sessions.youtube_setup, methods=["GET"], include_in_schema=False)
     return sessions.access

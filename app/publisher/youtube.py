@@ -1,4 +1,4 @@
-"""YouTube private preparation and due-time visibility using an injected offline service."""
+"""YouTube private preparation and due-time visibility using an injected service."""
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -39,7 +39,7 @@ class VideoStatus:
 
 
 class YouTubeService(Protocol):
-    """Test transport only. No HTTP client, redirects or live credentials."""
+    """Implemented by youtube_data for the owner and by offline tests."""
     def initiate(self, token, metadata: dict, size: int) -> str: ...
     def put(self, token, session: str, content_range: str, payload: bytes) -> UploadResponse: ...
     def status(self, token, video_id: str) -> VideoStatus: ...
@@ -73,9 +73,10 @@ def retry_quota(error):
 
 class YouTubeAdapter:
     """Install behind ConnectedProvider. Only preparation may transfer media."""
-    def __init__(self, repository, store, service: YouTubeService, *, key, clock=utc_now):
+    def __init__(self, repository, store, service: YouTubeService, *, key, clock=utc_now,
+                 instagram_owner=None):
         self.metadata = PublishingMetadata(repository, clock=clock)
-        self.journal = UploadJournal(repository, key=key, clock=clock)
+        self.journal = UploadJournal(repository, key=key, clock=clock, instagram_owner=instagram_owner)
         self.assets, self.store, self.service, self.clock = repository.store, store, service, clock
 
     def prepare(self, operation, object_id, *, access_token):
