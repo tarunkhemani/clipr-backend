@@ -79,6 +79,8 @@ class Settings:
     retention_interval_seconds: int = 60
     retention_batch_size: int = 50
     failure_details_days: int = 14
+    # Where results expire, how long the video of a job stays that stopped at a used-up limit or a lost login.
+    stopped_job_keep_hours: int = 6
     # Parts of one video that are transcribed at the same time.
     transcription_requests: int = 2
     # Fetch the sound of a link first, and transcribe it while the picture is still on its way.
@@ -320,6 +322,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         retention_interval_seconds=positive("CLIPR_RETENTION_INTERVAL_SECONDS", 60),
         retention_batch_size=bounded("CLIPR_RETENTION_BATCH_SIZE", 50, 1, 500),
         failure_details_days=bounded("CLIPR_FAILURE_DETAILS_DAYS", Settings.failure_details_days, 0, 90),
+        stopped_job_keep_hours=bounded("CLIPR_STOPPED_JOB_KEEP_HOURS", Settings.stopped_job_keep_hours, 0, 48),
         chatgpt_wait_hours=bounded("CLIPR_CHATGPT_WAIT_HOURS", Settings.chatgpt_wait_hours, 0, 168),
         check_chatgpt_login=boolean("CLIPR_CHECK_CHATGPT_LOGIN", Settings.check_chatgpt_login),
         clip_compare_all=boolean("CLIPR_CLIP_COMPARE_ALL", Settings.clip_compare_all),

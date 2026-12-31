@@ -30,6 +30,7 @@ from app.worker.contracts import Claim, StageOutput, WorkPlan, WORKFLOW_VERSION
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 SLOT = "local-processing"
 CHECKPOINT_VERSION = "validated-stage-v1"
+OUTPUT_WINDOW_SECONDS = 20 * 60
 OUTPUT_WORKFLOWS = {"clip_extraction", "preview", "export"}
 SELECTION_PARTS = "_selection_parts"
 USAGE_LIMIT = "provider_usage_limit"
@@ -129,6 +130,12 @@ class JobQueue:
         if job.kind in OUTPUT_WORKFLOWS and job.state in {"completed", "partial", "failed"}:
             windows = t.clip_output_windows
             completed = time_us(job.updated_at)
+            if (job.state == "failed" and self.settings.stopped_job_keep_hours
+                    and {error.code for error in job.errors} & OWNER_PAUSES):
+                # Only the owner can end this. Keep the download, so that Retry is still possible afterwards.
+                connection.execute(windows.update().where(
+                    windows.c.job_id == job.id, windows.c.completed_us.is_(None), windows.c.policy_version == 2
+                ).values(window_seconds=self.settings.stopped_job_keep_hours * 3600))
             connection.execute(windows.update().where(
                 windows.c.job_id == job.id, windows.c.completed_us.is_(None),
                 sa.or_(published, windows.c.policy_version == 2)
@@ -239,7 +246,7 @@ class JobQueue:
                 expire_source = (self.settings.expire_youtube_sources and request.kind == "clip_extraction"
                                  and bool(plan.parameters.get("url")))
                 connection.execute(t.clip_output_windows.insert().values(
-                    job_id=job.id, policy_version=2 if expire_source else 1, mode=mode, window_seconds=1200))
+                    job_id=job.id, policy_version=2 if expire_source else 1, mode=mode, window_seconds=OUTPUT_WINDOW_SECONDS))
             connection.execute(t.job_queue.insert().values(job_id=job.id, workflow=plan.workflow,
                 payload=plan.model_dump(mode="json"), results={}, state="queued", enqueued_us=time_us(now)))
             self._event(connection, job.id, "queued", "Processing queued.")
@@ -929,6 +936,9 @@ class JobQueue:
                     dependent.state, dependent.progress = "pending", 0
             if job.state == "failed":
                 job.artifact_ids = []
+                # Nothing was delivered yet, so the time to download starts again with the results of this retry.
+                connection.execute(t.clip_output_windows.update().where(t.clip_output_windows.c.job_id == job.id).values(
+                    completed_us=None, expires_us=None, window_seconds=OUTPUT_WINDOW_SECONDS))
             job.state, job.errors, job.updated_at = "queued", [], now
             job.retry_policy = policy
             self._save(connection, job)

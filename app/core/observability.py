@@ -19,6 +19,7 @@ HASH_FIELDS = {"input_hash", "checkpoint_hash"}
 NUMBER_FIELDS = {"revision", "cache_id", "queue_age_us", "stage_duration_us", "retry_count", "retry_delay_us",
                  "estimated_input_units", "reported_input_units", "reported_output_units", "reported_cost_microunits",
                  "estimated_cost_microunits", "generated_bytes", "provider_calls", "duration_us", "status"}
+NUMBER_FIELDS.update({"cached_input_units", "reasoning_output_units"})
 NUMBER_FIELDS.update({"item_count", "sample_count", "detection_count", "pause_count", "keyframe_count"})
 LABEL_FIELDS = {"stage", "namespace", "code", "cause", "outcome", "provider", "model", "resource", "currency",
                 "estimated_input_unit", "reported_unit", "price_state", "operation"}

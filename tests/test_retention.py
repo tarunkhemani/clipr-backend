@@ -166,6 +166,49 @@ def test_url_retention_owns_only_new_provider_downloads(repo, clock, kind):
     assert not path.exists() and repo.get_asset(aid).availability == "expired"
 
 
+@pytest.mark.parametrize("code, minutes", [("provider_usage_limit", 360), ("provider_authentication", 360),
+                                           ("invalid_model_output", 20)])
+def test_a_download_waits_for_the_owner_and_a_retry_gets_its_full_time(repo, clock, code, minutes):
+    settings = replace(get_settings(), clip_output_retention_mode="enforce", expire_youtube_sources=True, chatgpt_wait_hours=0)
+    queue, service = JobQueue(repo, settings=settings, clock=clock), RetentionService(repo, settings, clock)
+    url = "https://www.youtube.com/watch?v=AbCdEfGhI_1"
+    project = repo.create_project(ProjectCreate(name="Limit"))
+    job = queue.submit(JobRequest(project_id=project.id, revision=1, kind="clip_extraction", idempotency_key="limit"),
+                       WorkPlan(workflow="clip_extraction", stages=["import", "render"], parameters={"url": url}))
+    claim = queue.claim(new_id())
+    aid = new_id()
+    path = repo.store.root / "uploads" / f"{aid}.mp4"
+    path.write_bytes(b"saved source")
+    repo.register_asset(Asset(id=aid, sha256=sha256_file(path), size_bytes=path.stat().st_size, media_type="video/mp4",
+        metadata=MediaMetadata(kind="video", duration_us=1000000, width=32, height=24),
+        provenance=Provenance(origin="provider", provider="youtube", source_identity=url), created_at=clock(),
+        validated_at=clock(), validator_version=VALIDATOR_VERSION), path)
+    queue.complete(claim, StageOutput(artifact_ids=[aid], data={"source_asset_id": aid}))
+    claim = queue.claim(new_id())
+    assert queue.fail(claim, MediaError(code, "Stopped", retryable=True)).state in {"failed", "queued"}
+    while repo.get_job(job.id).state != "failed":
+        clock.advance(120)
+        claim = queue.claim(new_id())
+        queue.fail(claim, MediaError(code, "Stopped", retryable=True))
+    window = output_window(repo, job.id)
+    assert window["expires_us"] - window["completed_us"] == minutes * 60 * 1_000_000
+    clock.advance(minutes * 60 - 1)
+    service.sweep()
+    assert path.exists()
+    queue.retry(job.id, JobRetryRequest(expected_attempt_id=claim.attempt_id))
+    assert output_window(repo, job.id)["expires_us"] is None
+    clock.advance(60)
+    output, clip = video_output(repo, clock)
+    queue.complete(queue.claim(new_id()), StageOutput(artifact_ids=[output.id]))
+    clock.advance(1199)
+    service.sweep()
+    assert clip.exists() and path.exists()
+    clock.advance(1)
+    service.sweep()
+    service.sweep()
+    assert not clip.exists() and not path.exists()
+
+
 def test_expired_partial_checkpoint_requires_new_submission(repo, clock):
     queue = JobQueue(repo, settings=replace(get_settings(), clip_output_retention_mode="enforce"), clock=clock)
     project = repo.create_project(ProjectCreate(name="Partial"))

@@ -172,8 +172,10 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                           clip_prompt=passage_prompt if passage_shortlist else PROMPT_VERSION)
             if passage_shortlist and phrase_review:
                 result["clip_phrase_review"] = COVERED_PHRASES_VERSION
-        default_shot_analysis = ((source_scan and independent_review and audience_ranking)
-                                 or (not source_scan and shot_composition and transcript_framing))
+        # New style jobs find the shots of each clip by themselves. The analysis of the whole video is much
+        # slower and would fail on long ones, so only CLIPR_SHOT_FRAMING_ENABLED still asks for it.
+        default_shot_analysis = ((source_scan and not style_clips and independent_review and audience_ranking)
+                                 or ((style_clips or not source_scan) and shot_composition and transcript_framing))
         capture_shots = default_shot_analysis
         # A captured style plan restores its shot decision independently of selector flags.
         if shot_analysis is not None:

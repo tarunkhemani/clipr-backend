@@ -7,6 +7,7 @@ import re
 import shutil
 import tempfile
 
+from app.core.observability import log_event
 from app.media.errors import MediaError
 from app.media.process import run_supervised
 from app.providers.retry import ProviderError
@@ -140,6 +141,11 @@ def codex_completion(settings, contents, *, max_tokens, json_output, timeout, re
         raise ProviderError("provider_request_failed", "Codex returned an incomplete response.", stage="model")
     if receipt and isinstance(usage, dict):
         receipt.report(input_units=token_count(usage, "input_tokens"), output_units=token_count(usage, "output_tokens"), unit="tokens")
+        # Only in the log: earlier versions of Clipr could not open a job whose usage records hold more fields.
+        log_event("model_tokens", model=model, reported_input_units=token_count(usage, "input_tokens"),
+                  cached_input_units=token_count(usage, "cached_input_tokens"),
+                  reported_output_units=token_count(usage, "output_tokens"),
+                  reasoning_output_units=token_count(usage, "reasoning_output_tokens"))
     if web_search and not searched:
         # The model can answer from memory and still claim that it searched.
         raise ProviderError("provider_web_search_unused", "The model answered without searching the web.", stage="model")
