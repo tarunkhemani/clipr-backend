@@ -528,13 +528,15 @@ class Repository:
             project = self._project(connection, project_id)
             if project.current_revision != expected_revision:
                 raise StoreError("revision_conflict", "Newer edits exist. Reload the current revision before saving.", 409, current_revision=project.current_revision)
+            same_media = snapshot is None and not add_asset
             if snapshot is None:
                 snapshot = self._revision(connection, project_id).snapshot
             if restore_from_revision is not None and snapshot != self._revision(connection, project_id, restore_from_revision).snapshot:
                 raise StoreError("restore_snapshot_mismatch", "The snapshot does not match the revision being restored.", 409)
             if add_asset and add_asset not in snapshot.asset_ids:
                 snapshot = snapshot.model_copy(update={"asset_ids": [*snapshot.asset_ids, add_asset]})
-            snapshot = self._validate_snapshot(connection, snapshot)
+            if not same_media:  # A file that is gone meanwhile must not stop a new name or the archive.
+                snapshot = self._validate_snapshot(connection, snapshot)
             updated = project.model_copy(update={"current_revision": expected_revision + 1, "updated_at": utc_now(),
                 **({"name": name} if name is not None else {}), **({"archived": archived} if archived is not None else {})})
             claimed = connection.execute(t.projects.update().where(t.projects.c.id == project_id, t.projects.c.current_revision == expected_revision).values(

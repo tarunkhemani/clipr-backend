@@ -41,6 +41,7 @@ from app.storage.clip_review_service import ClipReviewService
 from app.storage.clip_output_service import ClipOutputService
 from app.storage.preview_service import PreviewService
 from app.storage.job_service import JobService
+from app.storage.project_summaries import ProjectSummary, project_summaries
 from app.worker.queue import JobQueue
 from app.storage.resource_service import ResourceService
 from app.storage.retention_service import RetentionService
@@ -166,6 +167,18 @@ def create_project(body: ProjectCreate, repo: Repo, request: Request):
 @router.get("/projects", response_model=list[Project], tags=["projects"])
 def list_projects(repo: Repo, include_archived: bool = False, limit: Limit = 100, offset: Offset = 0):
     return repo.list_projects(include_archived=include_archived, limit=limit, offset=offset)
+
+
+@router.get("/project-summaries", response_model=list[ProjectSummary], tags=["projects"],
+            description="Projects for the list: shown under the title of their video when nobody named them, with the state of the newest job.")
+def list_project_summaries(repo: Repo, archived: bool = False, limit: Limit = 100, offset: Offset = 0):
+    return project_summaries(repo, archived=archived, limit=limit, offset=offset)
+
+
+@router.get("/project-summaries/{project_id}", response_model=ProjectSummary, tags=["projects"])
+def get_project_summary(project_id: Id, repo: Repo):
+    repo.get_project(project_id)
+    return project_summaries(repo, project_id=project_id)[0]
 
 
 @router.get("/projects/{project_id}", response_model=Project, tags=["projects"])
