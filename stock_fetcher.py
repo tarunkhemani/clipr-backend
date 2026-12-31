@@ -1,13 +1,14 @@
-import os
+import re
 import requests
-import subprocess
-import random
 import time
 from app.core.settings import get_settings
 from app.providers.usage import request_with_retry
 from app.providers.retry import ProviderError
 from app.providers.http import response_file, response_json, transport_timeout
 from app.storage.repository import StoreError
+
+COMMON_WORDS = {"the", "and", "with", "for", "from", "that", "this", "into", "over", "his", "her", "its", "their",
+                "video", "footage", "shot", "scene", "close", "view", "background"}
 
 
 def search_pexels(query: str, per_page: int = 5) -> list:
@@ -44,6 +45,7 @@ def search_pexels(query: str, per_page: int = 5) -> list:
                         "duration": v.get("duration", 10),
                         "source":   "pexels",
                         "query":    query,
+                        "about":    page_words(v.get("url")),
                     })
                     break
 
@@ -93,6 +95,7 @@ def search_pixabay(query: str, per_page: int = 5) -> list:
                         "duration": h.get("duration", 10),
                         "source":   "pixabay",
                         "query":    query,
+                        "about":    h.get("tags") or "",
                     })
                     break
 
@@ -105,24 +108,31 @@ def search_pixabay(query: str, per_page: int = 5) -> list:
         return []
 
 
-def score_result(result: dict, query: str, visual_description: str) -> float:
-    """
-    Scores a video result for relevance.
-    Simple but effective: checks keyword overlap.
-    """
-    score = 0.0
-    query_words = set(query.lower().split())
-    desc_words  = set(visual_description.lower().split())
-    source_url  = result.get("url", "").lower()
+def page_words(url):
+    """Pexels describes a video only in its address: /video/a-red-fox-in-snow-12345/"""
+    match = re.search(r"/video/([^/?]+)", url or "")
+    return re.sub(r"-?\d+$", "", match[1]).replace("-", " ") if match else ""
 
-    # Longer videos score higher (more flexibility for trimming)
-    duration = result.get("duration", 0)
-    if duration >= 10:
-        score += 2.0
-    elif duration >= 5:
-        score += 1.0
 
-    return score
+def subject_words(text):
+    """The words of a text that name something, with a plain plural counted as the singular."""
+    words = re.findall(r"[^\W_]+", text.lower())
+    return {word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+            for word in words if len(word) > 2 and word not in COMMON_WORDS}
+
+
+def score_result(result: dict, scene: dict) -> float:
+    """How well a video fits a scene. The subject decides, and its length only between equal ones."""
+    queries = scene.get("search_queries") or [result["query"]]
+    about = subject_words(result.get("about", ""))
+
+    def share(wanted):
+        return len(wanted & about) / len(wanted) if wanted else 0.0
+    # Searches are written from exact to broad, so an earlier one says more about an undescribed video.
+    exactness = 1 - queries.index(result["query"]) / len(queries) if result["query"] in queries else 0
+    long_enough = result.get("duration", 0) >= scene.get("duration", 5)
+    return (3 * share(subject_words(queries[0])) + 2 * share(subject_words(scene.get("visual_description", "")))
+            + exactness + .25 * long_enough)
 
 
 def download_video(url: str, output_path: str) -> bool:
@@ -155,7 +165,6 @@ def fetch_best_video_for_scene(
     Returns True if successful.
     """
     queries   = scene.get("search_queries", ["nature"])
-    visual    = scene.get("visual_description", "")
     all_results = []
 
     # Search all queries across both sources
@@ -171,7 +180,7 @@ def fetch_best_video_for_scene(
 
     # Score and sort results
     for r in all_results:
-        r["score"] = score_result(r, queries[0], visual)
+        r["score"] = score_result(r, scene)
 
     all_results.sort(key=lambda x: x["score"], reverse=True)
 
