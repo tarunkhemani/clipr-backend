@@ -1,0 +1,95 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Freeclip backups outside the server, and an email when a check fails or stops
+Parameters:
+  HostRole:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9_+=,.@-]+'
+    Description: Existing Freeclip EC2 instance role name
+  Email:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '[^@\s]+@[^@\s]+\.[^@\s]+'
+    Description: Where alerts go. AWS sends a confirmation link there first.
+Resources:
+  Backups:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      # The server may add files. With versions, it cannot replace an earlier backup for good.
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: ThirtyDays
+            Status: Enabled
+            Prefix: nightly/
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration: {NoncurrentDays: 7}
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+      Tags: [{Key: Project, Value: freeclip}]
+  BackupsPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Backups
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt Backups.Arn, !Sub '${Backups.Arn}/*']
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+  Alerts:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Clipr
+      Subscription: [{Protocol: email, Endpoint: !Ref Email}]
+  ChecksStopped:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Clipr has sent no check for 15 minutes. The server or its checks have stopped.
+      Namespace: Freeclip
+      MetricName: Checks
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Alerts]
+      OKActions: [!Ref Alerts]
+  HostPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: FreeclipSafety
+      Roles: [!Ref HostRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub '${Backups.Arn}/nightly/*'
+          - Effect: Allow
+            Action: sns:Publish
+            Resource: !Ref Alerts
+          - Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: '*'
+            Condition:
+              StringEquals: {'cloudwatch:namespace': Freeclip}
+Outputs:
+  Bucket:
+    Value: !Ref Backups
+  Topic:
+    Value: !Ref Alerts

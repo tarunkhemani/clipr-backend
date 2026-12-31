@@ -49,9 +49,9 @@ Resources:
     Type: AWS::EC2::LaunchTemplate
     Properties:
       LaunchTemplateData:
-        InstanceType: t3.small
+        # The size used since 22 December 2026: two processors and 8 GB of memory.
+        InstanceType: m7i-flex.large
         ImageId: !Ref UbuntuImage
-        CreditSpecification: {CpuCredits: standard}
         MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1}
         IamInstanceProfile: {Name: !Ref HostProfile}
         BlockDeviceMappings:
@@ -73,12 +73,16 @@ Resources:
             echo '/freeclip.swap none swap sw 0 0' >> /etc/fstab
             umask 022
             apt-get -o Acquire::Retries=4 update
-            apt-get -o Acquire::Retries=4 install -y --no-install-recommends docker.io git ca-certificates apache2-utils python3-boto3
+            apt-get -o Acquire::Retries=4 install -y --no-install-recommends docker.io docker-compose-v2 git ca-certificates apache2-utils python3-boto3 fail2ban openssl curl
             systemctl enable --now docker
             install -d -m 0755 /opt/freeclip
             touch /opt/freeclip/host-ready
+  # A change to the launch template makes CloudFormation replace the server, and the new one starts with an
+  # empty disk. Look for "Replacement" in the change set before updating this stack. See README.md.
   Host:
     Type: AWS::EC2::Instance
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       SubnetId: !Ref Subnet
       SecurityGroupIds: [!Ref Ingress]
