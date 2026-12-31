@@ -7,7 +7,7 @@ from app.domain.clip_evidence import ADAPTER_VERSIONS, EvidenceFixture, Evidence
 from app.domain.hashing import digest
 from app.domain.strict_json import strict_json
 from app.domain.timeline import Interval
-from app.domain.youtube import youtube_video_id
+from app.domain.youtube import linked_part, youtube_video_id
 from app.media.errors import JobCancelled, MediaError
 from app.media.process import run_supervised
 from app.providers.model_output import ModelOutputRuleError
@@ -69,12 +69,18 @@ def collect_adapter(context, source, adapter, *, prefer_humor=False, supplied=Fa
     binding = source_binding(source, adapter)
     if binding is None:
         return {"status": "unsupported_source"}
+    part = None
+    if adapter in {"youtube_comments", "youtube_replay"} and linked_part(source.provenance.source_identity):
+        part = context.repository.source_part(source.id)
+        if part is None:  # Its real start is not known, so times of the whole video cannot be placed.
+            return {"status": "unavailable"}
     command = [sys.executable, "-B", "-m", "tools.read_clip_evidence",
                str(context.repository.store.root), adapter, source.id]
-    if adapter == "youtube_comments" and prefer_humor:
-        command.append("funny")
-    if adapter == "youtube_replay" and supplied:
-        command.append("supplied")
+    mode = "funny" if adapter == "youtube_comments" and prefer_humor else "supplied" if adapter == "youtube_replay" and supplied else ""
+    if mode or part:
+        command.append(mode)
+    if part:
+        command.extend((str(part["start_us"]), str(part["video_duration_us"])))
     try:
         result = run_supervised(command, cwd=BACKEND_ROOT,
             timeout=FIXTURE_TIMEOUT_SECONDS, capture_limit=MAX_FIXTURE_BYTES + 1, monitor=context.check, check=False)

@@ -771,6 +771,8 @@ def _execute(context):
                 else:
                     source = assets.import_youtube(parameters["url"])
         data = {"source_asset_id": source.id}
+        if part := assets.video_part or context.repository.source_part(source.id):
+            data["part"] = part
         if "clip_background" in plan.versions:
             # A reused source keeps the details saved when it was downloaded.
             video = assets.video_details or context.repository.video_background(source.id)

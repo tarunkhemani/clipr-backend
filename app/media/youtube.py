@@ -13,7 +13,7 @@ import time
 from app.core.settings import BACKEND_ROOT, get_settings
 from app.domain.base import new_id
 from app.domain.replay import ReplaySeries
-from app.domain.youtube import youtube_video_id
+from app.domain.youtube import linked_part, part_link, youtube_video_id
 from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
@@ -99,6 +99,25 @@ def canonical_youtube_url(value):
     except (AttributeError, TypeError, ValueError) as error:
         raise StoreError("invalid_youtube_url", "Use a YouTube link to one video. Playlist-only and channel links are unsupported.", 400) from error
     return f"https://www.youtube.com/watch?v={identifier}"
+
+
+def canonical_source_link(value):
+    """The canonical link of what a job uses: the video, or `...#t=start-end` for only a part of it."""
+    url, part = canonical_youtube_url(value), linked_part(value)
+    if part and part[0] >= part[1]:
+        raise StoreError("import_part_invalid", "The end of the chosen part must come after its start.", 422, stage="import")
+    return part_link(url, part)
+
+
+def clip_link(parameters):
+    """The canonical link for clip settings that can name a part beside their link."""
+    url = parameters.get("url", "")
+    start, end = parameters.get("part_start_seconds"), parameters.get("part_end_seconds")
+    if start is None and end is None:
+        return canonical_source_link(url)
+    if end is None:
+        raise StoreError("import_part_invalid", "Choose where the part of the video ends.", 422, stage="import")
+    return canonical_source_link(part_link(canonical_youtube_url(url), (start or 0, end)))
 
 
 def validate_youtube_metadata(info, url, limits):
@@ -349,7 +368,8 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1, 
                 replay = ReplaySeries.model_validate(info["synthetic_replay"])
             except ValueError:
                 replay = None
-            if replay and replay.video_id == info["id"] and replay.duration_us == round(info["duration"] * 1_000_000):
+            length = metadata["part"]["video_duration"] if part else info["duration"]
+            if replay and replay.video_id == info["id"] and replay.duration_us == round(length * 1_000_000):
                 metadata["synthetic_replay"] = replay
         limits.remaining(started)
         return path, metadata, url

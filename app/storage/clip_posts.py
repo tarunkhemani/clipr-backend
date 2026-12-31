@@ -11,7 +11,7 @@ from app.domain.hashing import digest
 from app.domain.publishing import (InstagramBinding, InstagramConsent, OriginalIdentity, PublishingAccount,
                                    PublishingDestination, PublishingInstruction)
 from app.domain.records import Asset, Job, JobRequest
-from app.domain.youtube import youtube_video_id
+from app.domain.youtube import linked_part, youtube_video_id
 from app.storage import tables as t
 from app.storage.publishing_intake import PublishingIntake, receipt
 from app.storage.publishing_service import save_intent
@@ -66,8 +66,20 @@ def post_for(db, sequence):
     return db.execute(sa.select(posts).where(posts.c.sequence == sequence)).one_or_none()
 
 
+def _part_start(db, job_id):
+    """Where the source of a job begins in its video, so that clips from different parts of one video can be compared."""
+    q = t.job_queue.c
+    row = db.execute(sa.select(q.results["import"]["data"]["part"]["start_us"].as_integer().label("start_us"),
+        q.payload["parameters"]["url"].as_string().label("url")).where(q.job_id == job_id)).one_or_none()
+    if row is None or row.start_us is not None:
+        return row.start_us if row else 0
+    part = linked_part(row.url)  # An uploaded part has only the times that were chosen.
+    return part[0] * 1_000_000 if part else 0
+
+
 def _spans(db, job_id):
-    """Which part of the source each clip of a job shows."""
+    """Which part of the video each clip of a job shows."""
+    begins = _part_start(db, job_id)
     q = t.job_queue.c
     row = db.execute(sa.select(q.results["render"]["data"]["clips"], q.results["selection"]["data"]["candidates"])
                      .where(q.job_id == job_id)).one_or_none()
@@ -76,7 +88,7 @@ def _spans(db, job_id):
         for record in records if isinstance(records, list) else ():
             span = (record.get("recommendation") or {}).get("source") or record
             if type(span.get("start_us")) is int and type(span.get("end_us")) is int:
-                found[record.get("clip_number")] = (span["start_us"], span["end_us"])
+                found[record.get("clip_number")] = (begins + span["start_us"], begins + span["end_us"])
     return found
 
 
@@ -212,7 +224,8 @@ class ClipPosts:
             if clip and (clip.job_id, clip.output_asset_id) == (job.id, output.output_asset_id):
                 sources = [item.source for item in sequence.items if item.source and item.asset_id == clip.source_asset_id]
                 if sources:  # An edit can start earlier or end later.
-                    span = min(source.start_us for source in sources), max(source.end_us for source in sources)
+                    begins = _part_start(db, job.id)
+                    span = begins + min(source.start_us for source in sources), begins + max(source.end_us for source in sources)
         return card, span, *_source(db, job.id)
 
     def _next_slot(self, db, owner):

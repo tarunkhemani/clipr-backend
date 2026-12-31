@@ -14,8 +14,10 @@ from app.domain.preview import PreviewRequest
 from app.domain.publishing import InstagramBinding, PublishingDestination, PublishingInstruction, SimulationBinding
 from app.domain.records import JobRequest, ProjectCreate
 from app.domain.timeline import EditSnapshot, ProjectSettings, ScriptWord
+from app.domain.youtube import linked_part
 from app.media.versions import CAPTION_LOOK_VERSION
-from app.media.youtube import canonical_youtube_url
+from app.media.video_parts import clock
+from app.media.youtube import clip_link
 from app.storage.asset_service import AssetService, sha256_file
 from app.storage.preview_service import PreviewService
 from app.storage.publishing_originals import conflict, declared_original, original_for, original_identity, verify_original, video_key
@@ -181,7 +183,7 @@ class JobService:
                         or request.replacement_asset_id or ((new_style or transcribe_again) and draft.file_mode != "automatic")):
                     raise StoreError("clip_source_job_mismatch", "Select the same uploaded video to retry this job.", 409)
                 automatic_file = True
-            elif draft.source_asset_id or prior_plan.parameters.get("url") != canonical_youtube_url(parameters["url"]):
+            elif draft.source_asset_id or prior_plan.parameters.get("url") != clip_link(parameters):
                 raise StoreError("clip_source_job_mismatch", "Use a finished clip job for the same saved video.", 409)
             results = self.queue.results(prior_job.id)
             states = {stage.name: stage.state for stage in prior_job.stages}
@@ -278,7 +280,7 @@ class JobService:
             if preferences.include_captions and source.metadata.has_audio:
                 stages.insert(0, "transcription")
         elif workflow == "clip_extraction":
-            url = parameters.pop("url", "")
+            chosen = {name: parameters.pop(name, None) for name in ("url", "part_start_seconds", "part_end_seconds")}
             source = retained_source
             if automatic_file:
                 if not file_id:
@@ -289,7 +291,10 @@ class JobService:
                 # Text left in the URL field is not evidence of this file's origin.
                 source_input = {"file_mode": "automatic", "source_asset_id": file_id}
             else:
-                source_input = {"url": canonical_youtube_url(url)}
+                source_input = {"url": clip_link({**chosen, "url": chosen["url"] or ""})}
+                longest = self.settings.import_max_duration_seconds
+                if (part := linked_part(source_input["url"])) and longest and part[1] - part[0] > longest:
+                    raise StoreError("import_too_long", f"Choose a part of at most {clock(longest)}. This one is {clock(part[1] - part[0])} long.", 413)
             try:
                 clip_inputs = parameters
                 if style_render_retry:

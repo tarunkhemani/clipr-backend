@@ -46,6 +46,10 @@ class ClipPreferences(Contract):
 class ClipDraft(ClipPreferences):
     kind: Literal["clips"] = "clips"
     url: str = Field(default="", max_length=2048)
+    part_start_seconds: int | None = Field(default=None, strict=True, ge=0, le=99_999_999, exclude_if=unset,
+        description="Where the part of the linked video begins. Without it a part begins with the video.")
+    part_end_seconds: int | None = Field(default=None, strict=True, ge=0, le=99_999_999, exclude_if=unset,
+        description="Where the part of the linked video ends. Without a start and an end the whole video is used.")
     source_asset_id: Id | None = Field(default=None, exclude_if=unset)
     file_mode: Literal["automatic"] | None = Field(default=None, exclude_if=unset,
         description="Remember the automatic clipping choice when reopening this file draft.")

@@ -100,12 +100,12 @@ def video_output(repo, clock, *, retain=False):
     return asset, path
 
 
-@pytest.mark.parametrize("kind", ["download", "upload", "legacy", "shared", "no_candidates", "failed"])
+@pytest.mark.parametrize("kind", ["download", "part", "upload", "legacy", "shared", "no_candidates", "failed"])
 def test_url_retention_owns_only_new_provider_downloads(repo, clock, kind):
     settings = replace(get_settings(), clip_output_retention_mode="enforce", expire_youtube_sources=True)
     queue = JobQueue(repo, settings=settings, clock=clock)
     service = RetentionService(repo, settings, clock)
-    url = "https://www.youtube.com/watch?v=AbCdEfGhI_1"
+    url = "https://www.youtube.com/watch?v=AbCdEfGhI_1" + ("#t=7200-14400" if kind == "part" else "")
 
     def submit(key, **parameters):
         project = repo.create_project(ProjectCreate(name=key))

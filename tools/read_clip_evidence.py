@@ -8,7 +8,9 @@ from app.media.assets import AssetStore, safe_id
 from app.media.errors import MediaError
 
 
-def main(root, adapter, asset_id, mode=None):
+def main(root, adapter, asset_id, mode=None, *part):
+    """`part`: where a source that is only a part begins in its video, and how long that video is, in microseconds."""
+    part = tuple(int(value) for value in part)
     if adapter not in ADAPTER_VERSIONS:
         return 3
     try:
@@ -34,13 +36,13 @@ def main(root, adapter, asset_id, mode=None):
             from app.media.comment_evidence import CommentFixture
 
             fixture = CommentFixture.model_validate(strict_json(raw))
-            raw = fixture.evidence(prefer_humor=mode == "funny").model_dump_json()
+            raw = fixture.evidence(prefer_humor=mode == "funny", start_us=part[0] if part else 0).model_dump_json()
         elif adapter == "youtube_replay" and mode == "supplied":
             from app.domain.replay import SuppliedReplayGraph
 
             record = strict_json(raw)
             if isinstance(record, dict) and record.get("adapter_version") == YOUTUBE_REPLAY_SAMPLE_VERSION:
-                raw = SuppliedReplayGraph.model_validate(record).evidence().model_dump_json()
+                raw = SuppliedReplayGraph.model_validate(record).evidence(part=part or None).model_dump_json()
         sys.stdout.buffer.write(raw.encode("utf-8"))
     except FileNotFoundError:
         return 2

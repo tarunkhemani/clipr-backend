@@ -5,6 +5,7 @@ import sqlalchemy as sa
 
 from app.domain.drafts import ClipDraft, ClipPreferences, DraftSave, ProjectWorkspace, StoryDraft, TemplateDraft
 from app.domain.hashing import digest
+from app.domain.youtube import linked_part
 from app.storage import tables as t
 from app.storage.repository import StoreError
 
@@ -51,7 +52,9 @@ class DraftService:
         parameters = row.get("parameters", {}) if row else {}
         if project.kind == "clips":
             file_source = parameters.get("manual_source") or parameters.get("file_mode") == "automatic"
-            return ClipDraft(url=parameters.get("url", ""),
+            url, part = parameters.get("url", ""), linked_part(parameters.get("url"))
+            return ClipDraft(url=url.partition("#")[0] if part else url,
+                **(dict(zip(("part_start_seconds", "part_end_seconds"), part)) if part else {}),
                 source_asset_id=parameters.get("source_asset_id") if file_source else None,
                 file_mode=parameters.get("file_mode"),
                 **{key: parameters[key] for key in ClipPreferences.model_fields if key in parameters})

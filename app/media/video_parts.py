@@ -5,6 +5,7 @@ from urllib.parse import urljoin
 from app.storage.repository import StoreError
 
 ROUNDING_SECONDS = 1  # A page can round the length of its video up.
+UPLOAD_SLACK_SECONDS = 10  # A part cut without encoding begins and ends at the nearest whole picture.
 
 
 def clock(seconds):
@@ -21,6 +22,15 @@ def check_part(start, end, duration):
             f"The chosen part, {clock(start)} to {clock(end)}, is outside this video. The video is {clock(duration)} long.",
             422, stage="import")
     return start, min(end, duration)
+
+
+def check_part_upload(duration_us, part):
+    """A file given for a part must be that part. The whole video would silently give clips from everywhere in it."""
+    start, end = part
+    if abs(duration_us / 1_000_000 - (end - start)) > UPLOAD_SLACK_SECONDS:
+        raise StoreError("upload_not_the_part",
+            f"This job uses {clock(start)} to {clock(end)} of the video. Upload a file with only that part, about {clock(end - start)} long. "
+            f"This file is {clock(duration_us / 1_000_000)} long.", 422, stage="import")
 
 
 def scaled_formats(formats, share):

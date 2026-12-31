@@ -4,6 +4,20 @@ from urllib.parse import parse_qs, urlsplit
 
 
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+PART = re.compile(r"t=(\d{1,8})-(\d{1,8})")
+
+
+def linked_part(value):
+    """The chosen start and end, in seconds, that a link such as `...watch?v=ID#t=7200-14400` carries."""
+    try:
+        found = PART.fullmatch(urlsplit(value.strip()).fragment)
+    except (AttributeError, ValueError):
+        return None
+    return (int(found[1]), int(found[2])) if found else None
+
+
+def part_link(url, part):
+    return f"{url}#t={part[0]}-{part[1]}" if part else url
 
 
 def youtube_video_id(value):

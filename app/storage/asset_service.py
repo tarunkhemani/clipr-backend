@@ -15,10 +15,12 @@ from app.domain.clip_evidence import ADAPTER_VERSIONS, EvidenceFixture, Evidence
 from app.domain.records import Asset, MediaMetadata, Provenance
 from app.domain.replay import ReplaySeries, replay_peaks
 from app.domain.video_background import video_background
+from app.domain.youtube import linked_part, part_link
 from app.media.assets import sha256_file
 from app.media.errors import MediaError
 from app.media.probe import LIGHT_CHECK_FROM_US, check_media, probe_media, validate_image, validate_media
 from app.media.import_limits import ImportLimits
+from app.media.video_parts import check_part_upload
 from app.storage.repository import StoreError
 from app.storage import tables as t
 from app.storage.resource_service import bounded_operation
@@ -234,6 +236,7 @@ class AssetService:
         self._checks = _process_checks if get_settings().reuse_file_checks else FileChecks() if reuse_checkpoint_hashes else None
         self.early = None  # What a job can do while its picture is still on its way: see `head_start`.
         self.video_details = None  # What YouTube said about the last video this service downloaded.
+        self.video_part = None  # Where that download really begins and ends, when it is only a part of its video.
 
     def _record(self, path, metadata, media_type, provenance, *, validator_version=VALIDATOR_VERSION):
         now = utc_now()
@@ -273,6 +276,8 @@ class AssetService:
     def import_owned(self, attempt, temporary, filename=None, *, limits=None, started=None, provenance=None, require_video=False):
         prepared = self.prepare_import(attempt, temporary, filename, limits=limits, started=started,
                                        provenance=provenance, require_video=require_video)
+        if provenance and provenance.origin == "upload" and (part := linked_part(provenance.source_identity)):
+            check_part_upload(prepared.asset.metadata.duration_us, part)
         return self.publish_import(attempt, prepared)
 
     def prepare_import(self, attempt, temporary, filename=None, *, limits=None, started=None, provenance=None, require_video=False):
@@ -337,16 +342,23 @@ class AssetService:
     @bounded_operation("youtube_import", resource="import", busy_code="imports_busy")
     def import_youtube(self, youtube_url, *, allow_fallback=True):
         from app.core.settings import get_settings
-        from app.media.youtube import canonical_youtube_url, download_commons_copy, downloaded_video, head_start, source_validation
+        from app.media.youtube import (canonical_source_link, canonical_youtube_url, download_commons_copy, downloaded_video,
+                                       head_start, source_validation)
         from app.providers.retry import ProviderError
 
-        url = canonical_youtube_url(youtube_url)
+        # Sources are matched by their whole link, so the part stays in it. YouTube is only asked for the video.
+        link, url = canonical_source_link(youtube_url), canonical_youtube_url(youtube_url)
+        part = linked_part(link)
         started = time.monotonic()
         try:
-            with self.store.attempt() as attempt, head_start(self.store, self.early), downloaded_video(attempt, url) as (path, info, canonical, limits, validation_started):
+            with (self.store.attempt() as attempt, head_start(self.store, self.early),
+                  downloaded_video(attempt, url, **({"part": part} if part else {})) as (path, info, canonical, limits, validation_started)):
                 asset = self.import_owned(attempt, path, limits=limits, started=validation_started, require_video=True,
-                    provenance=Provenance(origin="provider", provider="youtube", source_identity=canonical))
-                self._save_replay_fixture(attempt, asset, info.get("synthetic_replay"))
+                    provenance=Provenance(origin="provider", provider="youtube", source_identity=part_link(canonical, part)))
+                if part:
+                    taken = info["part"]
+                    self.video_part = {f"{name}_us": round(taken[name] * 1_000_000) for name in ("start", "end", "video_duration")}
+                self._save_replay_fixture(attempt, asset, info.get("synthetic_replay"), self.video_part)
                 self.video_details = video_background(info.get("title"), info.get("channel"), info.get("description"))
                 return asset
         except ProviderError as error:
@@ -355,10 +367,10 @@ class AssetService:
             settings = get_settings()
             limits = ImportLimits.configured(youtube=True)
             if settings.reuse_saved_youtube_sources:
-                saved = self._saved_youtube_source(url, limits)
+                saved = self._saved_youtube_source(link, limits)
                 if saved is not None:
                     return saved
-            if settings.youtube_commons_fallback:
+            if settings.youtube_commons_fallback and not part:  # The copy there is always the whole video.
                 with self.store.attempt() as attempt:
                     result = download_commons_copy(attempt, url, limits, started)
                     if result is not None:
@@ -390,9 +402,11 @@ class AssetService:
             return None
         return video_background(info.get("title"), info.get("channel"), info.get("description"))
 
-    def _save_replay_fixture(self, attempt, asset, replay):
+    def _save_replay_fixture(self, attempt, asset, replay, part=None):
+        if part and isinstance(replay, ReplaySeries):
+            replay = replay.cut(part["start_us"], asset.metadata.duration_us)
         if (not isinstance(replay, ReplaySeries) or asset.metadata.duration_us != replay.duration_us
-                or asset.provenance.source_identity != f"https://www.youtube.com/watch?v={replay.video_id}"):
+                or (asset.provenance.source_identity or "").partition("#")[0] != f"https://www.youtube.com/watch?v={replay.video_id}"):
             return
         observations = replay_peaks(replay)
         if not observations:

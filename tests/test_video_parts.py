@@ -216,3 +216,18 @@ def test_a_shortened_playlist_keeps_what_its_pieces_need():
         "#EXTINF:4,", "#EXT-X-BYTERANGE:2000@1700", "https://media.example/video/all.mp4",
         "#EXTINF:4,", "#EXT-X-BYTERANGE:3000@3700", "https://media.example/video/all.mp4", "#EXT-X-ENDLIST"]
     assert (shorten(text, SITE, 5, 16, longest=9).end, shorten(text, SITE, 0, 99).end) == (12, 16)
+
+
+def test_a_replay_graph_keeps_the_times_of_the_whole_video(environment, tracks):
+    import yt_dlp
+    from tools.download_source import perform
+    heatmap = [{"start_time": at, "end_time": at + 10, "value": at / 100} for at in range(0, SECONDS, 10)]
+    with AssetStore().attempt() as attempt, server(tracks) as (address, asked):
+        class Local(yt_dlp.YoutubeDL):
+            def extract_info(self, url, download):
+                return {**INFO, "duration": SECONDS, "extractor": "youtube", "webpage_url": URL, "heatmap": heatmap,
+                        "formats": [pieces("sound", address), pieces("picture", address)]}
+        result = perform({"url": URL, "output_template": str(attempt.directory / "source.%(ext)s"), "ffmpeg": binary("ffmpeg"),
+                          "limits": asdict(ImportLimits()), "part": [21, 47]}, factory=Local, synthetic_replay=True)
+    replay = result["metadata"]["synthetic_replay"]
+    assert replay["duration_us"] == SECONDS * 1_000_000 and len(replay["bins"]) == 6

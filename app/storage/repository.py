@@ -161,10 +161,17 @@ class Repository:
 
     def video_background(self, asset_id):
         """What YouTube said about a source, as saved by the job that downloaded it."""
+        return self._import_detail(asset_id, "video")
+
+    def source_part(self, asset_id):
+        """Where a source that is only a part of a video begins and ends in it, as saved by the job that downloaded it."""
+        return self._import_detail(asset_id, "part")
+
+    def _import_detail(self, asset_id, name):
         imported = t.job_queue.c.results["import"]["data"]
-        query = (sa.select(imported["video"]).where(t.job_queue.c.workflow == "clip_extraction",
-                    imported["source_asset_id"].as_string() == asset_id, imported["video"].is_not(None),
-                    imported["video"].as_string().is_not(None))
+        query = (sa.select(imported[name]).where(t.job_queue.c.workflow == "clip_extraction",
+                    imported["source_asset_id"].as_string() == asset_id, imported[name].is_not(None),
+                    imported[name].as_string().is_not(None))
                  .order_by(t.job_queue.c.enqueued_us.desc()).limit(1))
         with self.engine.connect() as connection:
             return connection.scalar(query)

@@ -423,7 +423,6 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                 raise
             except Exception as error:
                 raise youtube_failure(error, transferring=True) from error
-            heatmap = None  # Its times are those of the whole video.
         if tracks:
             info = {**info, "formats": tracks}
             info.pop("requested_formats", None)  # yt-dlp reselects from these tracks before transfer.
@@ -457,8 +456,10 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         if part:
             metadata.update(duration=taken["end"] - taken["start"], part=taken)
         result = {"filepath": finished[0], "metadata": metadata}
-        if heatmap is not None and (metadata["id"], metadata["duration"]) == (video_id, duration):
-            replay = ReplaySeries.from_heatmap(heatmap, video_id=video_id, duration_us=round(duration * 1_000_000))
+        if heatmap is not None and metadata["id"] == video_id and (part or metadata["duration"] == duration):
+            # Of a part, too, the graph keeps the times of the whole video.
+            replay = ReplaySeries.from_heatmap(heatmap, video_id=video_id,
+                duration_us=round((whole_duration if part else duration) * 1_000_000))
             if replay is not None:
                 metadata["synthetic_replay"] = replay.model_dump(mode="json")
                 if len(json.dumps(result)) > MAX_DOWNLOAD_RESULT_BYTES:

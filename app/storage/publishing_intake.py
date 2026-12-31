@@ -9,7 +9,8 @@ from app.domain.drafts import AcceptedInstagramLink, ClipDraft, InstagramQueueRe
 from app.domain.publishing import PublishingInstruction
 from app.storage import tables as t
 from app.storage.draft_service import DraftService
-from app.storage.publishing_originals import conflict, declared_original, original_identity, save_original, validate_upload, video_key
+from app.storage.publishing_originals import (conflict, declared_original, original_identity, require_whole_video, save_original,
+                                              validate_upload, video_key)
 from app.storage.publishing_service import connected
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
@@ -215,6 +216,7 @@ class PublishingIntake:
             draft = workspace.draft
             if not isinstance(draft, ClipDraft) or draft.source_asset_id:
                 raise StoreError("intake_requires_link", "Queue a saved YouTube link for automatic clip creation.", 409)
+            require_whole_video(draft)
             video_id = video_key(draft.url)
             state, reason, saved = "waiting", None, request
             if instagram:

@@ -20,7 +20,7 @@ from app.domain.records import (Asset, AssetReference, CaptionSidecarFormat, Err
                                 JobKind, JobRequest, Project, ProjectCreate, ProjectRevision, ProjectUpdate, RevisionSave)
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
-from app.media.youtube import canonical_youtube_url
+from app.media.youtube import canonical_source_link
 from app.storage.asset_service import AssetService, MAX_IMPORT_BYTES
 from app.storage.repository import StoreError
 from app.api.uploads import import_slot, offload, receive_upload, upload_body
@@ -295,7 +295,7 @@ class YouTubeImport(Versioned):
 @router.post("/assets/youtube", response_model=Asset, status_code=201, tags=["assets"],
              description="Import one YouTube video after metadata preflight, with bounded bytes, duration, disk use and elapsed time. Network availability is not guaranteed.")
 async def import_youtube(body: YouTubeImport, request: Request, repo: Repo):
-    url = canonical_youtube_url(body.url)
+    url = canonical_source_link(body.url)
     async with import_slot(request.app, operation="youtube_import"):
         return await offload(AssetService(repo).import_youtube, url)
 

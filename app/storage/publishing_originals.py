@@ -5,7 +5,7 @@ import sqlalchemy as sa
 
 from app.domain.base import utc_now
 from app.domain.publishing import OriginalIdentity
-from app.domain.youtube import youtube_video_id
+from app.domain.youtube import linked_part, youtube_video_id
 from app.storage.asset_service import AssetService
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
@@ -21,6 +21,13 @@ def video_key(url):
         return key
     except ValueError:
         raise StoreError("publishing_link_invalid", "Use a link identifying one YouTube video.") from None
+
+
+def require_whole_video(draft):
+    """A declared original is the whole video, and its clips are posted without anybody looking at them first."""
+    if linked_part(draft.url) or (draft.part_start_seconds, draft.part_end_seconds) != (None, None):
+        raise StoreError("publishing_part_unsupported",
+            "Automatic posting works with whole videos only. Turn it off, or remove the start and end.", 409)
 
 
 def conflict():
@@ -42,7 +49,8 @@ def validate_upload(repository, asset_id, video_id):
     asset, _ = AssetService(repository).resolve(asset_id)
     provenance = asset.provenance
     if (provenance.origin != "upload" or asset.metadata.kind != "video" or provenance.provider
-            or provenance.parent_asset_ids or (provenance.source_identity and video_key(provenance.source_identity) != video_id)):
+            or provenance.parent_asset_ids
+            or linked_part(provenance.source_identity) or (provenance.source_identity and video_key(provenance.source_identity) != video_id)):
         raise conflict()
     return asset
 
@@ -83,6 +91,8 @@ def withdraw_original(connection, owner_id, asset_id):
 def original_for(repository, owner_id, draft):
     if not owner_id:
         raise StoreError("publishing_owner_required", "Sign in as the publishing owner.", 403)
+    if not draft.source_asset_id:
+        require_whole_video(draft)
     match = originals.c.asset_id == draft.source_asset_id if draft.source_asset_id else (
         originals.c.video_id == video_key(draft.url))
     with repository.engine.connect() as connection:

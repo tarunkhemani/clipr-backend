@@ -40,8 +40,8 @@ class Shop:
                                    max_bytes=64_000_000, clock=self.clock, instagram_owner="owner")
         self.publisher.dispatch.set_paused(False)
 
-    def job(self, spans, *, auto=False, key="job"):
-        project, revision = save_link(self.client, URL, key)
+    def job(self, spans, *, auto=False, key="job", url=URL):
+        project, revision = save_link(self.client, url, key)
         if auto:
             if not rows(self.repo, t.publishing_originals):
                 declare(self.client, self.source, URL)

@@ -65,11 +65,13 @@ class CommentFixture(Contract):
             raise ValueError("An unavailable comment sample must be empty")
         return self
 
-    def evidence(self, *, prefer_humor=False):
+    def evidence(self, *, prefer_humor=False, start_us=0):
+        """`start_us`: where a source that is only a part begins in its video. The comments name times of the whole video."""
         duration_us = self.source.duration_us
-        clusters = comment_clusters(self.pages, self.source, prefer_humor=prefer_humor)
+        clusters = comment_clusters(self.pages, self.source, prefer_humor=prefer_humor, start_us=start_us)
         observations = [TimedObservation(
-            interval=Interval(start_us=cluster.first * SECOND_US, end_us=min((cluster.last + 1) * SECOND_US, duration_us)),
+            interval=Interval(start_us=cluster.first * SECOND_US - start_us,
+                              end_us=min((cluster.last + 1) * SECOND_US - start_us, duration_us)),
             kind="comment_cluster", value=1, unit="mark", precision_us=min(SECOND_US, duration_us),
         ) for cluster in clusters]
         return EvidenceFixture(source=self.source, adapter_version=self.adapter_version, access=self.access,
@@ -142,7 +144,7 @@ class CommentCluster:
     authors: dict[str, bool] = field(default_factory=dict)
 
 
-def comment_clusters(pages, source, *, prefer_humor):
+def comment_clusters(pages, source, *, prefer_humor, start_us=0):
     seen_ids, seen_text = set(), set()
     references = []
     for page in pages:
@@ -157,7 +159,7 @@ def comment_clusters(pages, source, *, prefer_humor):
             seen_text.add(key)
             humor = prefer_humor and bool(HUMOR.search(text))
             references.extend((seconds, comment.author_key, humor) for seconds in comment_times(text, source.video_id)
-                              if seconds * SECOND_US < source.duration_us)
+                              if 0 <= seconds * SECOND_US - start_us < source.duration_us)
 
     clusters = []
     for seconds, author, humor in sorted(references):

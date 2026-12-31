@@ -55,6 +55,12 @@ class ReplaySeries(Contract):
         except (KeyError, TypeError, ValueError, OverflowError):
             return None
 
+    def cut(self, start_us, duration_us):
+        """The same graph for a part of the video, on the clock of that part, or None when it has nothing there."""
+        bins = [ReplayBin(start_us=max(0, item.start_us - start_us), end_us=min(duration_us, item.end_us - start_us), value=item.value)
+                for item in self.bins if item.end_us > start_us and item.start_us < start_us + duration_us]
+        return ReplaySeries(version=self.version, video_id=self.video_id, duration_us=duration_us, bins=bins) if bins else None
+
 
 class SuppliedReplayGraph(Contract):
     """A separately supplied, job-retainable creator sample on the original clock."""
@@ -66,11 +72,14 @@ class SuppliedReplayGraph(Contract):
     source: EvidenceSource
     series: ReplaySeries
 
-    def evidence(self):
-        if (self.series.video_id, self.series.duration_us) != (self.source.video_id, self.source.duration_us):
+    def evidence(self, *, part=None):
+        """`part`: where the source begins in its video, and how long that video is. The graph is then of the whole video."""
+        start_us, duration_us = part or (0, self.source.duration_us)
+        if (self.series.video_id, self.series.duration_us) != (self.source.video_id, duration_us):
             raise ValueError("The replay graph does not match the source clock")
+        series = self.series.cut(start_us, self.source.duration_us) if part else self.series
         return EvidenceFixture(source=self.source, adapter_version=self.adapter_version, access=self.access,
-            retention=self.retention, availability="available", observations=replay_peaks(self.series))
+            retention=self.retention, availability="available", observations=replay_peaks(series) if series else [])
 
 
 @dataclass(frozen=True)
