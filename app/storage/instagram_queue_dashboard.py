@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Literal
 
 import sqlalchemy as sa
-from pydantic import StrictBool
+from pydantic import Field, StrictBool
 
 from app.domain.base import Contract, Digest, utc_now
 from app.domain.drafts import AcceptedInstagramLink, InstagramQueueReceipt
@@ -12,11 +12,15 @@ from app.domain.publishing_metadata import ApprovedReelCaption
 from app.domain.records import Job
 from app.storage import tables as t
 from app.storage.publishing_dashboard import PublishingDashboard, _item, _rows, conflict
-from app.storage.publishing_dispatch import PublishingDispatch
+from app.storage.publishing_dispatch import OPEN_QUESTIONS, PublishingDispatch
 from app.storage.publishing_intake import WAITING, receipt
 from app.storage.publishing_service import connected, instagram_control, move_pending_slots
 from app.storage.publishing_staging import TERMINAL_DELIVERIES
 from app.storage.repository import StoreError
+from app.storage.resource_service import time_us
+
+
+ReelAction = Literal["cancel", "check", "posted", "missing", "repost"]
 
 
 class ReelStatus(Contract):
@@ -34,6 +38,7 @@ class ReelStatus(Contract):
     link: str | None
     metadata: ApprovedReelCaption
     editable: bool
+    actions: list[ReelAction] = Field(default=[], exclude_if=lambda value: not value)
 
 
 class InstagramQueueStatus(Contract):
@@ -59,6 +64,26 @@ class ReelCaptionChange(Contract):
     version: Digest
     metadata: ApprovedReelCaption
     confirmed: StrictBool
+
+
+class ReelAnswer(Contract):
+    version: Digest
+    action: ReelAction
+    confirmed: StrictBool
+
+
+def _actions(record, item, control, now):
+    """What the owner can do about one Reel. The answers appear only once Clipr has stopped asking Instagram."""
+    if item["state"] != "needs_review":
+        return []
+    if not record.operation_id and record.error_code not in OPEN_QUESTIONS:
+        return ["cancel"] if "cancel" in item["actions"] else []
+    actions = ["check"] if "reconcile" in item["actions"] else []
+    actions += ["posted", "missing"]
+    if (control is None and record.media_state == "ready" and record.retain_until_us > time_us(now)
+            and record.error_code != "already_posted"):
+        actions.append("repost")
+    return actions
 
 
 def _binding(db, row):
@@ -105,7 +130,8 @@ class InstagramQueueDashboard:
         account = connected(db, row.owner_id, link.approval.consent.account)
         job, batches, pending = self._activity(db, row)
         control = instagram_control(db, row.sequence)
-        reels = _reels(db, row, _binding(db, row), self.clock())
+        now = self.clock()
+        reels = _reels(db, row, _binding(db, row), now)
         adjustable = _can_control(pending, reels) and control != "cancelled"
         actions = []
         if adjustable:
@@ -127,9 +153,9 @@ class InstagramQueueDashboard:
         if job and job.outcome == "no_candidates":
             reason = job.outcome
         items = []
-        for _, item in reels:
-            payload = {name: item[name] for name in ReelStatus.model_fields if name != "editable"}
-            items.append(ReelStatus(**payload, editable=control != "cancelled" and "edit" in item["actions"]))
+        for record, item in reels:
+            payload = {name: item[name] for name in ReelStatus.model_fields if name not in {"editable", "actions"}}
+            items.append(ReelStatus(**payload, actions=_actions(record, item, control, now), editable=control != "cancelled" and "edit" in item["actions"]))
         return InstagramQueueStatus(receipt=receipt(row), position=position, stage=stage,
             processing_state=("stopping" if job.cancel_requested_at and job.state == "running" else job.state) if job else row.state,
             processing_reason=reason, subtitles=link.draft.include_captions is not False, max_clips=link.draft.max_clips or 5,
@@ -159,6 +185,26 @@ class InstagramQueueDashboard:
                     dispatch.change(item["id"], action, transaction=db, reschedule=False)
             if action == "resume" and binding:
                 move_pending_slots(db, binding.consent.account, now)
+
+    def answer(self, owner, sequence, delivery_id, change):
+        """Settle one Reel that holds up the others."""
+        with self.intake.queue.transaction() as db:
+            row = self.intake._owned(db, owner, sequence, instagram_only=True)
+            binding = _binding(db, row)
+            record = db.execute(_rows(row.job_id).where(t.publishing_deliveries.c.id == delivery_id)).one_or_none() if binding else None
+            if record is None:
+                raise StoreError("delivery_missing", "This delivery is unavailable.", 404)
+            now = self.clock()
+            item = _item(db, binding, record, now)
+            if item["version"] != change.version or change.action not in _actions(record, item, instagram_control(db, sequence), now):
+                raise conflict()
+            if change.action != "check" and not change.confirmed:
+                raise StoreError("confirmation_required", "Confirm your answer first.", 409)
+            dispatch = PublishingDispatch(self.intake.repository, clock=self.clock)
+            if change.action in {"cancel", "check"}:
+                dispatch.change(delivery_id, {"check": "reconcile"}.get(change.action, "cancel"), transaction=db)
+            else:
+                dispatch.answer(delivery_id, change.action, transaction=db)
 
     def edit(self, owner, sequence, delivery_id, change):
         with self.intake.queue.transaction() as db:

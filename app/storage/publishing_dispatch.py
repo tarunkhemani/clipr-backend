@@ -19,6 +19,8 @@ from app.storage.retention_service import from_us
 CLAIM_LEASE = timedelta(seconds=30)
 HEARTBEAT_SECONDS = 10
 PREPARE_AHEAD = timedelta(minutes=15)
+# A public send may have gone through, although no operation is on record any more.
+OPEN_QUESTIONS = {"missing_operation", "already_posted"}
 
 control = t.publishing_control
 attempts = t.publishing_attempts
@@ -286,6 +288,46 @@ class PublishingDispatch:
                 .values(published_us=time_us(reply.published_at)))
         if published or decision.state == "failed" or (decision.state == "retrying" and not claim.preparing):
             move_pending_slots(connection, operation.account, now, earliest=decision.next_attempt)
+
+    def answer(self, delivery_id, action, *, transaction):
+        """The owner looked on Instagram, because Instagram itself gave no clear answer.
+
+        "posted": it is there. "missing": it is not, and stays out. "repost": it is not, and may go out again.
+        """
+        connection, now = transaction, self.clock()
+        now_us = time_us(now)
+        row = connection.execute(sa.select(dispatch, deliveries.c.state, deliveries.c.batch_id, deliveries.c.asset_id,
+            reservations.c.platform, reservations.c.account_id, reservations.c.scheduled_us)
+            .select_from(deliveries.join(dispatch).join(reservations)).where(deliveries.c.id == delivery_id)).one_or_none()
+        if (row is None or row.state != "needs_review" or action not in {"posted", "missing", "repost"}
+                or not (row.operation_id or row.error_code in OPEN_QUESTIONS)):
+            raise StoreError("publishing_action_conflict", "This action is unavailable for the delivery.", 409)
+        connection.execute(attempts.insert().values(id=new_id(), delivery_id=delivery_id, started_us=now_us,
+            finished_us=now_us, record=dict(action="owner_answer", answer=action, operation_id=row.operation_id)))
+        values = dict(claim_id=None, worker_id=None, lease_expires_us=None, next_attempt_us=None)
+        account = PublishingAccount(platform=row.platform, account_id=row.account_id)
+        if action == "posted":
+            sent = connection.scalar(sa.select(sa.func.max(attempts.c.started_us)).where(
+                attempts.c.delivery_id == delivery_id, attempts.c.record["action"].as_string() == "send"))
+            values["error_code"], state = "owner_confirmed", "published"
+            connection.execute(reservations.update().where(reservations.c.delivery_id == delivery_id)
+                .values(published_us=sent or min(row.scheduled_us, now_us)))
+        elif action == "missing":
+            values["error_code"], state = "owner_not_posted", "failed"
+        else:
+            media, reels = t.publishing_media, t.publishing_reels
+            if not connection.scalar(sa.select(media.c.id).where(media.c.batch_id == row.batch_id,
+                    media.c.asset_id == row.asset_id, media.c.state == "ready", media.c.retain_until_us > now_us)):
+                raise StoreError("staged_media_expired", "The private publishing copy has expired.", 410)
+            # The publisher asks Instagram about the retired upload before it makes another.
+            connection.execute(reels.update().where(reels.c.delivery_id == delivery_id).values(retired=True))
+            values.update(operation_id=None, provider_operation_id=None, retries=0, polls=0, error_code=None)
+            state = "queued"
+        connection.execute(dispatch.update().where(dispatch.c.delivery_id == delivery_id).values(**values))
+        connection.execute(deliveries.update().where(deliveries.c.id == delivery_id).values(state=state))
+        move_pending_slots(connection, account, now)
+        if connection.scalar(sa.select(deliveries.c.state).where(deliveries.c.id == delivery_id)) != state:
+            raise StoreError("staged_media_expired", "The private publishing copy has expired.", 410)
 
     def change(self, delivery_id, action, *, transaction=None, reschedule=True):
         """Operator controls never turn an unresolved operation into a fresh send."""

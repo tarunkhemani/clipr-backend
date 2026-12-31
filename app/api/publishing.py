@@ -10,7 +10,7 @@ from starlette.datastructures import MutableHeaders
 from app.api.v1 import repository
 from app.domain.base import ClientId, Contract, Digest, Id
 from app.domain.drafts import InstagramQueueReceipt, InstagramQueueRequest
-from app.storage.instagram_queue_dashboard import InstagramQueueDashboard, InstagramQueueStatus, ReelCaptionChange, ReelQueueChange
+from app.storage.instagram_queue_dashboard import InstagramQueueDashboard, InstagramQueueStatus, ReelAnswer, ReelCaptionChange, ReelQueueChange
 from app.storage.publishing_accounts import OwnerSession, denied
 from app.storage.publishing_dashboard import DeliveryChange, PublishingDashboard
 from app.storage.publishing_intake import PublishingIntake
@@ -88,6 +88,13 @@ def change_reels(sequence: QueueNumber, body: ReelQueueChange, owner_id: str = D
 def edit_reel(sequence: QueueNumber, delivery_id: Digest, body: ReelCaptionChange,
               owner_id: str = Depends(queue_owner), dashboard: InstagramQueueDashboard = Depends(instagram_dashboard)):
     dashboard.edit(owner_id, sequence, delivery_id, body)
+    return Response(status_code=204)
+
+
+@queue_router.post("/queue/{sequence}/reels/{delivery_id}/answer", status_code=204)
+def answer_reel(sequence: QueueNumber, delivery_id: Digest, body: ReelAnswer,
+                owner_id: str = Depends(queue_owner), dashboard: InstagramQueueDashboard = Depends(instagram_dashboard)):
+    dashboard.answer(owner_id, sequence, delivery_id, body)
     return Response(status_code=204)
 
 

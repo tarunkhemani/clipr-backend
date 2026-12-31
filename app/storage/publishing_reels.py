@@ -27,6 +27,14 @@ class ReelJournal(PreparationJournal):
         with self.engine.connect() as db:
             return db.scalar(sa.select(sa.func.count()).select_from(reels).where(reels.c.delivery_id == delivery_id))
 
+    def sent_before(self, delivery_id):
+        """Uploads of this Reel that Instagram was already asked to make public."""
+        a = t.publishing_attempts.c
+        sent = sa.exists().where(a.delivery_id == delivery_id, a.record["action"].as_string() == "send")
+        with self.engine.connect() as db:
+            return db.scalars(sa.select(reels.c.container_id).where(reels.c.delivery_id == delivery_id, sent,
+                reels.c.retired.is_(True), reels.c.ready_us.is_not(None), reels.c.container_id.is_not(None))).all()
+
     def sent_at(self, operation):
         a = t.publishing_attempts.c
         with self.engine.connect() as db:

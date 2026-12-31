@@ -96,11 +96,19 @@ class InstagramAdapter:
             return ProviderReply(outcome="visibility_mismatch")
         row = self.journal.load(operation.delivery_id)
         try:
+            if row and not row.container_id:
+                # The reply to an earlier create was lost. Whatever it made is private and stays unused.
+                self.journal.update(operation, row.id, retired=True, end_fetch=True)
+                row = None
             if not row:
+                for earlier in self.journal.sent_before(operation.delivery_id):
+                    # The owner asked for another try. Instagram has the last word on whether the first one went out.
+                    status = self.service.status(access_token, earlier).status_code
+                    if status == "PUBLISHED":
+                        return ProviderReply(outcome="already_posted")
+                    if status == "IN_PROGRESS":
+                        return ProviderReply(outcome="transient", retry_after_seconds=60)
                 return self._create(operation, object_id, access_token, approval)
-            if not row.container_id:
-                # A previous create may have succeeded without returning an ID.
-                return ProviderReply(outcome="container_unconfirmed")
             problem = self._status(operation, row, access_token, sending=False)
             if problem:
                 return problem
@@ -143,7 +151,7 @@ class InstagramAdapter:
             self.journal.update(operation, operation.claim_id, retired=True, end_fetch=True)
             raise
         if not _id(container_id):
-            return ProviderReply(outcome="container_unconfirmed")
+            return ProviderReply(outcome="transient", retry_after_seconds=60)
         self.journal.update(operation, operation.claim_id, container_id=container_id)
         return ProviderReply(outcome="processing")
 
@@ -224,6 +232,9 @@ class InstagramAdapter:
                 status = self.service.status(access_token, row.container_id)
                 if status.id != row.container_id or status.account_id not in (None, account):
                     return ProviderReply(outcome="reel_unconfirmed")
+                if status.status_code == "EXPIRED":
+                    # Meta: "The container was not published within 24 hours and has expired."
+                    return ProviderReply(outcome="not_published")
                 if status.status_code != "PUBLISHED":
                     return ProviderReply(outcome="unknown", retry_after_seconds=60)
             media = self.service.resolve(access_token, account, row.container_id, row.media_id)
