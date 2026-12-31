@@ -10,7 +10,7 @@ import sqlalchemy as sa
 import threading
 
 from app.media.assets import AssetStore
-from app.storage.tables import clip_output_links, clip_output_windows, clip_rates, render_transforms
+from app.storage.tables import clip_output_links, clip_output_windows, clip_posts, clip_rates, render_transforms
 
 # Alembic's EnvironmentContext is process-global. Serialize local startup migrations.
 _migration_lock = threading.Lock()
@@ -54,6 +54,7 @@ class Database:
         self.publishing_dispatch_ready = False
         self.publishing_intake_ready = False
         self.instagram_queue_controls_ready = False
+        self.clip_posts_ready = False
         self.store = AssetStore(root)
         self.path = self.store.check(root / "clipr.sqlite3")
         # Also protect SQLite's adjacent write-ahead-log/shared-memory files.
@@ -85,6 +86,8 @@ class Database:
             clip_rates.create(connection, checkfirst=True)
             clip_output_windows.create(connection, checkfirst=True)
             clip_output_links.create(connection, checkfirst=True)
+            if sa.inspect(connection).has_table("publishing_intake"):
+                clip_posts.create(connection, checkfirst=True)
             connection.commit()
             inspector = sa.inspect(connection)
             self.retention_ready = inspector.has_table("retention_objects")
@@ -92,6 +95,7 @@ class Database:
             self.publishing_media_ready = inspector.has_table("publishing_transfers")
             self.publishing_dispatch_ready = inspector.has_table("publishing_dispatch")
             self.publishing_intake_ready = inspector.has_table("publishing_intake")
+            self.clip_posts_ready = inspector.has_table("clip_posts_v1")
             self.instagram_queue_controls_ready = inspector.has_table("instagram_queue_controls")
 
     def close(self):

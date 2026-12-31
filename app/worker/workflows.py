@@ -566,6 +566,9 @@ def execute(context):
     from app.media.versions import REEL_EXPORT, caption_fallback_enabled, reel_export_enabled
     plan = context.claim.plan
     clip_render = context.claim.stage == "render" and plan.workflow == "clip_extraction"
+    if clip_render and "post_clip" in plan.parameters:
+        from app.worker.clip_post import make_copy
+        return make_copy(context)
     reel = reel_export_enabled.set(clip_render and plan.parameters.get("publishing_export") == REEL_EXPORT)
     fonts = caption_fallback_enabled.set("caption_fallback" in context.claim.plan.versions)
     try:

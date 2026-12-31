@@ -111,14 +111,22 @@ def valid_reel(assets, store, object_id, operation):
         with assets.attempt() as attempt:
             path = Path(attempt.path(".mp4"))
             path.write_bytes(payload)
-            result = run_process([binary("ffprobe"), "-v", "error", "-protocol_whitelist", "file,pipe",
-                "-format_whitelist", ",".join(FORMATS), "-show_format", "-show_streams", "-of", "json", str(path)])
-            raw = json.loads(result.stdout)
-            probe = parse_probe(raw)
-            streams = {stream["codec_type"]: stream for stream in raw["streams"]}
-            if not eligible_reel(probe, streams["video"], streams["audio"]) or not _packets(path, payload, streams["video"]):
+            probe = suitable(path, payload)
+            if probe is None:
                 return False
             validate_media(path, metadata=probe, required=("video", "audio"), allowed_formats=FORMATS)
             return True
     except (MediaError, ValueError, TypeError, KeyError, ZeroDivisionError):
         return False
+
+
+def suitable(path, payload):
+    """Whether Instagram takes this file, without decoding it."""
+    result = run_process([binary("ffprobe"), "-v", "error", "-protocol_whitelist", "file,pipe",
+        "-format_whitelist", ",".join(FORMATS), "-show_format", "-show_streams", "-of", "json", str(path)])
+    raw = json.loads(result.stdout)
+    probe = parse_probe(raw)
+    streams = {stream["codec_type"]: stream for stream in raw["streams"]}
+    if not eligible_reel(probe, streams["video"], streams["audio"]) or not _packets(path, payload, streams["video"]):
+        return None
+    return probe

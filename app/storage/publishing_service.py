@@ -51,6 +51,12 @@ def authorized_accounts(instruction):
 
 
 def instagram_source_approved(connection, job_id, binding):
+    if connection.scalar(sa.text("SELECT 1 FROM sqlite_master WHERE name = 'clip_posts_v1'")):
+        # The owner confirmed the rights to this finished clip itself.
+        posted = connection.scalar(sa.select(t.clip_posts.c.media_sha256).where(
+            t.clip_posts.c.job_id == job_id, t.clip_posts.c.sequence == binding.sequence))
+        if posted is not None:
+            return binding.original is not None and binding.original.sha256 == posted
     if binding.original is not None:
         original = declared_original(connection, binding.owner_id, binding.video_id)
         return original is not None and original_identity(original) == binding.original

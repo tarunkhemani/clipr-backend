@@ -11,6 +11,7 @@ from app.domain.publishing import PublishingInstruction
 from app.domain.publishing_metadata import ApprovedReelCaption
 from app.domain.records import Job
 from app.storage import tables as t
+from app.storage.clip_posts import SimilarPost, post_for, repeats_of
 from app.storage.publishing_dashboard import PublishingDashboard, _item, _rows, conflict
 from app.storage.publishing_dispatch import OPEN_QUESTIONS, PublishingDispatch
 from app.storage.publishing_intake import WAITING, receipt
@@ -21,6 +22,13 @@ from app.storage.resource_service import time_us
 
 
 ReelAction = Literal["cancel", "check", "posted", "missing", "repost"]
+
+
+class PostedClip(Contract):
+    """The finished clip behind an entry that is not a link."""
+    title: str
+    clip_number: int
+    source_job_id: str
 
 
 class ReelStatus(Contract):
@@ -38,6 +46,7 @@ class ReelStatus(Contract):
     link: str | None
     metadata: ApprovedReelCaption
     editable: bool
+    repeats: list[SimilarPost] = Field(default=[], exclude_if=lambda value: not value)
     actions: list[ReelAction] = Field(default=[], exclude_if=lambda value: not value)
 
 
@@ -53,6 +62,7 @@ class InstagramQueueStatus(Contract):
     reel_state: Literal["pending", "paused", "cancelled", "ready", "complete", "needs_review"]
     reel_actions: list[Literal["pause", "resume", "cancel"]]
     holds: list[str]
+    clip: PostedClip | None = Field(default=None, exclude_if=lambda value: value is None)
     reels: list[ReelStatus]
 
 
@@ -152,15 +162,20 @@ class InstagramQueueDashboard:
         reason = job.errors[0].code if job and job.errors else row.reason
         if job and job.outcome == "no_candidates":
             reason = job.outcome
+        posted = post_for(db, row.sequence) if self.intake.repository.database.clip_posts_ready else None
+        waiting_reels = [item for _, item in reels if item["state"] not in TERMINAL_DELIVERIES]
+        repeats = repeats_of(db, row.owner_id, row.job_id, waiting_reels) if posted is not None or (
+            waiting_reels and self.intake.repository.database.clip_posts_ready) else {}
         items = []
         for record, item in reels:
-            payload = {name: item[name] for name in ReelStatus.model_fields if name not in {"editable", "actions"}}
-            items.append(ReelStatus(**payload, actions=_actions(record, item, control, now), editable=control != "cancelled" and "edit" in item["actions"]))
+            payload = {name: item[name] for name in ReelStatus.model_fields if name not in {"editable", "actions", "repeats"}}
+            items.append(ReelStatus(**payload, repeats=repeats.get(item["id"], []), actions=_actions(record, item, control, now), editable=control != "cancelled" and "edit" in item["actions"]))
         return InstagramQueueStatus(receipt=receipt(row), position=position, stage=stage,
             processing_state=("stopping" if job.cancel_requested_at and job.state == "running" else job.state) if job else row.state,
             processing_reason=reason, subtitles=link.draft.include_captions is not False, max_clips=link.draft.max_clips or 5,
             account_connected=account, reel_state=state, reel_actions=actions,
-            holds=holds, reels=items)
+            holds=holds, reels=items, clip=PostedClip(title=posted.title, clip_number=posted.clip_number,
+                source_job_id=posted.source_job_id) if posted else None)
 
     def change(self, owner, sequence, action):
         controls = t.instagram_queue_controls

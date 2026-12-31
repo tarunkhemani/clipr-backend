@@ -314,6 +314,11 @@ class RetentionService:
         if self.repository.database.publishing_ready:
             publishing = set(connection.scalars(sa.select(t.publishing_files.c.asset_id).where(
                 t.publishing_files.c.protected_until_us > now)))
+        if self.repository.database.clip_posts_ready:
+            # The clip a waiting post will copy.
+            publishing |= set(connection.scalars(sa.select(t.clip_posts.c.media_asset_id).join(
+                t.job_queue, t.job_queue.c.job_id == t.clip_posts.c.job_id).where(
+                    t.job_queue.c.state.in_(("queued", "running")))))
         # These holds affect physical deletion only. They do not protect an
         # output's parents or extend any download deadline.
         return dict(assets=assets, keys=keys, protected=protected, jobs=jobs, due=due,

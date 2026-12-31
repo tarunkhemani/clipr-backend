@@ -644,6 +644,9 @@ class Repository:
     def list_jobs(self, project_id, *, limit=100, offset=0, kind=None, sequence_id=None):
         self.get_project(project_id)
         query = sa.select(t.jobs.c.record).where(t.jobs.c.project_id == project_id)
+        if self.database.clip_posts_ready:
+            # Copies made for Instagram are listed in the Instagram queue. They are not results of the project.
+            query = query.where(t.jobs.c.id.not_in(sa.select(t.clip_posts.c.job_id)))
         if kind is not None:
             query = query.where(t.jobs.c.record["kind"].as_string() == kind)
         if sequence_id is not None:

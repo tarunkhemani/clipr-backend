@@ -26,7 +26,7 @@ from app.media.loudness import LIMITER
 from app.media.probe import MediaStream, probe_media, validate_image
 from app.media.render import render_media
 from app.media.speech_audio import measured_audio_origin
-from app.media.versions import reel_export_enabled
+from app.media.versions import reel_export_enabled, reel_mark
 
 LEGACY_EXPORT_VERSION = "ass-original-export-v4"
 EXPORT_VERSION = "ass-original-export-v5"
@@ -382,6 +382,8 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
                     "-movie_timescale", str(spec.movie_timescale), "-avoid_negative_ts", "disabled"]
         if sequence.arcade_loop == STOCK_ID:
             options.extend(["-metadata", f"comment={STOCK_CREDIT}"])
+        elif reel and reel_mark.get():
+            options.extend(["-metadata", f"comment={reel_mark.get()}"])
         from app.media.render_capture import captures_clip_validation, record_render
         result = render_media(options, output_path, inputs=inputs, required=("video", "audio") if audio_labels else ("video",),
                             timeout=600, cancel=cancel, progress=progress, use_job_deadline=True,

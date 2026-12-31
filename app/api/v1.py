@@ -77,6 +77,7 @@ class VersionedCapabilities(Versioned):
     publishing_simulation: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     instagram_queue: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     instagram_public_posting: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
+    post_finished_clips: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     projects: bool
     project_drafts: bool = False
     style_clips: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
@@ -143,6 +144,7 @@ def capabilities(request: Request):
         style_clips=ready and settings.style_clips_enabled,
         publishing_simulation=ready and getattr(request.app.state, "publishing_simulation", False),
         instagram_queue=instagram_queue, instagram_public_posting=instagram_queue and settings.instagram_public_posting,
+        post_finished_clips=instagram_queue and settings.post_finished_clips and request.app.state.repository.database.clip_posts_ready,
         durable_jobs=ready, idempotent_submissions=ready, usage_reporting=ready, execution_limits=ready, export_render=ready, worker_running=worker["running"], job_cancellation=ready, job_retry=ready,
         worker_retention=ready and settings.retention_enabled, file_expiry=ready, download_protection=ready,
         max_import_bytes=settings.import_max_bytes, max_youtube_bytes=settings.youtube_max_bytes,

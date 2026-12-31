@@ -110,6 +110,7 @@ class Settings:
     local_job_reserve_bytes: int = 512 * 1024 * 1024
     # Reserve space for what a job is about to do. False reserves the largest amount for every job, as before.
     reserve_by_work: bool = True
+    post_finished_clips: bool = True
     local_daily_job_limit: int = 0
     local_spend_limit_microunits: int = 0
     local_job_cost_reserve_microunits: int = 0
@@ -336,6 +337,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         local_max_reserved_seconds=positive("CLIPR_LOCAL_MAX_RESERVED_SECONDS", 12 * 60 * 60),
         local_job_reserve_seconds=positive("CLIPR_LOCAL_JOB_RESERVE_SECONDS", 30 * 60),
         local_job_reserve_bytes=positive("CLIPR_LOCAL_JOB_RESERVE_BYTES", 512 * 1024 * 1024),
+        post_finished_clips=boolean("CLIPR_POST_FINISHED_CLIPS", Settings.post_finished_clips),
         reserve_by_work=boolean("CLIPR_RESERVE_BY_WORK", Settings.reserve_by_work),
         local_daily_job_limit=nonnegative("CLIPR_LOCAL_DAILY_JOB_LIMIT"),
         local_spend_limit_microunits=nonnegative("CLIPR_LOCAL_SPEND_LIMIT_MICROUNITS"),
