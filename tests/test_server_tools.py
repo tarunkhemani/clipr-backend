@@ -140,3 +140,35 @@ def test_the_health_question_of_the_worker(repo, monkeypatch):
     assert not healthy.worker()
     JobQueue(repo).touch_worker(new_id())
     assert healthy.worker()
+
+
+def test_an_older_version_can_open_a_draft_with_a_chosen_language(tmp_path, monkeypatch):
+    import uuid
+    import sqlalchemy as sa
+    from app.core.settings import get_settings
+    from app.domain.drafts import ClipDraft, DraftSave
+    from app.domain.records import ProjectCreate
+    from app.storage import tables as t
+    from app.storage.database import Database
+    from app.storage.draft_service import DraftService
+    from app.storage.repository import Repository
+    from tools import ready_older_version
+    monkeypatch.setenv("CLIPR_ENV_FILE", "")
+    monkeypatch.setenv("CLIPR_DATA_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    database = Database(tmp_path)
+    database.upgrade()
+    repository = Repository(database)
+    for language in ("hi-en", None):
+        project = repository.create_project(ProjectCreate(name="A video", kind="clips"))
+        draft = ClipDraft(kind="clips", url="https://www.youtube.com/watch?v=jNQXAc9IVRw", clip_style="funny", spoken_language=language)
+        DraftService(repository).save(project.id, DraftSave(expected_revision=project.current_revision, save_id=uuid.uuid4().hex,
+                                                             name="A video", draft=draft))
+    assert [ready_older_version.main(), ready_older_version.main()] == [1, 0]
+    with database.engine.connect() as connection:
+        records = connection.execute(sa.select(t.project_drafts.c.record).order_by(t.project_drafts.c.revision)).scalars().all()
+    newest = {record["project"]["id"]: record["draft"] for record in records}
+    assert len(records) == 3 and len(newest) == 2  # What was chosen stays in the history.
+    assert all("spoken_language" not in draft and draft["clip_style"] == "funny" for draft in newest.values())
+    database.close()
+    get_settings.cache_clear()
