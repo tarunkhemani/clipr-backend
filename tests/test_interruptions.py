@@ -111,6 +111,7 @@ def test_a_wait_that_is_off_or_too_long_stops_the_job_but_allows_retry(repo, hou
     assert job.state == "failed" and creation_status(queue, job)["can_retry"]
 
 
+@pytest.mark.usefixtures("earlier_selection")
 @pytest.mark.parametrize("part", ["discovery", "viewer", "rank"])
 @pytest.mark.parametrize("hours", [6, 0])
 def test_a_limit_during_the_choice_of_moments(scan_job, monkeypatch, part, hours):

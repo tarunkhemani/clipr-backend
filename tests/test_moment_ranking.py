@@ -1,11 +1,14 @@
 """Every moment found in a recording is compared, and one unusable choice costs only itself."""
+from dataclasses import replace
 import threading
 
 import pytest
 
+from app.core.settings import get_settings
 from app.domain.dialogue import DialogueOptions
 from app.domain.dialogue_discovery import LENGTHENED_CUT_VERSION, build_style_cuts, wire
 from app.media.errors import MediaError
+from app.providers.retry import ProviderError
 from app.storage.asset_service import AssetService
 from app.worker.workflows import style_render_candidates, style_summary
 from test_fan_viewer import events
@@ -248,8 +251,8 @@ def test_lines_tell_the_model_when_they_start(talk_job):
     _, _, _, calls = talk_job(reviewer())
     contents = min(calls, key=lambda item: payload(item).get("focus", [99])[0])
     request = payload(contents)
-    assert request["lines"][0] == [1, 0, 4, MOMENTS[0]] and request["duration_seconds"] == [1, 35]
-    assert "duration_us" not in request and "start seconds" in contents
+    assert "Suggest generously" in contents and request["lines"][0] == [1, 0, 4, MOMENTS[0]] and request["duration_seconds"] == [1, 35]
+    assert "duration_us" not in request and "start second, spoken text" in contents
 
 
 SECOND = 1_000_000
@@ -284,6 +287,34 @@ def test_a_lone_remark_is_not_padded_with_another_subject():
     cuts, receipt = lengthened(CHAT, 6, 6)
     assert cuts == [(64, 66)] and "cited_edges" not in receipt  # Two seconds, six too few.
     assert lengthened(CHAT, 5, 5, shortest=8)[0] == []  # The lines that would complete it are 45 seconds away.
+
+
+def test_a_wished_length_adds_up_to_half_of_it():
+    talk = [(index * 3, index * 3 + 3, f"Line number {index}.") for index in range(20)]
+    assert lengthened(talk, 10, 13, shortest=20)[0] == [(18, 39)]  # Twelve seconds, and 20 were wished for.
+    assert lengthened(talk, 10, 12, shortest=20)[0] == []  # Nine seconds would be padded with more than itself.
+
+
+LINES_WITH_TIMES = [[5, 1, 40, "So you never lost?"], [6, 1, 43, "I've never lost a debate."], [7, 1, 45, "Does the other person know?"]]
+
+
+@pytest.mark.parametrize(("quote", "anchor", "kept"), [
+    ("Does the other person know", 7, (7, "Does the other person know")), ("never lost a debate!", 7, (6, "never lost a debate.")),
+    ("a debate. Does the other", 7, (7, "Does the other person know?")), ("Nobody said this", 7, None)],
+    ids=["exact", "another-line", "over-two-lines", "invented"])
+def test_a_suggestion_survives_a_quote_from_the_line_beside_it(quote, anchor, kept):
+    from app.worker.clip_prompts import style_proposals
+    item = {"setup": 5, "anchor": anchor, "payoff": 7, "quote": quote, "reason": "It lands.", "needs_media": False}
+    if kept is None:
+        with pytest.raises(ValueError):
+            style_proposals(wire([item]), LINES_WITH_TIMES, (5, 7))
+        return
+    found = style_proposals(wire([item]), LINES_WITH_TIMES, (5, 7))
+    assert [(choice["anchor"], choice["quote"]) for choice in found] == [kept]
+    assert style_proposals(wire(found), LINES_WITH_TIMES, (5, 7)) == found  # A saved answer reads the same again.
+    if kept[0] != anchor or quote != kept[1]:  # Jobs planned before keep the strict rule.
+        with pytest.raises(ValueError):
+            style_proposals(wire([item]), [[row, section, text] for row, section, _, text in LINES_WITH_TIMES], (5, 7))
 
 
 def test_the_stills_of_the_best_moments_reach_the_ranking(look_job, enabled):
@@ -355,3 +386,30 @@ def test_a_moment_that_only_the_comments_name_is_compared_too(talk_job, repo, lo
     _, _, data, _ = talk_job(reviewer(kinds, discovery=discovery, evidence=evidence), clip_evidence_youtube_comments=True)
     assert kinds.count("evidence") == 1 and data["clip_evidence"]["applied"]
     assert data["style_review"]["compared"] == len(MOMENTS) and texts(data)[0] == BEST
+
+
+@pytest.mark.parametrize("part", ["discovery", "shortlist", "rank", "viewer", "fidelity"])
+def test_a_used_up_limit_waits_and_loses_nothing(scan_job, monkeypatch, part):
+    monkeypatch.setenv("CLIPR_CHATGPT_WAIT_HOURS", "6")
+    get_settings.cache_clear()
+    used_up, refused, answer = [True], [], reviewer()
+
+    def respond(contents, manifest):
+        if used_up[0] and (refused or kind_of(payload(contents)) == part):  # Once used up, every request is refused.
+            refused.append(contents)
+            raise ProviderError("provider_usage_limit", "Your ChatGPT limit is used up.", stage="model", status=429, retryable=True,
+                                retry_after_us=3600 * SECOND)
+        return answer(contents, manifest)
+
+    worker, job_id, calls = scan_job(respond, max_clips=3, focus_bytes=430, speech_lines=TALK, style_review=True)
+    worker.queue.settings = replace(worker.queue.settings, chatgpt_wait_hours=6)
+    worker.run_once()
+    job = worker.queue.repository.get_job(job_id)
+    assert job.state == "queued" and job.stages[2].state == "waiting_retry", job.errors
+    answered, used_up[0] = [call for call in calls if call not in refused], False
+    worker.queue.clock.advance(3601)
+    assert worker.run_once()
+    data = worker.queue.results(job_id)["selection"].data
+    assert data["style_review"]["complete"] and texts(data)[0] == BEST and len(data["candidates"]) == 3
+    # What was answered before the wait is not asked again.
+    assert all(calls.count(call) == 1 for call in answered)

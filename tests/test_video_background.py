@@ -26,6 +26,9 @@ from test_style_selection import payload
 from test_word_timing import loud_source
 from test_worker import finish, repo
 
+
+pytestmark = pytest.mark.usefixtures("earlier_selection")
+
 DESCRIPTION = """Mr. Beast Trapped iShowSpeed ft. Logan Paul, Fanum & XQC
 
 FOLLOW ME: https://twitter.com/someone

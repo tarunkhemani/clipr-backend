@@ -272,7 +272,9 @@ def lengthened_edges(dialogue, options, first, last, duration_us):
         return units[stop].source.end_us - units[start].source.start_us
 
     original = length(first, last)
-    if not wanted - MOST_ADDED_US <= original < wanted:
+    # A length that the owner asked for is worth more lines: without them the moment is lost.
+    most = MOST_ADDED_US if options.min_duration_us == ANY_LENGTH_US else max(MOST_ADDED_US, wanted // 2)
+    if not wanted - most <= original < wanted:
         return None
     for step in (-1, 1):
         start, stop = first, last
@@ -282,7 +284,7 @@ def lengthened_edges(dialogue, options, first, last, duration_us):
                 break
         else:
             start, stop = clear_cut_edges(dialogue, start, stop)
-            if (length(start, stop) - original <= MOST_ADDED_US + 2_000_000
+            if (length(start, stop) - original <= most + 2_000_000
                     and valid_cut_edges(dialogue, options, start, stop, duration_us)):
                 return start, stop
     return None
