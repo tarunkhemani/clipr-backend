@@ -15,7 +15,7 @@ from app.domain.clip_evidence import ADAPTER_VERSIONS, EvidenceFixture, Evidence
 from app.domain.records import Asset, MediaMetadata, Provenance
 from app.domain.replay import ReplaySeries, replay_peaks
 from app.domain.video_background import video_background
-from app.domain.youtube import linked_part, part_link
+from app.domain.youtube import SITE_NAMES, linked_part, linked_video, part_link
 from app.media.assets import sha256_file
 from app.media.errors import MediaError
 from app.media.probe import LIGHT_CHECK_FROM_US, check_media, probe_media, validate_image, validate_media
@@ -235,7 +235,7 @@ class AssetService:
         # One memory for the whole program. Switched off, only a walk through saved checkpoints remembers.
         self._checks = _process_checks if get_settings().reuse_file_checks else FileChecks() if reuse_checkpoint_hashes else None
         self.early = None  # What a job can do while its picture is still on its way: see `head_start`.
-        self.video_details = None  # What YouTube said about the last video this service downloaded.
+        self.video_details = None  # What the site said about the last video this service downloaded.
         self.video_part = None  # Where that download really begins and ends, when it is only a part of its video.
 
     def _record(self, path, metadata, media_type, provenance, *, validator_version=VALIDATOR_VERSION):
@@ -342,19 +342,19 @@ class AssetService:
     @bounded_operation("youtube_import", resource="import", busy_code="imports_busy")
     def import_youtube(self, youtube_url, *, allow_fallback=True):
         from app.core.settings import get_settings
-        from app.media.youtube import (canonical_source_link, canonical_youtube_url, download_commons_copy, downloaded_video,
-                                       head_start, source_validation)
+        from app.media.youtube import canonical_source_link, download_commons_copy, downloaded_video, head_start, source_validation
         from app.providers.retry import ProviderError
 
-        # Sources are matched by their whole link, so the part stays in it. YouTube is only asked for the video.
-        link, url = canonical_source_link(youtube_url), canonical_youtube_url(youtube_url)
-        part = linked_part(link)
+        # Sources are matched by their whole link, so the part stays in it. The site is only asked for the video.
+        link = canonical_source_link(youtube_url)
+        video, part = linked_video(link), linked_part(link)
+        url = video.url
         started = time.monotonic()
         try:
             with (self.store.attempt() as attempt, head_start(self.store, self.early),
                   downloaded_video(attempt, url, **({"part": part} if part else {})) as (path, info, canonical, limits, validation_started)):
                 asset = self.import_owned(attempt, path, limits=limits, started=validation_started, require_video=True,
-                    provenance=Provenance(origin="provider", provider="youtube", source_identity=part_link(canonical, part)))
+                    provenance=Provenance(origin="provider", provider=video.site, source_identity=part_link(canonical, part)))
                 if part:
                     taken = info["part"]
                     self.video_part = {f"{name}_us": round(taken[name] * 1_000_000) for name in ("start", "end", "video_duration")}
@@ -370,7 +370,7 @@ class AssetService:
                 saved = self._saved_youtube_source(link, limits)
                 if saved is not None:
                     return saved
-            if settings.youtube_commons_fallback and not part:  # The copy there is always the whole video.
+            if settings.youtube_commons_fallback and video.site == "youtube" and not part:  # The copy there is always the whole video.
                 with self.store.attempt() as attempt:
                     result = download_commons_copy(attempt, url, limits, started)
                     if result is not None:
@@ -431,7 +431,7 @@ class AssetService:
         query = (sa.select(assets.c.id).join(paths, paths.c.path == assets.c.storage_key)
                  .where(paths.c.execution_id == job_id, paths.c.directory.is_(False),
                         assets.c.record["provenance"]["source_identity"].as_string() == url,
-                        assets.c.record["provenance"]["provider"].as_string() == "youtube",
+                        assets.c.record["provenance"]["provider"].as_string().in_(SITE_NAMES),
                         assets.c.record["provenance"]["origin"].as_string() == "provider",
                         assets.c.record["metadata"]["kind"].as_string() == "video",
                         assets.c.record["validator_version"].as_string().in_(SOURCE_VALIDATORS))

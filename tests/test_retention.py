@@ -100,12 +100,14 @@ def video_output(repo, clock, *, retain=False):
     return asset, path
 
 
-@pytest.mark.parametrize("kind", ["download", "part", "upload", "legacy", "shared", "no_candidates", "failed"])
+@pytest.mark.parametrize("kind", ["download", "part", "twitch", "upload", "legacy", "shared", "no_candidates", "failed"])
 def test_url_retention_owns_only_new_provider_downloads(repo, clock, kind):
     settings = replace(get_settings(), clip_output_retention_mode="enforce", expire_youtube_sources=True)
     queue = JobQueue(repo, settings=settings, clock=clock)
     service = RetentionService(repo, settings, clock)
     url = "https://www.youtube.com/watch?v=AbCdEfGhI_1" + ("#t=7200-14400" if kind == "part" else "")
+    if kind == "twitch":
+        url = "https://www.twitch.tv/videos/2960555530#t=7200-14400"
 
     def submit(key, **parameters):
         project = repo.create_project(ProjectCreate(name=key))
@@ -123,7 +125,7 @@ def test_url_retention_owns_only_new_provider_downloads(repo, clock, kind):
     path = repo.store.root / "uploads" / f"{aid}.mp4"
     path.write_bytes(b"saved source")
     provenance = (Provenance(origin="upload", source_identity=url) if kind == "upload" else
-                  Provenance(origin="provider", provider="youtube", source_identity=url))
+                  Provenance(origin="provider", provider="twitch" if kind == "twitch" else "youtube", source_identity=url))
     source = Asset(id=aid, sha256=sha256_file(path), size_bytes=path.stat().st_size, media_type="video/mp4",
         metadata=MediaMetadata(kind="video", duration_us=1000000, width=32, height=24), provenance=provenance,
         created_at=clock() - timedelta(seconds=int(kind == "legacy")), validated_at=clock(), validator_version=VALIDATOR_VERSION)

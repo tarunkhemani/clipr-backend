@@ -1,4 +1,4 @@
-"""Canonical single-video imports for YouTube links."""
+"""Canonical single-video imports for YouTube links and recorded Twitch streams."""
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, replace
@@ -14,7 +14,7 @@ import time
 from app.core.settings import BACKEND_ROOT, get_settings
 from app.domain.base import new_id
 from app.domain.replay import ReplaySeries
-from app.domain.youtube import linked_part, part_link, youtube_video_id
+from app.domain.youtube import linked_part, linked_video, on_twitch, part_link, youtube_video_id
 from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
@@ -26,9 +26,9 @@ from app.storage.repository import StoreError
 MAX_DOWNLOAD_RESULT_BYTES = 64 * 1024
 SOURCE_METADATA_FIELDS = ("id", "duration", "title", "live_status", "is_live", "channel", "description")
 MAX_DESCRIPTION = 5000  # YouTube's own limit.
-# After YouTube refused something or asked to slow down, videos come one piece at a time for this long.
+# After a site refused something or asked to slow down, its videos come one piece at a time for this long.
 CAREFUL_SECONDS = 60 * 60
-_careful_until = float("-inf")
+_careful_until = {}
 # The page waits for the length of a video before a job. One is asked at a time, and an answer is kept for a while.
 LENGTH_CHECK_SECONDS = 25
 LENGTH_KEPT_SECONDS, LENGTHS_KEPT = 30 * 60, 50
@@ -40,7 +40,7 @@ _early_files = ContextVar("clipr_early_files", default=None)
 def head_start(store, early):
     """Work that needs no picture, done beside the downloads in here, which then fetch the sound first.
 
-    `early.look(video)` gets the title and channel as soon as YouTube has named them. `early.listen(path, stopped)` gets a
+    `early.look(video)` gets the title and channel as soon as the site has named them. `early.listen(path, stopped)` gets a
     copy of the sound once the picture arrives. Whatever goes wrong is left to the usual steps, and never harms the import.
     """
     if early is None or not (early.looks or early.listens):
@@ -90,11 +90,11 @@ def head_start(store, early):
             thread.join()
 
 
-def pieces_at_once():
-    return 1 if time.monotonic() < _careful_until else get_settings().youtube_pieces
+def pieces_at_once(site="youtube"):
+    return 1 if time.monotonic() < _careful_until.get(site, float("-inf")) else get_settings().youtube_pieces
 
 
-def refused_by_youtube(error):
+def refused_by_site(error):
     return getattr(error, "status_code", None) in {403, 429} or error.code == "provider_verification_required"
 
 
@@ -106,9 +106,21 @@ def canonical_youtube_url(value):
     return f"https://www.youtube.com/watch?v={identifier}"
 
 
+def canonical_video_url(value):
+    """The one address of a linked video, from any site that Clipr downloads from."""
+    try:
+        return linked_video(value).url
+    except (AttributeError, TypeError, ValueError) as error:
+        if on_twitch(value):
+            raise StoreError("unsupported_twitch_link", "Use the link of a recorded Twitch stream, such as "
+                "https://www.twitch.tv/videos/123456789. Links to channels, live streams and Twitch clips do not work.", 400) from error
+        raise StoreError("invalid_youtube_url", "Use a link to one YouTube video or one recorded Twitch stream. "
+            "Playlist-only and channel links are unsupported.", 400) from error
+
+
 def canonical_source_link(value):
     """The canonical link of what a job uses: the video, or `...#t=start-end` for only a part of it."""
-    url, part = canonical_youtube_url(value), linked_part(value)
+    url, part = canonical_video_url(value), linked_part(value)
     if part and part[0] >= part[1]:
         raise StoreError("import_part_invalid", "The end of the chosen part must come after its start.", 422, stage="import")
     return part_link(url, part)
@@ -122,39 +134,40 @@ def clip_link(parameters):
         return canonical_source_link(url)
     if end is None:
         raise StoreError("import_part_invalid", "Choose where the part of the video ends.", 422, stage="import")
-    return canonical_source_link(part_link(canonical_youtube_url(url), (start or 0, end)))
+    return canonical_source_link(part_link(canonical_video_url(url), (start or 0, end)))
 
 
 def is_live(info):
-    """A stream that runs, will come, or that YouTube still processes."""
+    """A stream that runs, will come, or that the site still processes."""
     return bool(info.get("is_live") or info.get("is_upcoming") or info.get("live_status") in {"is_live", "is_upcoming", "post_live"})
 
 
 def validate_youtube_metadata(info, url, limits):
-    if not isinstance(info, dict) or info.get("_type", "video") != "video" or info.get("id") != url.rsplit("=", 1)[-1]:
-        raise StoreError("unsupported_youtube_source", "YouTube did not return the requested single video.")
+    video = linked_video(url)
+    if not isinstance(info, dict) or info.get("_type", "video") != "video" or info.get("id") != video.reported_id:
+        raise StoreError("unsupported_youtube_source", f"{video.name} did not return the requested single video.")
     if is_live(info):
         raise StoreError("unsupported_live_video", "Live, upcoming and still-processing streams are unsupported.")
     duration = info.get("duration")
     if not isinstance(duration, (int, float)) or isinstance(duration, bool) or not math.isfinite(duration) or duration <= 0:
-        raise StoreError("unknown_source_duration", "YouTube did not provide a usable video duration.")
+        raise StoreError("unknown_source_duration", f"{video.name} did not provide a usable video duration.")
     limits.check_duration(round(duration * 1_000_000))
     selected = info.get("requested_formats") or [info]
     estimates = [item.get("filesize") or item.get("filesize_approx") or 0 for item in selected]
     if any(not isinstance(size, (int, float)) or not math.isfinite(size) or size < 0 for size in estimates):
-        raise StoreError("invalid_source_metadata", "YouTube returned invalid size metadata.")
+        raise StoreError("invalid_source_metadata", f"{video.name} returned invalid size metadata.")
     limits.check_bytes(sum(estimates))
 
 
 def download_with_retry(attempt, youtube_url, *, limits, started, part=None):
     from app.providers.usage import request_with_retry
+    video = linked_video(youtube_url)
 
     def transfer(receipt):
         # A new extraction can select different tracks. Keep failed transfers out
         # of the next attempt's disk budget and keep only a completed file.
-        global _careful_until
         while True:
-            pieces = pieces_at_once()
+            pieces = pieces_at_once(video.site)
             try:
                 with attempt.store.attempt() as transfer_attempt:
                     path, info, url = download_into(transfer_attempt, youtube_url, limits=limits, started=started,
@@ -164,14 +177,14 @@ def download_with_retry(attempt, youtube_url, *, limits, started, part=None):
                     destination = source.replace(attempt.path(source.suffix.lower()))
                     return destination, info, url
             except MediaError as error:
-                if pieces == 1 or not refused_by_youtube(error):
+                if pieces == 1 or not refused_by_site(error):
                     raise
-                _careful_until = time.monotonic() + CAREFUL_SECONDS
+                _careful_until[video.site] = time.monotonic() + CAREFUL_SECONDS
                 if getattr(error, "status_code", None) != 403:
                     raise  # "Slow down" keeps its waiting time. The next try fetches one piece at a time.
 
     try:
-        return request_with_retry(transfer, "youtube", "source-download", stage="import",
+        return request_with_retry(transfer, video.site, "source-download", stage="import",
             requested_input_units=1, timeout_seconds=limits.remaining(started))
     except MediaError as error:
         if error.code not in {"process_timeout", "provider_retry_timeout", "import_timeout"}:
@@ -179,7 +192,7 @@ def download_with_retry(attempt, youtube_url, *, limits, started, part=None):
         from app.storage.resource_service import check_execution
         check_execution()  # Report the whole-job deadline if it expired first.
         raise StoreError("import_timeout",
-            f"The YouTube download reached its {limits.timeout_seconds}-second transfer limit before the file was complete.",
+            f"The {video.name} download reached its {limits.timeout_seconds}-second transfer limit before the file was complete.",
             408, stage="import", retryable=True) from error
 
 
@@ -269,16 +282,18 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1, 
     """`part`: the start and end, in seconds, of the only part to fetch. `info["part"]` then says where it really begins and ends."""
     from app.providers.retry import ProviderError, retry_timeout
     from app.providers.usage import current_recorder
-    url = canonical_youtube_url(youtube_url)
+    url = canonical_video_url(youtube_url)
+    video = linked_video(url)
     limits, settings = limits or ImportLimits.configured(youtube=True), get_settings()
+    cookies = settings.cookie_file if video.site == "youtube" else None  # They are YouTube's and go nowhere else.
     started = started if started is not None else time.monotonic()
     limits.check_disk(attempt.directory)
-    if settings.cookie_file and not settings.cookie_file.is_file():
+    if cookies and not cookies.is_file():
         raise StoreError("cookies_unavailable", "The configured YouTube cookie file is unavailable.", 503)
     request_path, result_path = Path(attempt.path(".json")), Path(attempt.path(".json"))
     template = str(attempt.directory / (new_id() + ".%(ext)s"))
     payload = {"url": url, "output_template": template, "result_path": str(result_path),
-               "ffmpeg": binary("ffmpeg"), "cookie_file": str(settings.cookie_file) if settings.cookie_file else None,
+               "ffmpeg": binary("ffmpeg"), "cookie_file": str(cookies) if cookies else None,
                "limits": asdict(limits), "pieces": pieces}
     if part:
         payload["part"] = list(part)
@@ -335,7 +350,7 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1, 
             last_advance = now
         elif now - last_advance >= settings.youtube_download_idle_seconds:
             raise StoreError("provider_timeout",
-                f"The YouTube download made no media progress for {settings.youtube_download_idle_seconds} seconds.",
+                f"The {video.name} download made no media progress for {settings.youtube_download_idle_seconds} seconds.",
                 408, stage="import", retryable=True)
         media_sizes = current_sizes
     process_error = None
@@ -348,14 +363,14 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1, 
             raise
         process_error = error
     if not result_path.is_file() or result_path.stat().st_size > MAX_DOWNLOAD_RESULT_BYTES:
-        raise StoreError("youtube_download_failed", "YouTube import failed before producing a validated result. Retry or upload a local file.", 502) from process_error
+        raise StoreError("youtube_download_failed", f"{video.name} import failed before producing a validated result. Retry or upload a local file.", 502) from process_error
     try:
         result = json.loads(result_path.read_text(encoding="utf-8"))
         if "error" in result:
             detail = result["error"]
             from app.core.observability import log_event
             provider_failure = detail["code"].startswith("provider_")
-            log_event("youtube_import_failed", stage="import", provider="youtube", code=detail["code"],
+            log_event("youtube_import_failed", stage="import", provider=video.site, code=detail["code"],
                       cause=result.get("cause"), status=detail.get("status") if provider_failure else None, outcome="failed")
             if provider_failure:
                 raise ProviderError(detail["code"], detail["message"], stage="import", status=detail.get("status"),
@@ -384,16 +399,18 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1, 
         limits.remaining(started)
         return path, metadata, url
     except (ValueError, KeyError, TypeError) as error:
-        raise StoreError("invalid_download_result", "YouTube did not produce a complete media file.", 502) from error
+        raise StoreError("invalid_download_result", f"{video.name} did not produce a complete media file.", 502) from error
 
 
 def read_details(attempt, youtube_url, *, timeout=60, run=partial(run_process, resource="import")):
-    """Ask YouTube about a video without downloading it."""
-    settings = get_settings()
+    """Ask the site about a video without downloading it."""
+    video, cookies = linked_video(youtube_url), get_settings().cookie_file
+    if video.site != "youtube" or not (cookies and cookies.is_file()):
+        cookies = None
     request_path, result_path = Path(attempt.path(".json")), Path(attempt.path(".json"))
-    request_path.write_text(json.dumps({"url": canonical_youtube_url(youtube_url), "details_only": True, "result_path": str(result_path),
+    request_path.write_text(json.dumps({"url": video.url, "details_only": True, "result_path": str(result_path),
         "output_template": str(attempt.directory / "details"), "ffmpeg": binary("ffmpeg"),
-        "cookie_file": str(settings.cookie_file) if settings.cookie_file and settings.cookie_file.is_file() else None,
+        "cookie_file": str(cookies) if cookies else None,
         "limits": asdict(ImportLimits.configured(youtube=True))}), encoding="utf-8")
     run([sys.executable, "-B", str(BACKEND_ROOT / "tools/download_source.py"), str(request_path)], timeout=timeout)
     try:
@@ -401,15 +418,15 @@ def read_details(attempt, youtube_url, *, timeout=60, run=partial(run_process, r
             raise ValueError
         return json.loads(result_path.read_text(encoding="utf-8"))["metadata"]
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise MediaError("invalid_download_result", "YouTube did not return this video's details.", stage="import") from error
+        raise MediaError("invalid_download_result", f"{video.name} did not return this video's details.", stage="import") from error
 
 
 def video_length(repository, youtube_url):
     """How long a video is, for the page to know before a job starts. Nothing is downloaded and no job has to wait for it."""
-    url = canonical_youtube_url(youtube_url)
+    url = canonical_video_url(youtube_url)
     for asset_id in repository.saved_youtube_source_ids(url):
         asset = repository.get_asset(asset_id)
-        if asset.provenance.provider == "youtube":  # The whole video is or was here. An upload can have another length.
+        if asset.provenance.provider == linked_video(url).site:  # The whole video is or was here. An upload can have another length.
             return {"duration_seconds": max(1, asset.metadata.duration_us // 1_000_000), "live": False, "title": None}
     if not _length_check.acquire(timeout=LENGTH_CHECK_SECONDS):
         raise MediaError("length_check_busy", "Another video is being checked. Try again.", stage="import", retryable=True)

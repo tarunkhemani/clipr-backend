@@ -1,5 +1,6 @@
 """Private yt-dlp child. Its parent owns the deadline, process tree and directory."""
 from dataclasses import replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.domain.replay import ReplaySeries
+from app.domain.youtube import linked_video
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits, fits_full_hd
 from app.media.process import run_supervised
@@ -34,7 +36,7 @@ def wait_seconds(n):
     return min(LONGEST_WAIT, 2 ** n)
 
 
-def youtube_failure(error, *, transferring=False):
+def youtube_failure(error, *, transferring=False, site="YouTube"):
     from yt_dlp.networking.exceptions import CertificateVerifyError, TransportError
     from yt_dlp.utils import ContentTooShortError, DownloadError, ExtractorError, PostProcessingError
 
@@ -42,50 +44,55 @@ def youtube_failure(error, *, transferring=False):
     for item in chain:
         if isinstance(item, MediaError):
             return item
+        # Before the HTTP status, which only says that something was refused.
+        if isinstance(item, ExtractorError) and "subscriber-only" in item.orig_msg.casefold():
+            return ProviderError("provider_subscribers_only",
+                f"This {site} recording is only for subscribers of the channel, so Clipr cannot download it. Choose another recording or upload the video file.",
+                stage="import")
     failure = provider_error(error, stage="import")
     status = failure.status_code
     code = failure.code
     if status in {401, 403}:
-        message = "YouTube denied the import request. Clipr could not download the source video."
+        message = f"{site} denied the import request. Clipr could not download the source video."
     elif status in {404, 410}:
         code = "provider_source_unavailable"
-        message = ("YouTube could not supply a required part of this video. Try importing again or upload the video file."
-                   if transferring else "This YouTube video is unavailable. Check that the link opens or upload the video file.")
+        message = (f"{site} could not supply a required part of this video. Try importing again or upload the video file."
+                   if transferring else f"This {site} video is unavailable. Check that the link opens or upload the video file.")
     elif status == 429:
-        message = "YouTube is limiting downloads. Clipr can retry after the waiting period."
+        message = f"{site} is limiting downloads. Clipr can retry after the waiting period."
     elif status is not None:
-        message = f"YouTube returned HTTP {status} during import. Try again or upload the video file."
+        message = f"{site} returned HTTP {status} during import. Try again or upload the video file."
     elif any(isinstance(item, PostProcessingError) for item in chain):
         code = "provider_media_merge_failed"
-        message = "Clipr could not assemble the downloaded YouTube audio and video. Try importing again or upload the video file."
+        message = f"Clipr could not assemble the downloaded {site} audio and video. Try importing again or upload the video file."
     elif any(isinstance(item, CertificateVerifyError) for item in chain):
-        return ProviderError("provider_request_failed", "Clipr could not verify the secure connection to YouTube.", stage="import")
+        return ProviderError("provider_request_failed", f"Clipr could not verify the secure connection to {site}.", stage="import")
     elif (any(isinstance(item, TransportError) for item in chain)
           and any(isinstance(item, PermissionError) for item in chain)):
         return ProviderError("provider_network_blocked",
-            "This Clipr process cannot connect to YouTube because its outbound network access is blocked.", stage="import")
+            f"This Clipr process cannot connect to {site} because its outbound network access is blocked.", stage="import")
     elif code == "provider_timeout":
-        message = "YouTube stopped responding during import. Clipr can retry the download."
+        message = f"{site} stopped responding during import. Clipr can retry the download."
     elif (code == "provider_connection" or any(isinstance(item, (TransportError, ContentTooShortError, ConnectionError)) for item in chain)
             or (transferring and isinstance(error, DownloadError) and "[download] Got error:" in str(error))):
         # yt-dlp can discard the transport exception after exhausting its read retries.
-        return ProviderError("provider_connection", "The YouTube transfer was interrupted before the video was complete.",
+        return ProviderError("provider_connection", f"The {site} transfer was interrupted before the video was complete.",
                              stage="import", retryable=True)
     elif any(isinstance(item, ExtractorError) and "requested format is not available" in item.orig_msg.lower() for item in chain):
         code = "provider_format_unavailable"
-        message = "YouTube did not offer a video format Clipr could import. Upload the video file."
+        message = f"{site} did not offer a video format Clipr could import. Upload the video file."
     elif any(isinstance(item, ExtractorError) and "confirm you're not a bot" in
              item.orig_msg.casefold().replace("’", "'") for item in chain):
         return ProviderError("provider_verification_required",
-            "YouTube asked this server to verify it is human. Upload a copy of the video to find clips with your saved settings.",
+            f"{site} asked this server to verify it is human. Upload a copy of the video to find clips with your saved settings.",
             stage="import")
     elif any(isinstance(item, ExtractorError) and item.expected for item in chain):
         code = "provider_source_unavailable"
-        message = "YouTube did not make this video available. Check that the link opens or upload the video file."
+        message = f"{site} did not make this video available. Check that the link opens or upload the video file."
     elif transferring:
-        message = "The YouTube download ended before Clipr received a complete video. Try importing again or upload the video file."
+        message = f"The {site} download ended before Clipr received a complete video. Try importing again or upload the video file."
     else:
-        message = "Clipr could not read the video details from YouTube. Try importing again or upload the video file."
+        message = f"Clipr could not read the video details from {site}. Try importing again or upload the video file."
     return ProviderError(code, message, stage="import", status=status, retryable=failure.retryable,
                          retry_after_us=failure.retry_after_us)
 
@@ -221,7 +228,9 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     from yt_dlp.postprocessor.common import PostProcessor
     from yt_dlp.postprocessor.ffmpeg import FFmpegMergerPP
     from yt_dlp.utils import DownloadError
-    limits = ImportLimits(**payload["limits"])
+    video, limits = linked_video(payload["url"]), ImportLimits(**payload["limits"])
+    site_failure = partial(youtube_failure, site=video.name)
+    cookie_file = payload.get("cookie_file") if video.site == "youtube" else None  # Never for another site.
     directory = Path(payload["output_template"]).parent
     received, finished = {}, []
     tracks_seen, fractions, shares = [], {}, [1]
@@ -237,7 +246,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     def hand_over(event):
         """Give the parent its own copy of the sound, once the picture really arrives.
 
-        If YouTube refuses the picture, other tracks are taken, and their sound can differ.
+        If the site refuses the picture, other tracks are taken, and their sound can differ.
         """
         nonlocal sound_path, whole_sound
         kind = track_kind(event.get("info_dict") or {})
@@ -340,7 +349,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                 # Metadata extraction can try alternate endpoints. For selected media,
                 # leave range negotiation (416) and ordinary transfer retries to yt-dlp.
                 if transferring and error.status != 416:
-                    failure = http_failures[error.status] = youtube_failure(error, transferring=True)
+                    failure = http_failures[error.status] = site_failure(error, transferring=True)
                     if not failure.retryable or error.status == 429 or failure.retry_after_us is not None:
                         error.close()
                         raise failure from error
@@ -359,13 +368,19 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                "max_filesize": limits.max_bytes or None, "progress_hooks": [progress], "overwrites": False,
                "postprocessor_args": {"ffmpeg": ["-threads", "2"]}}
     def downloader(params, *, cookies=True):
-        if cookies and payload.get("cookie_file"):
+        if cookies and cookie_file:
             # yt-dlp writes its jar on close. Keep it out of shared media and
             # give each attempt (including the playlist retry) a fresh stream.
             from io import StringIO
-            jar = StringIO(Path(payload["cookie_file"]).read_text(encoding="utf-8-sig"))
+            jar = StringIO(Path(cookie_file).read_text(encoding="utf-8-sig"))
             params = {**params, "cookiefile": jar}
         return SourceDownloader(params)
+
+    def ask_details(ydl):
+        info = with_retries(lambda: ydl.extract_info(payload["url"], download=False))
+        if video.site == "twitch" and isinstance(info, dict) and info.get("uploader"):
+            info = {**info, "channel": info["uploader"]}  # Twitch names the streamer only there.
+        return info
 
     def only_the_part(ydl, tracks):
         """Give each track a playlist with the pieces of the part, which yt-dlp then reads instead of the full one."""
@@ -410,11 +425,11 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         shares = track_shares(chosen, duration)
         if limits.full_hd_only and not tracks:
             raise StoreError("youtube_format_unavailable",
-                "YouTube did not offer a video with audio at 1080p or lower within the import limits.", 422, stage="import")
+                f"{video.name} did not offer a video with audio at 1080p or lower within the import limits.", 422, stage="import")
         if part:
             if not tracks:
                 raise StoreError("youtube_format_unavailable",
-                    "YouTube did not offer this video in pieces, so Clipr cannot fetch only a part of it.", 422, stage="import")
+                    f"{video.name} did not offer this video in pieces, so Clipr cannot fetch only a part of it.", 422, stage="import")
             http_failures.clear()
             transferring = True
             try:
@@ -422,7 +437,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             except MediaError:
                 raise
             except Exception as error:
-                raise youtube_failure(error, transferring=True) from error
+                raise site_failure(error, transferring=True) from error
         if tracks:
             info = {**info, "formats": tracks}
             info.pop("requested_formats", None)  # yt-dlp reselects from these tracks before transfer.
@@ -447,9 +462,9 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             for status, failure in http_failures.items():
                 if isinstance(error, DownloadError) and f"Got error: HTTP Error {status}:" in str(error):
                     raise failure from error
-            raise youtube_failure(error, transferring=True) from error
+            raise site_failure(error, transferring=True) from error
         if len(finished) != 1:
-            raise StoreError("invalid_download_result", "YouTube did not finish exactly one media file.", 502)
+            raise StoreError("invalid_download_result", f"{video.name} did not finish exactly one media file.", 502)
         metadata = {key: processed.get(key) for key in SOURCE_METADATA_FIELDS}
         if isinstance(metadata["description"], str):
             metadata["description"] = metadata["description"][:MAX_DESCRIPTION]
@@ -471,14 +486,14 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             try:
                 return ask()
             except Exception as error:
-                failure = youtube_failure(error)
-                # Only a lost connection. An answer from YouTube, also a refusal, is not repeated here.
+                failure = site_failure(error)
+                # Only a lost connection. An answer from the site, also a refusal, is not repeated here.
                 if getattr(failure, "code", None) != "provider_connection" or failures >= DETAIL_TRIES:
                     raise
             sleep(wait_seconds(failures))
 
     with downloader(options) as ydl:
-        info = with_retries(lambda: ydl.extract_info(payload["url"], download=False))
+        info = ask_details(ydl)
         if payload.get("details_only"):
             return {"metadata": {**public_details(info), "duration": info.get("duration"), "live": is_live(info)}}
         if part:
@@ -487,7 +502,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         # Direct streams are far too slow to begin in the middle.
         tracks = source_formats(info, limits.max_bytes, hls_only=bool(part), full_hd_only=limits.full_hd_only)
         try:
-            if tracks or not (part and payload.get("cookie_file")):
+            if tracks or not (part and cookie_file):
                 return download(ydl, info, tracks)
             playlists = None
         except ProviderError as error:
@@ -502,7 +517,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         # With cookies YouTube can offer direct streams only, and without them also playlists.
         with downloader(options, cookies=False) as ydl:
             try:
-                info, start, end = part_of(with_retries(lambda: ydl.extract_info(payload["url"], download=False)), part, payload["url"], limits)
+                info, start, end = part_of(ask_details(ydl), part, payload["url"], limits)
                 tracks = source_formats(info, limits.max_bytes, hls_only=True, full_hd_only=limits.full_hd_only)
             except Exception:
                 tracks = None  # The answer with cookies says more than a refusal without them.
@@ -518,7 +533,11 @@ def main():
     try:
         result = perform(payload)
     except Exception as error:
-        failure = youtube_failure(error)
+        try:
+            site = linked_video(payload["url"]).name
+        except (KeyError, ValueError):
+            site = "YouTube"
+        failure = youtube_failure(error, site=site)
         status = failure.status_code if isinstance(failure, ProviderError) else getattr(failure, "status", 422)
         cause = next((item for item in error_chain(error) if not isinstance(item, (MediaError, DownloadError))), error)
         result = {"error": {**failure.public(), "stage": "import", "status": status}, "cause": type(cause).__name__}

@@ -12,6 +12,7 @@ from app.domain.proxy import AnalysisProxy
 from app.domain.speech import SpeechAnalysis
 from app.domain.narration import Narration
 from app.domain.timeline import EditSnapshot
+from app.domain.youtube import SOURCE_PROVIDERS
 from app.media.errors import MediaError
 from app.storage import tables as t
 from app.storage.database import begin_writing
@@ -137,7 +138,7 @@ class Repository:
             query = sa.select(t.assets.c.record).where(t.assets.c.record["sha256"].as_string() == checksum,
                 t.assets.c.record["metadata"]["kind"].as_string().in_(["audio", "video"]),
                 sa.or_(t.assets.c.record["provenance"]["origin"].as_string() == "upload",
-                       t.assets.c.record["provenance"]["provider"].as_string().in_(["youtube", "wikimedia_commons"])))
+                       t.assets.c.record["provenance"]["provider"].as_string().in_(SOURCE_PROVIDERS)))
             if self.database.retention_ready:
                 journal = t.retention_objects
                 query = query.where(~sa.exists().where(journal.c.asset_id == t.assets.c.id,
@@ -160,7 +161,7 @@ class Repository:
             return connection.execute(query).scalars().all()
 
     def video_background(self, asset_id):
-        """What YouTube said about a source, as saved by the job that downloaded it."""
+        """What the site said about a source, as saved by the job that downloaded it."""
         return self._import_detail(asset_id, "video")
 
     def source_part(self, asset_id):

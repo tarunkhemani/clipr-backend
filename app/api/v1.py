@@ -277,14 +277,14 @@ async def upload_clip_source(request: Request, repo: Repo):
 
 
 @router.post("/jobs/{job_id}/source-upload", response_model=Asset, status_code=201, tags=["jobs"],
-             description="Supply the original video for a failed YouTube import. Submit its asset ID with the failed job ID to resume automatic clip selection.",
+             description="Supply the original video for a failed link import. Submit its asset ID with the failed job ID to resume automatic clip selection.",
              openapi_extra=upload_body())
 async def upload_job_source(job_id: Id, request: Request, repo: Repo):
     job = repo.get_job(job_id)
     plan = JobQueue(repo).plan_for(job_id)
     if (job.kind != "clip_extraction" or job.state != "failed" or not plan or not plan.parameters.get("url")
             or not any(stage.name == "import" and stage.state == "failed" for stage in job.stages)):
-        raise StoreError("clip_source_job_mismatch", "Choose a clip job whose YouTube import failed.", 409)
+        raise StoreError("clip_source_job_mismatch", "Choose a clip job whose video download failed.", 409)
     return await receive_clip_source(request, repo, source_identity=plan.parameters["url"])
 
 
@@ -293,7 +293,7 @@ class YouTubeImport(Versioned):
 
 
 @router.post("/assets/youtube", response_model=Asset, status_code=201, tags=["assets"],
-             description="Import one YouTube video after metadata preflight, with bounded bytes, duration, disk use and elapsed time. Network availability is not guaranteed.")
+             description="Import one YouTube video or recorded Twitch stream after metadata preflight, with bounded bytes, duration, disk use and elapsed time. Network availability is not guaranteed.")
 async def import_youtube(body: YouTubeImport, request: Request, repo: Repo):
     url = canonical_source_link(body.url)
     async with import_slot(request.app, operation="youtube_import"):

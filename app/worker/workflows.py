@@ -19,7 +19,7 @@ from app.domain.records import ErrorDetail, Provenance, Stage
 from app.domain.speech import TranscriptionRequest
 from app.domain.timeline import Interval, ScriptWord
 from app.domain.video_background import spelling_hint, video_background, with_note
-from app.domain.youtube import linked_part
+from app.domain.youtube import linked_part, linked_video
 from app.domain.hashing import digest
 from app.media.errors import MediaError, public_error
 from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION
@@ -63,7 +63,7 @@ def narration(context):
 
 
 def clip_background(context):
-    """What the job knows about its video: YouTube's details and the owner's note."""
+    """What the job knows about its video: the site's details and the owner's note."""
     plan = context.claim.plan
     if "clip_background" not in plan.versions:
         return None
@@ -1077,13 +1077,13 @@ def creation_status(queue, job):
         elif current.progress >= IMPORT_CHECK_FROM:
             message = "Download complete. Checking the video and audio."
         else:
-            message = "Downloading video from YouTube."
+            message = f"Downloading video from {linked_video(plan.parameters['url']).name}."
     else:
         message = ("Queued for " if job.state == "queued" else "Processing ") + current.name.replace("_", " ") + "."
     waiting_for = job.waiting_for
     if job.state == "queued" and not job.cancel_requested_at and queue.waiting_for_space(job.id):
         waiting_for, message = "storage", "Waiting for free space. The job starts by itself when there is room."
-        if last_error and last_error.code == STORAGE_WAIT:  # YouTube has named the size.
+        if last_error and last_error.code == STORAGE_WAIT:  # The site has named the size.
             message = message.replace(" The job", f" This video needs about {gigabytes(queue.admission.needed_bytes(job.id))} while it downloads. The job", 1)
     elif message == f"Queued for {current.name.replace('_', ' ')}." and (ahead := queue.jobs_ahead(job.id)):
         message = f"In line. {ahead} other job{'s go' if ahead > 1 else ' goes'} first, then this one starts by itself."

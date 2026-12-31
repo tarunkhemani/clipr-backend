@@ -19,6 +19,7 @@ from app.core.settings import get_settings
 from app.domain.base import new_id, utc_now
 from app.domain.records import Asset
 from app.domain.retention import AssetLifecycle, RetentionStatus
+from app.domain.youtube import SOURCE_PROVIDERS
 from app.media.errors import MediaError
 from app.storage import tables as t
 from app.storage.database import begin_writing
@@ -152,7 +153,7 @@ class RetentionService:
                 continue
             asset, key = assets[source]
             provenance = asset.provenance
-            if (provenance.origin != "provider" or provenance.provider not in {"youtube", "wikimedia_commons"}
+            if (provenance.origin != "provider" or provenance.provider not in SOURCE_PROVIDERS
                     or asset.metadata.kind != "video" or not params.get("url")
                     or provenance.source_identity != params["url"]
                     or not re.fullmatch(rf"uploads/{source}\.[a-zA-Z0-9]+", key)):
@@ -718,7 +719,7 @@ class RetentionService:
         policy = {}
         if self.settings.clip_output_retention_mode == "enforce":
             interval = min(interval, 60)
-            scope = ("Clips outputs and new YouTube downloads" if self.settings.expire_youtube_sources
+            scope = ("Clips outputs and new video downloads" if self.settings.expire_youtube_sources
                      else "Time-limited Clips outputs")
             policy["policy"] = (f"{scope} expire 20 minutes after completion. "
                                 "Cleanup waits for other consumers and active work.")

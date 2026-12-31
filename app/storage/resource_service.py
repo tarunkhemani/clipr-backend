@@ -23,6 +23,7 @@ from app.core.observability import committed_logs, current_trace_id, log_event, 
 from app.domain.base import new_id, utc_now
 from app.domain.execution import ExecutionCall, ExecutionUsage, ResourceStatus
 from app.domain.records import Asset
+from app.domain.youtube import SOURCE_PROVIDERS
 from app.storage import tables as t
 from app.storage.database import begin_writing, is_busy, patient_writes
 from app.storage.repository import StoreError
@@ -154,7 +155,7 @@ class ResourceService:
                         same_source = asset.provenance.origin == "upload"
                     else:
                         same_source = asset.provenance.source_identity == url and (
-                            asset.provenance.origin == "upload" or asset.provenance.provider in {"youtube", "wikimedia_commons"})
+                            asset.provenance.origin == "upload" or asset.provenance.provider in SOURCE_PROVIDERS)
                     if asset.metadata.kind == "video" and same_source:
                         duration = ((asset.metadata.duration_us or 0) + 999_999) // 1_000_000
                         timeout = min(ceiling, max(timeout, duration, self.settings.saved_youtube_job_min_seconds))

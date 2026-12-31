@@ -232,7 +232,7 @@ def test_four_pieces_survive_a_short_drop_and_stop_at_a_refusal(environment, med
                                                (500, "provider_unavailable", False)])
 def test_after_a_refusal_pieces_come_one_at_a_time_for_an_hour(environment, monkeypatch, status, code, again):
     asked = []
-    monkeypatch.setattr(youtube, "_careful_until", float("-inf"))
+    monkeypatch.setattr(youtube, "_careful_until", {})
     monkeypatch.setattr(youtube, "get_settings", lambda: replace(get_settings(), youtube_pieces=4))
     monkeypatch.setattr("app.providers.retry.delay_us", lambda *_, **__: 0)
 

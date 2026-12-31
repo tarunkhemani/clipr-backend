@@ -15,6 +15,7 @@ from app.core.settings import initialize_storage
 from app.domain.base import Id
 from app.domain.clip_review import ClipOutputOptions
 from app.domain.drafts import ClipRequest
+from app.media.youtube import canonical_youtube_url
 from app.storage import tables
 from app.storage.clip_output_service import ClipOutputService
 from app.storage.database import Database
@@ -23,6 +24,12 @@ from app.storage.repository import Repository, StoreError
 from app.worker.workflows import creation_status
 
 WEB = Path(__file__).with_name("web")
+
+
+def youtube_only(body):
+    """Other sites are only for the owner's own app."""
+    canonical_youtube_url(body.youtube_url)
+    return body.youtube_url
 
 
 class Submission(ClipRequest):
@@ -150,7 +157,7 @@ def create_app(settings, *, per_visitor=3, per_network=12):
     def submit(request: Request, body: Submission):
         owner = visitor(request)
         jobs = request.app.state.jobs
-        parameters = {"url": body.youtube_url,
+        parameters = {"url": youtube_only(body),
                       **body.model_dump(exclude={"submission_id", "youtube_url", "layout"})}
         if body.layout is not None and body.include_gameplay is not None and (body.layout == "arcade") != body.include_gameplay:
             raise StoreError("invalid_clip_layout", "Choose one layout for these clips.", 422)
