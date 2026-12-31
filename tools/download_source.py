@@ -358,8 +358,8 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                "file_access_retries": 0, "concurrent_fragment_downloads": payload.get("pieces", 1),
                "max_filesize": limits.max_bytes or None, "progress_hooks": [progress], "overwrites": False,
                "postprocessor_args": {"ffmpeg": ["-threads", "2"]}}
-    def downloader(params):
-        if payload.get("cookie_file"):
+    def downloader(params, *, cookies=True):
+        if cookies and payload.get("cookie_file"):
             # yt-dlp writes its jar on close. Keep it out of shared media and
             # give each attempt (including the playlist retry) a fresh stream.
             from io import StringIO
@@ -486,7 +486,9 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         # Direct streams are far too slow to begin in the middle.
         tracks = source_formats(info, limits.max_bytes, hls_only=bool(part), full_hd_only=limits.full_hd_only)
         try:
-            return download(ydl, info, tracks)
+            if tracks or not (part and payload.get("cookie_file")):
+                return download(ydl, info, tracks)
+            playlists = None
         except ProviderError as error:
             # Some advertised direct streams refuse the media request. Retry
             # once with complete playlists in a distinct path owned by this attempt.
@@ -495,6 +497,15 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             playlists = source_formats(info, limits.max_bytes, hls_only=True, full_hd_only=limits.full_hd_only)
             if not playlists:
                 raise
+    if not playlists:
+        # With cookies YouTube can offer direct streams only, and without them also playlists.
+        with downloader(options, cookies=False) as ydl:
+            try:
+                info, start, end = part_of(with_retries(lambda: ydl.extract_info(payload["url"], download=False)), part, payload["url"], limits)
+                tracks = source_formats(info, limits.max_bytes, hls_only=True, full_hd_only=limits.full_hd_only)
+            except Exception:
+                tracks = None  # The answer with cookies says more than a refusal without them.
+            return download(ydl, info, tracks)
     with downloader({**options, "outtmpl": str(directory / "playlist-%(ext)s")}) as ydl:
         return download(ydl, info, playlists)
 

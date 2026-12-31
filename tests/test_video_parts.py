@@ -142,6 +142,32 @@ def test_a_part_is_never_fetched_from_direct_streams(environment, tracks):
         assert caught.value.code == "youtube_format_unavailable" and not asked
 
 
+@pytest.mark.parametrize("without", ["playlists", "refused"])
+def test_when_cookies_bring_no_playlists_the_part_is_asked_for_without_them(environment, tracks, tmp_path, without):
+    import yt_dlp
+    from tools.download_source import perform
+    cookies, asked_with = tmp_path / "cookies.txt", []
+    cookies.write_text("# Netscape HTTP Cookie File\n", "utf8")
+    with AssetStore().attempt() as attempt, server(tracks) as (address, asked):
+        class Local(yt_dlp.YoutubeDL):
+            def extract_info(self, url, download):
+                asked_with.append(bool(self.params.get("cookiefile")))
+                if not asked_with[-1] and without == "refused":
+                    raise yt_dlp.utils.ExtractorError("Sign in to confirm you're not a bot", expected=True)
+                direct = {"protocol": "https", "url": address + "/large.mp4"} if asked_with[-1] else {}
+                return {**INFO, "duration": SECONDS, "extractor": "youtube", "webpage_url": URL,
+                        "formats": [pieces("sound", address, **direct), pieces("picture", address, **direct)]}
+        payload = {"url": URL, "output_template": str(attempt.directory / "source.%(ext)s"), "ffmpeg": binary("ffmpeg"),
+                   "limits": asdict(ImportLimits()), "part": [21, 47], "cookie_file": str(cookies)}
+        if without == "refused":
+            with pytest.raises(MediaError) as caught:
+                perform(payload, factory=Local)
+            assert caught.value.code == "youtube_format_unavailable"
+        else:
+            assert perform(payload, factory=Local)["metadata"]["part"]["start"] == pytest.approx(20, abs=.01)
+        assert asked_with == [True, False] and "/large.mp4" not in asked
+
+
 def test_a_playlist_that_ends_early_or_is_refused_names_the_problem(environment, tracks):
     with AssetStore().attempt() as attempt, server(tracks) as (address, _):
         with pytest.raises(MediaError) as caught:
