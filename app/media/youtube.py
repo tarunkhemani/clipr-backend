@@ -1,11 +1,13 @@
 """Canonical single-video imports for YouTube links."""
 from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict, replace
 import hashlib
 import json
 import math
 from pathlib import Path
 import sys
+import threading
 import time
 
 from app.core.settings import BACKEND_ROOT, get_settings
@@ -16,7 +18,7 @@ from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
 from app.media.import_progress import IMPORT_CHECK_FROM, write_pieces
-from app.media.process import run_process
+from app.media.process import beside_import, process_scope, run_process
 from app.media.probe import binary
 from app.storage.repository import StoreError
 
@@ -26,6 +28,61 @@ MAX_DESCRIPTION = 5000  # YouTube's own limit.
 # After YouTube refused something or asked to slow down, videos come one piece at a time for this long.
 CAREFUL_SECONDS = 60 * 60
 _careful_until = float("-inf")
+_early_files = ContextVar("clipr_early_files", default=None)
+
+
+@contextmanager
+def head_start(store, early):
+    """Work that needs no picture, done beside the downloads in here, which then fetch the sound first.
+
+    `early.look(video)` gets the title and channel as soon as YouTube has named them. `early.listen(path, stopped)` gets a
+    copy of the sound once the picture arrives. Whatever goes wrong is left to the usual steps, and never harms the import.
+    """
+    if early is None or not (early.looks or early.listens):
+        yield
+        return
+    from app.core.observability import log_event
+    # `stopped`: the import is done, so nothing new is started. `broken`: it failed, so nobody waits for a search either.
+    stopped, broken = threading.Event(), threading.Event()
+    with store.attempt() as attempt:
+        details, sound = Path(attempt.path(".json")), Path(attempt.path(".mka"))
+
+        def arrived(path):
+            while not path.exists():
+                if stopped.wait(.2):
+                    return False
+            return True
+
+        def attempted(work, event):
+            started = time.monotonic()
+            try:
+                count = work()
+                log_event(event, stage="import", outcome="completed", item_count=count,
+                          duration_us=round((time.monotonic() - started) * 1_000_000))
+            except Exception as error:
+                if not stopped.is_set():
+                    log_event(event, stage="import", code=getattr(error, "code", None), cause=type(error).__name__, outcome="skipped")
+
+        def work():
+            if early.looks and arrived(details):
+                with process_scope(broken):
+                    attempted(lambda: early.look(json.loads(details.read_text(encoding="utf-8"))), "web_search_early")
+            if early.listens and arrived(sound):
+                with process_scope(stopped), beside_import():
+                    attempted(lambda: early.listen(sound, stopped), "sound_heard_early")
+
+        thread = threading.Thread(target=copy_context().run, args=(work,), name="clipr-head-start")
+        thread.start()
+        token = _early_files.set({**({"details_path": str(details)} if early.looks else {}), **({"sound_path": str(sound)} if early.listens else {})})
+        try:
+            yield
+        except BaseException:
+            broken.set()
+            raise
+        finally:
+            _early_files.reset(token)
+            stopped.set()  # A question that was sent is still answered: the next step needs that answer.
+            thread.join()
 
 
 def pieces_at_once():
@@ -192,6 +249,7 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1):
     payload = {"url": url, "output_template": template, "result_path": str(result_path),
                "ffmpeg": binary("ffmpeg"), "cookie_file": str(settings.cookie_file) if settings.cookie_file else None,
                "limits": asdict(limits), "pieces": pieces}
+    payload.update(_early_files.get() or {})
     recorder = current_recorder()
     progress_path = Path(attempt.path(".json")) if recorder else None
     if progress_path:

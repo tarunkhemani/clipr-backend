@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import threading
 import time
 
+from app.media.process import check_cancelled
 from app.storage.resource_service import check_execution
 
 
@@ -23,6 +24,7 @@ class Pacer:
                     break
                 left = self.seconds - (now - self._ended[0]) if self._ended else .5
             check_execution()
+            check_cancelled()
             self.sleep(min(.5, left))
         try:
             yield

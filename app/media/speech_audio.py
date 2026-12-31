@@ -134,6 +134,18 @@ class SourceSound:
             raise MediaError("transcription_audio_timing", "Prepared audio does not match the source timeline.", stage="transcription") from error
         return temporary
 
+    def measure(self):
+        """Take the length from the decoded sound. A sound without its video often states a wrong one, or none."""
+        self._open()
+        if self.file is None:
+            return None
+        with wave.open(str(self.file), "rb") as sound:
+            length_us = sound.getnframes() * 1_000_000 // 16_000
+        if not 0 < length_us < MAX_WHOLE_SOUND_US:
+            return None  # Perhaps cut off. The parts of such a long video are cut from the video itself.
+        self.duration_us = length_us
+        return length_us
+
     def part(self, attempt, interval):
         """A WAV file with exactly this interval. Time after the sound has ended is silent."""
         self._open()

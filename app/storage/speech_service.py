@@ -19,8 +19,8 @@ from app.domain.speech import CoverageGap, SpeechAnalysis, SpeechCoverage, Trans
 from app.domain.timeline import Interval, Transcript
 from app.media.errors import MediaError
 from app.media.probe import binary
-from app.media.process import run_process
-from app.media.speech_audio import AUDIO_VERSION, SourceSound
+from app.media.process import check_cancelled, run_process
+from app.media.speech_audio import AUDIO_VERSION, MAX_WHOLE_SOUND_US, SourceSound
 from app.media.speech_chunks import CHUNK_VERSION, MERGE_VERSION, complement, coverage_for, merge_chunks, plan_chunks, tail_repair_window
 from app.media.name_spelling import SPELLING_VERSION, SPELLING_WINDOW_US, SpellingPlan, doubtful_names, respell, respell_same
 from app.media.language_retry import LANGUAGE_RETRY_VERSION, SECOND_LANGUAGE, fill_gaps, in_hindi, keep_surer, speaks_hindi, weak_passages, without_inventions, worth_a_second_reading
@@ -34,7 +34,7 @@ from app.storage.asset_service import AssetService, RAW_SPEECH_VALIDATOR_VERSION
 from app.storage.proxy_service import ProxyService
 from app.storage.repository import StoreError
 from app.storage.resource_service import bounded_operation, capacity, check_execution, current_execution
-from app.storage.speech_replies import SpeechReplies, reply_key
+from app.storage.speech_replies import SpeechReplies, ending_keys, reply_key
 
 
 def coverage_error(chunks, planned=0):
@@ -446,22 +446,79 @@ class SpeechService:
             due = time.monotonic() + error.retry_after_us / 1_000_000
         while (left := due - time.monotonic()) > 0:
             check_execution()
+            check_cancelled()
             time.sleep(min(.5, left))
         return ask()
 
-    def _earlier_reply(self, key, request, interval, provider):
-        """What the provider answered to exactly this sound before, if it can still be read."""
-        body = self.replies.find(key, provider.limits.max_response_bytes)
-        if body is None:
-            return None
+    @staticmethod
+    def _readable(body, request, interval):
         try:
             normalize_response(body, analysis_id=new_id(), source_asset_id=new_id(), raw_asset_id=new_id(),
                 duration_us=interval.end_us - interval.start_us, source_start_us=interval.start_us,
                 requested_language=request.language, timing_conflicts=[])
         except MediaError:
-            return None
-        log_event("speech_reply_reused", stage="transcription", provider=provider.provider, model=provider.model, outcome="completed")
-        return body
+            return False
+        return True
+
+    def _earlier_reply(self, keys, request, interval, provider):
+        """What the provider answered to this sound before, if it can still be read."""
+        for key in keys:
+            body = self.replies.find(key, provider.limits.max_response_bytes)
+            if body is not None and self._readable(body, request, interval):
+                log_event("speech_reply_reused", stage="transcription", provider=provider.provider, model=provider.model, outcome="completed")
+                return body
+        return None
+
+    @staticmethod
+    def _reply_keys(audio_path, sound, interval, request, provider):
+        with wave.open(str(audio_path), "rb") as part:
+            samples = part.readframes(part.getnframes())
+        keys = [reply_key(hashlib.sha256(samples).hexdigest(), provider, language=request.language)]
+        if interval.end_us == sound.duration_us:
+            keys += ending_keys(samples, provider, language=request.language)
+        return keys
+
+    def listen_ahead(self, path, request, stopped):
+        """Transcribe the parts of a sound whose video is still on its way. Only the replies are kept.
+
+        `create` finds them later by the sound itself. If the sound in the finished video differs, it asks again.
+        Returns how many parts are ready.
+        """
+        provider, ready = self.provider, 0
+        execution = current_execution()
+        with self.store.attempt() as whole:
+            # The stated length is not used: a sound in pieces often names a wrong one.
+            sound = SourceSound(path, whole, duration_us=MAX_WHOLE_SOUND_US, limits=provider.limits)
+            duration = sound.measure()
+            for interval in plan_chunks(duration, provider.limits) if duration else ():
+                if stopped.is_set() or execution and execution.service.remaining_provider_requests(execution.record.id) < MIN_REQUESTS_LEFT:
+                    break
+                with self.store.attempt() as attempt:
+                    audio_path = sound.part(attempt, interval)
+                    keys = self._reply_keys(audio_path, sound, interval, request, provider)
+                    if self._earlier_reply(keys, request, interval, provider) is None:
+                        if hasattr(provider, "pack"):
+                            audio_path = provider.pack(audio_path)
+                        length = interval.end_us - interval.start_us
+                        body = self._ask(lambda receipt: self._transcribed(receipt, provider, audio_path, interval, request), provider, length).body
+                        if not self._usable(body, provider) or not self._readable(body, request, interval):
+                            continue  # The normal step asks again and reports it.
+                        for key in keys:
+                            self.replies.save(key, body)
+                    ready += 1
+        return ready
+
+    @staticmethod
+    def _usable(body, provider):
+        return isinstance(body, bytes) and 0 < len(body) <= provider.limits.max_response_bytes
+
+    @classmethod
+    def _transcribed(cls, receipt, provider, audio_path, interval, request):
+        response = provider.transcribe(AudioInput(audio_path, interval.end_us - interval.start_us,
+                                                  source_start_us=interval.start_us, language=request.language))
+        if cls._usable(response.body, provider):
+            receipt.report_json(response.body)
+        return response
 
     def _chunk(self, source, sound, request, proxy, interval, context, provider=None):
         provider = provider or self.provider
@@ -481,19 +538,13 @@ class SpeechService:
             with self.store.attempt() as attempt:
                 try:
                     audio_path = sound.part(attempt, interval)
-                    with wave.open(str(audio_path), "rb") as part:
-                        samples = hashlib.sha256(part.readframes(part.getnframes())).hexdigest()
-                    reply = reply_key(samples, provider, language=request.language)
-                    body = self._earlier_reply(reply, request, interval, provider) if "again" not in context else None
+                    keys = self._reply_keys(audio_path, sound, interval, request, provider)
+                    body = self._earlier_reply(keys, request, interval, provider) if "again" not in context else None
                     if body is None and hasattr(provider, "pack"):
                         audio_path = provider.pack(audio_path)
-                    def transcribe(receipt):
-                        response = provider.transcribe(AudioInput(audio_path, duration, source_start_us=interval.start_us, language=request.language))
-                        if isinstance(response.body, bytes) and 0 < len(response.body) <= provider.limits.max_response_bytes:
-                            receipt.report_json(response.body)
-                        return response
-                    response = ProviderResponse(body) if body else self._ask(transcribe, provider, duration)
-                    if not isinstance(response.body, bytes) or not response.body or len(response.body) > provider.limits.max_response_bytes:
+                    response = ProviderResponse(body) if body else self._ask(
+                        lambda receipt: self._transcribed(receipt, provider, audio_path, interval, request), provider, duration)
+                    if not self._usable(response.body, provider):
                         raise MediaError("invalid_provider_response", "The provider response is empty or exceeds the local limit.", stage="transcription")
                     temporary = Path(attempt.path(".bin"))
                     temporary.write_bytes(response.body)
@@ -511,7 +562,8 @@ class SpeechService:
                         requested_language=request.language, timing_conflicts=conflicts)
                     outcome = "speech" if transcript else "no_speech"
                     if body is None:
-                        self.replies.save(reply, response.body)
+                        for key in keys:
+                            self.replies.save(key, response.body)
                 except StoreError:
                     raise
                 except MediaError as failure:

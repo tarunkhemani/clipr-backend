@@ -232,6 +232,7 @@ class AssetService:
         self.repository, self.store = repository, repository.store
         # One memory for the whole program. Switched off, only a walk through saved checkpoints remembers.
         self._checks = _process_checks if get_settings().reuse_file_checks else FileChecks() if reuse_checkpoint_hashes else None
+        self.early = None  # What a job can do while its picture is still on its way: see `head_start`.
         self.video_details = None  # What YouTube said about the last video this service downloaded.
 
     def _record(self, path, metadata, media_type, provenance, *, validator_version=VALIDATOR_VERSION):
@@ -336,13 +337,13 @@ class AssetService:
     @bounded_operation("youtube_import", resource="import", busy_code="imports_busy")
     def import_youtube(self, youtube_url, *, allow_fallback=True):
         from app.core.settings import get_settings
-        from app.media.youtube import canonical_youtube_url, download_commons_copy, downloaded_video, source_validation
+        from app.media.youtube import canonical_youtube_url, download_commons_copy, downloaded_video, head_start, source_validation
         from app.providers.retry import ProviderError
 
         url = canonical_youtube_url(youtube_url)
         started = time.monotonic()
         try:
-            with self.store.attempt() as attempt, downloaded_video(attempt, url) as (path, info, canonical, limits, validation_started):
+            with self.store.attempt() as attempt, head_start(self.store, self.early), downloaded_video(attempt, url) as (path, info, canonical, limits, validation_started):
                 asset = self.import_owned(attempt, path, limits=limits, started=validation_started, require_video=True,
                     provenance=Provenance(origin="provider", provider="youtube", source_identity=canonical))
                 self._save_replay_fixture(attempt, asset, info.get("synthetic_replay"))

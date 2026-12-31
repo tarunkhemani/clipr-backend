@@ -81,6 +81,8 @@ class Settings:
     failure_details_days: int = 14
     # Parts of one video that are transcribed at the same time.
     transcription_requests: int = 2
+    # Fetch the sound of a link first, and transcribe it while the picture is still on its way.
+    transcribe_while_downloading: bool = True
     # Compare every moment that was found, and check only the winners. False compares at most 12, as before.
     clip_compare_all: bool = True
     # Tell the finder when each line starts, and complete a cut that is slightly too short.
@@ -326,6 +328,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         clip_doubtful_lines=boolean("CLIPR_CLIP_DOUBTFUL_LINES", Settings.clip_doubtful_lines),
         selection_requests=bounded("CLIPR_SELECTION_REQUESTS", Settings.selection_requests, 1, 2),
         keep_web_notes_days=bounded("CLIPR_KEEP_WEB_NOTES_DAYS", Settings.keep_web_notes_days, 0, 30),
+        transcribe_while_downloading=boolean("CLIPR_TRANSCRIBE_WHILE_DOWNLOADING", Settings.transcribe_while_downloading),
         transcription_requests=bounded("CLIPR_TRANSCRIPTION_REQUESTS", Settings.transcription_requests, 1, 4),
         keep_transcripts_days=bounded("CLIPR_KEEP_TRANSCRIPTS_DAYS", Settings.keep_transcripts_days, 0, 90),
         provider_retry_attempts=bounded("CLIPR_PROVIDER_RETRY_ATTEMPTS", 3, 1, 5),

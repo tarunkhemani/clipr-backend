@@ -1,6 +1,8 @@
 """Private yt-dlp child. Its parent owns the deadline, process tree and directory."""
 import json
+import os
 from pathlib import Path
+import shutil
 import sys
 from threading import Lock
 from time import monotonic, sleep
@@ -186,10 +188,15 @@ def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
     return None
 
 
+def public_details(info):
+    return {key: info[key][:MAX_DESCRIPTION] for key in ("title", "channel", "description") if isinstance(info.get(key), str)}
+
+
 def perform(payload, factory=None, *, synthetic_replay=False):
     import yt_dlp
     from yt_dlp.networking.exceptions import HTTPError
     from yt_dlp.postprocessor.common import PostProcessor
+    from yt_dlp.postprocessor.ffmpeg import FFmpegMergerPP
     from yt_dlp.utils import DownloadError
     limits = ImportLimits(**payload["limits"])
     directory = Path(payload["output_template"]).parent
@@ -199,6 +206,28 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     reported_at = announced = 0
     progress_lock = Lock()  # Pieces that arrive together report from their own threads.
     progress_path = payload.get("progress_path")
+    sound_path = Path(payload["sound_path"]) if payload.get("sound_path") else None
+    whole_sound = None
+
+    def hand_over(event):
+        """Give the parent its own copy of the sound, once the picture really arrives.
+
+        If YouTube refuses the picture, other tracks are taken, and their sound can differ.
+        """
+        nonlocal sound_path, whole_sound
+        kind = track_kind(event.get("info_dict") or {})
+        if kind == "sound" and event.get("status") == "finished":
+            whole_sound = event.get("filename")
+        elif kind == "picture" and whole_sound and event.get("downloaded_bytes"):
+            draft = sound_path.with_suffix(".tmp")
+            try:
+                if not sound_path.exists():  # An earlier try of this download may have left one that is being read.
+                    limits.check_disk(directory, Path(whole_sound).stat().st_size)
+                    shutil.copyfile(whole_sound, draft)
+                    os.replace(draft, sound_path)
+            except (OSError, MediaError):
+                draft.unlink(missing_ok=True)  # The sound is then transcribed after the download, as usual.
+            sound_path = None
 
     def report(event, key):
         nonlocal reported, reported_at
@@ -239,6 +268,8 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             limits.check_bytes(sum(received.values()))
             if progress_path:
                 report(event, key)
+            if sound_path:
+                hand_over(event)
         limits.check_disk(directory)
 
     class CaptureResult(PostProcessor):
@@ -255,6 +286,13 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     http_failures = {}
 
     class SourceDownloader(factory or yt_dlp.YoutubeDL):
+        def run_pp(self, pp, info):
+            files, tracks = info.get("__files_to_merge"), info.get("requested_formats")
+            if isinstance(pp, FFmpegMergerPP) and files and tracks and track_kind(tracks[0]) == "sound":
+                # The finished file has its picture first, whichever track was fetched first.
+                info = {**info, "__files_to_merge": files[::-1], "requested_formats": tracks[::-1]}
+            return super().run_pp(pp, info)
+
         def urlopen(self, request):
             try:
                 return super().urlopen(request)
@@ -269,6 +307,8 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                 raise
 
     source_format = "bestvideo[height<=4096][width<=?4096]+bestaudio/best[height<=4096][width<=?4096]"
+    if sound_path:
+        source_format = "bestaudio+bestvideo[height<=4096][width<=?4096]/" + source_format
     options = {"format": source_format, "outtmpl": payload["output_template"],
                "js_runtimes": {"deno": {}, "node": {}}, "skip_unavailable_fragments": False,
                "merge_output_format": "mp4/mkv", "noplaylist": True, "quiet": True, "no_warnings": True,
@@ -298,13 +338,21 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         # downloader entry point always uses the default extractor settings.
         heatmap = info.get("heatmap") if synthetic_replay and factory is not None else None
         video_id, duration = info["id"], info["duration"]
-        shares = track_shares(tracks or info.get("requested_formats") or [info], duration)
+        chosen = tracks or info.get("requested_formats") or [info]
+        if payload.get("sound_path"):
+            chosen = sorted(chosen, key=lambda track: track_kind(track) != "sound")
+        shares = track_shares(chosen, duration)
         if limits.full_hd_only and not tracks:
             raise StoreError("youtube_format_unavailable",
                 "YouTube did not offer a video with audio at 1080p or lower within the import limits.", 422, stage="import")
         if tracks:
             info = {**info, "formats": tracks}
             info.pop("requested_formats", None)  # yt-dlp reselects from these tracks before transfer.
+        if payload.get("details_path"):
+            details = Path(payload["details_path"])
+            draft = details.with_suffix(".tmp")
+            draft.write_text(json.dumps(public_details(info)), encoding="utf-8")
+            os.replace(draft, details)
         ydl.add_post_processor(CaptureResult(ydl), when="after_move")
         if progress_path:
             announced = announced_size(tracks or info.get("requested_formats") or [info], formats, duration)
@@ -350,8 +398,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     with downloader(options) as ydl:
         info = video_details(ydl)
         if payload.get("details_only"):
-            return {"metadata": {key: info[key][:MAX_DESCRIPTION] for key in ("title", "channel", "description")
-                                 if isinstance(info.get(key), str)}}
+            return {"metadata": public_details(info)}
         tracks = source_formats(info, limits.max_bytes, full_hd_only=limits.full_hd_only)
         try:
             return download(ydl, info, tracks)

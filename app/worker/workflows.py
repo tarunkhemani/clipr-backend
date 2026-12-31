@@ -18,7 +18,7 @@ from app.domain.preview import PreviewRequest
 from app.domain.records import ErrorDetail, Provenance, Stage
 from app.domain.speech import TranscriptionRequest
 from app.domain.timeline import Interval, ScriptWord
-from app.domain.video_background import spelling_hint, with_note
+from app.domain.video_background import spelling_hint, video_background, with_note
 from app.domain.hashing import digest
 from app.media.errors import MediaError, public_error
 from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION
@@ -102,6 +102,36 @@ def chatgpt_ready(context):
         raise ProviderError(code, refused, stage="model", retryable=code == "provider_authentication")
 
 
+def speech_request(parameters):
+    return TranscriptionRequest(language=parameters.get("language", "en"))
+
+
+class EarlyWork:
+    """What a job does with a link while its picture is on its way.
+
+    Groq's replies and the web notes wait where a repeated video finds them too, so a job needs nothing new to survive a restart.
+    """
+    def __init__(self, context):
+        self.context, plan, settings = context, context.claim.plan, context.queue.settings
+        # The download itself takes one of the places for providers.
+        allowed = settings.transcribe_while_downloading and settings.provider_concurrency > 1 and plan.workflow == "clip_extraction"
+        self.listens = bool(allowed and settings.keep_transcripts_days and "transcription" in plan.stages
+                            and not any(plan.parameters.get(name) for name in ("manual_source", "retained_analysis_id", "transcribe_again")))
+        self.looks = bool(allowed and "clip_web_notes" in plan.versions and not plan.parameters.get("retained_selection_job_id"))
+        self.video = self.found = None
+
+    def look(self, details):
+        video = video_background(*(details.get(name) for name in ("title", "channel", "description")))
+        self.video, self.found = video, clip_web_notes(self.context, video)
+
+    def web_notes(self, video):
+        """The result of the early search, also when it found nothing, if it was about these details."""
+        return self.found if self.found is not None and self.video == video else clip_web_notes(self.context, video)
+
+    def listen(self, path, stopped):
+        return SpeechService(self.context.repository).listen_ahead(path, speech_request(self.context.claim.plan.parameters), stopped)
+
+
 def speech(context, asset_id, *, clips=False):
     parameters = context.claim.plan.parameters
     service = SpeechService(context.repository)
@@ -114,7 +144,7 @@ def speech(context, asset_id, *, clips=False):
         if result.source_asset_id != asset_id or result.transcript is None:
             raise MediaError("invalid_clip_transcript", "The retained transcript does not match the saved source.", stage="transcription")
     else:
-        request = TranscriptionRequest(language=parameters.get("language", "en"))
+        request = speech_request(parameters)
         result = service.create(asset_id, request, hint=spelling_hint(clip_background(context)) if clips else None,
                                 hindi={"hi-en": True, "en": False}.get(parameters.get("spoken_language")) if clips else None,
                                 again=context.claim.job.id if parameters.get("transcribe_again") else None)
@@ -726,6 +756,7 @@ def _execute(context):
         return StageOutput(data={"source_asset_id": source.id}, outcome="manual_ready")
     if stage == "import":
         chatgpt_ready(context)  # Before a long download, not after it.
+        early = EarlyWork(context)
         if parameters.get("source_asset_id"):
             source, _ = assets.resolve(parameters["source_asset_id"])
         else:
@@ -734,6 +765,7 @@ def _execute(context):
             if any(a.state == "stale" for a in attempts):
                 source = assets.interrupted_youtube_source(job.id, parameters["url"])
             if source is None:
+                assets.early = early
                 if parameters.get("publishing_direct_import"):
                     source = assets.import_youtube(parameters["url"], allow_fallback=False)
                 else:
@@ -748,7 +780,7 @@ def _execute(context):
                 video = assets.fetch_details(parameters["url"])  # An upload for this link, or downloaded before Clipr kept them.
             if video:
                 data["video"] = video
-            data.update(clip_web_notes(context, video))
+            data.update(early.web_notes(video))
         return StageOutput(artifact_ids=[source.id], data=data)
     if stage == "transcription":
         if parameters.get("manual_source"):

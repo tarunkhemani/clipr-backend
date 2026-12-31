@@ -4,6 +4,7 @@ When the same video is downloaded again its sound is the same, so the same quest
 The files stay in the data folder and are never served. Zero days switches this off.
 """
 import gzip
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,21 @@ NAME = re.compile(r"[0-9a-f]{64}\.json\.gz")
 def reply_key(sound_sha256, provider, *, language=None):
     return digest({"sound": sound_sha256, "provider": provider.provider, "model": provider.model, "adapter": provider.version,
                    "language": language, "hint": getattr(provider, "hint", None)})
+
+
+SAMPLE_SECOND = 32_000  # Bytes of 16 kHz mono PCM.
+SHORTEST_ENDING = 2
+
+
+def ending_keys(samples, provider, *, language=None):
+    """Further names for the last part of a recording, which can end a moment earlier or later in another file.
+
+    The same sound by itself, inside its video and after a new download differs by some thousandths of a second at
+    the end, or by silence. Two such parts share at least one of these names: they are made from the whole seconds.
+    """
+    seconds = len(samples.rstrip(b"\0")) // SAMPLE_SECOND
+    return [reply_key("ending:" + hashlib.sha256(samples[:n * SAMPLE_SECOND]).hexdigest(), provider, language=language)
+            for n in (seconds, seconds - 1) if n >= SHORTEST_ENDING]
 
 
 class SpeechReplies:

@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from app.media.errors import MediaError
 
 _stage_cancel = ContextVar("clipr_stage_cancel", default=None)
+_beside_import = ContextVar("clipr_beside_import", default=False)
 
 
 @contextmanager
@@ -25,8 +26,25 @@ def process_scope(cancel):
         _stage_cancel.reset(token)
 
 
+@contextmanager
+def beside_import():
+    """Media steps in here belong to a running import, so they leave the render place to previews and Review cut."""
+    token = _beside_import.set(True)
+    try:
+        yield
+    finally:
+        _beside_import.reset(token)
+
+
 def current_cancel():
     return _stage_cancel.get()
+
+
+def check_cancelled():
+    """For pauses between media steps and requests, so that they end as soon as nobody waits for their result."""
+    cancel = current_cancel()
+    if cancel is not None and cancel.is_set():
+        raise MediaError("process_cancelled", "Media processing was cancelled.")
 
 
 class _WindowsJob:
@@ -91,7 +109,7 @@ def run_process(args: Sequence[str], *, timeout: float = 120, cancel: threading.
             context.check()
         if monitor is not None:
             monitor()
-    with capacity(resource):
+    with capacity("import" if _beside_import.get() and resource == "render" else resource):
         if context is not None:
             context.check(force=True)
         result = run_supervised(args, timeout=execution_timeout(timeout), cancel=cancel, progress=progress,
