@@ -117,7 +117,7 @@ def validate_youtube_metadata(info, url, limits):
     limits.check_bytes(sum(estimates))
 
 
-def download_with_retry(attempt, youtube_url, *, limits, started):
+def download_with_retry(attempt, youtube_url, *, limits, started, part=None):
     from app.providers.usage import request_with_retry
 
     def transfer(receipt):
@@ -129,7 +129,8 @@ def download_with_retry(attempt, youtube_url, *, limits, started):
             try:
                 with attempt.store.attempt() as transfer_attempt:
                     path, info, url = download_into(transfer_attempt, youtube_url, limits=limits, started=started,
-                                                    **({"pieces": pieces} if pieces > 1 else {}))
+                                                    **({"pieces": pieces} if pieces > 1 else {}),
+                                                    **({"part": part} if part else {}))
                     source = transfer_attempt.owned(path)
                     destination = source.replace(attempt.path(source.suffix.lower()))
                     return destination, info, url
@@ -207,9 +208,9 @@ def download_commons_copy(attempt, url, limits, started):
 
 
 @contextmanager
-def downloaded_video(attempt, youtube_url):
+def downloaded_video(attempt, youtube_url, *, part=None):
     limits = ImportLimits.configured(youtube=True)
-    path, info, url = download_with_retry(attempt, youtube_url, limits=limits, started=time.monotonic())
+    path, info, url = download_with_retry(attempt, youtube_url, limits=limits, started=time.monotonic(), part=part)
     with source_validation(limits) as (validation_limits, started):
         yield path, info, url, validation_limits, started
 
@@ -235,7 +236,8 @@ def source_validation(limits):
             "Try again or upload a smaller copy.", 408, stage="import", retryable=True) from error
 
 
-def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1):
+def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1, part=None):
+    """`part`: the start and end, in seconds, of the only part to fetch. `info["part"]` then says where it really begins and ends."""
     from app.providers.retry import ProviderError, retry_timeout
     from app.providers.usage import current_recorder
     url = canonical_youtube_url(youtube_url)
@@ -249,6 +251,8 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1):
     payload = {"url": url, "output_template": template, "result_path": str(result_path),
                "ffmpeg": binary("ffmpeg"), "cookie_file": str(settings.cookie_file) if settings.cookie_file else None,
                "limits": asdict(limits), "pieces": pieces}
+    if part:
+        payload["part"] = list(part)
     payload.update(_early_files.get() or {})
     recorder = current_recorder()
     progress_path = Path(attempt.path(".json")) if recorder else None
@@ -338,6 +342,8 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1):
         info = result["metadata"]
         validate_youtube_metadata(info, url, limits)
         metadata = {key: info.get(key) for key in SOURCE_METADATA_FIELDS}
+        if part:
+            metadata["part"] = {key: float(info["part"][key]) for key in ("start", "end", "video_duration")}
         if settings.clip_evidence_youtube_replay and "synthetic_replay" in info:
             try:
                 replay = ReplaySeries.model_validate(info["synthetic_replay"])

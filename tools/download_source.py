@@ -1,4 +1,5 @@
 """Private yt-dlp child. Its parent owns the deadline, process tree and directory."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ if __package__ in {None, ""}:
 from app.domain.replay import ReplaySeries
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits, fits_full_hd
+from app.media.process import run_supervised
+from app.media.video_parts import check_part, scaled_formats, shorten
 from app.media.youtube import MAX_DESCRIPTION, MAX_DOWNLOAD_RESULT_BYTES, SOURCE_METADATA_FIELDS, validate_youtube_metadata
 from app.providers.retry import ProviderError, error_chain, provider_error
 from app.storage.repository import StoreError
@@ -23,6 +26,7 @@ from app.storage.repository import StoreError
 TRIES = 10
 LONGEST_WAIT = 30
 DETAIL_TRIES = 6  # About a minute, before anything was downloaded.
+PART_MARGIN = .1  # The last packets of a copied part can end a little after the asked length.
 
 
 def wait_seconds(n):
@@ -188,12 +192,31 @@ def source_formats(info, max_bytes, *, hls_only=False, full_hd_only=False):
     return None
 
 
+def part_of(info, part, url, limits):
+    """The details of the video as if the chosen part were all of it, so that every limit counts the part."""
+    validate_youtube_metadata(info, url, replace(limits, max_bytes=0, max_duration_seconds=0))
+    start, end = check_part(*part, info["duration"])
+    limits.check_duration(round((end - start) * 1_000_000))
+    info = {**info, "duration": end - start, "formats": scaled_formats(info.get("formats") or [], (end - start) / info["duration"])}
+    info.pop("requested_formats", None)
+    return info, start, end
+
+
+def copied_sound(lead, length):
+    """FFmpeg's settings to copy a sound that begins `lead` seconds before its picture, without that beginning.
+
+    The codec settings are made from the first packet that is kept, so the beginning is dropped first.
+    """
+    return ["-itsoffset", f"{-lead:.6f}"], ["-bsf:a", r"noise=drop=lt(pts\,0),aac_adtstoasc", "-t", f"{length:.6f}"]
+
+
 def public_details(info):
     return {key: info[key][:MAX_DESCRIPTION] for key in ("title", "channel", "description") if isinstance(info.get(key), str)}
 
 
 def perform(payload, factory=None, *, synthetic_replay=False):
     import yt_dlp
+    from yt_dlp.networking import Request
     from yt_dlp.networking.exceptions import HTTPError
     from yt_dlp.postprocessor.common import PostProcessor
     from yt_dlp.postprocessor.ffmpeg import FFmpegMergerPP
@@ -208,6 +231,8 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     progress_path = payload.get("progress_path")
     sound_path = Path(payload["sound_path"]) if payload.get("sound_path") else None
     whole_sound = None
+    part = payload.get("part")
+    lead = length = 0  # Of a part: how much earlier its sound begins than its picture, and how long both are together.
 
     def hand_over(event):
         """Give the parent its own copy of the sound, once the picture really arrives.
@@ -223,7 +248,12 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             try:
                 if not sound_path.exists():  # An earlier try of this download may have left one that is being read.
                     limits.check_disk(directory, Path(whole_sound).stat().st_size)
-                    shutil.copyfile(whole_sound, draft)
+                    if part:
+                        before, after = copied_sound(lead, length)
+                        run_supervised([payload["ffmpeg"], "-v", "error", "-y", *before, "-i", whole_sound, "-map", "0:a:0", "-c", "copy",
+                                        *after, "-f", "matroska", str(draft)])
+                    else:
+                        shutil.copyfile(whole_sound, draft)
                     os.replace(draft, sound_path)
             except (OSError, MediaError):
                 draft.unlink(missing_ok=True)  # The sound is then transcribed after the download, as usual.
@@ -285,12 +315,22 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     transferring = False
     http_failures = {}
 
+    class PartMerger(FFmpegMergerPP):
+        """Join the picture and the sound of a part. Their pieces can begin at different moments."""
+        def run_ffmpeg_multiple_files(self, input_paths, out_path, opts, **kwargs):
+            before, after = copied_sound(lead, length)
+            return self.real_run_ffmpeg([(input_paths[0], []), (input_paths[1], before)],
+                [(out_path, ["-c", "copy", "-map", "0:v:0", "-map", "1:a:0", *after])], **kwargs)
+
     class SourceDownloader(factory or yt_dlp.YoutubeDL):
         def run_pp(self, pp, info):
             files, tracks = info.get("__files_to_merge"), info.get("requested_formats")
             if isinstance(pp, FFmpegMergerPP) and files and tracks and track_kind(tracks[0]) == "sound":
                 # The finished file has its picture first, whichever track was fetched first.
-                info = {**info, "__files_to_merge": files[::-1], "requested_formats": tracks[::-1]}
+                files, tracks = files[::-1], tracks[::-1]
+                info = {**info, "__files_to_merge": files, "requested_formats": tracks}
+            if part and isinstance(pp, FFmpegMergerPP):
+                pp = PartMerger(self)
             return super().run_pp(pp, info)
 
         def urlopen(self, request):
@@ -327,6 +367,32 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             params = {**params, "cookiefile": jar}
         return SourceDownloader(params)
 
+    def only_the_part(ydl, tracks):
+        """Give each track a playlist with the pieces of the part, which yt-dlp then reads instead of the full one."""
+        nonlocal lead, length
+
+        def playlist(track):
+            def read():
+                with ydl.urlopen(Request(track["url"], headers=track.get("http_headers") or {})) as response:
+                    return response.read().decode("utf-8", "replace"), response.url
+            return with_retries(read)
+
+        picture, *sounds = sorted(tracks, key=lambda track: track_kind(track) == "sound")
+        longest = max(1, limits.max_duration_seconds - PART_MARGIN) if limits.max_duration_seconds else 0
+        # With its own sound nothing is cut afterwards, so the pieces themselves must stay within the limit.
+        kept = shorten(*playlist(picture), start, end, longest=0 if sounds else longest)
+        changed = [{**picture, "hls_media_playlist_data": kept.text}]
+        length = kept.end - kept.start
+        for sound in sounds:
+            # The picture begins with a piece. With the sound cut to it, the part can also end where it was chosen.
+            until = min(end, kept.end)
+            if longest:
+                until = min(until, kept.start + longest)
+            heard = shorten(*playlist(sound), kept.start, until)
+            lead, length = max(0, kept.start - heard.start), until - kept.start
+            changed.append({**sound, "hls_media_playlist_data": heard.text})
+        return changed, {"start": kept.start, "end": kept.start + length, "video_duration": whole_duration}
+
     def download(ydl, info, tracks):
         nonlocal transferring, shares, announced
         tracks_seen.clear()
@@ -345,6 +411,19 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         if limits.full_hd_only and not tracks:
             raise StoreError("youtube_format_unavailable",
                 "YouTube did not offer a video with audio at 1080p or lower within the import limits.", 422, stage="import")
+        if part:
+            if not tracks:
+                raise StoreError("youtube_format_unavailable",
+                    "YouTube did not offer this video in pieces, so Clipr cannot fetch only a part of it.", 422, stage="import")
+            http_failures.clear()
+            transferring = True
+            try:
+                tracks, taken = only_the_part(ydl, tracks)
+            except MediaError:
+                raise
+            except Exception as error:
+                raise youtube_failure(error, transferring=True) from error
+            heatmap = None  # Its times are those of the whole video.
         if tracks:
             info = {**info, "formats": tracks}
             info.pop("requested_formats", None)  # yt-dlp reselects from these tracks before transfer.
@@ -375,6 +454,8 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         metadata = {key: processed.get(key) for key in SOURCE_METADATA_FIELDS}
         if isinstance(metadata["description"], str):
             metadata["description"] = metadata["description"][:MAX_DESCRIPTION]
+        if part:
+            metadata.update(duration=taken["end"] - taken["start"], part=taken)
         result = {"filepath": finished[0], "metadata": metadata}
         if heatmap is not None and (metadata["id"], metadata["duration"]) == (video_id, duration):
             replay = ReplaySeries.from_heatmap(heatmap, video_id=video_id, duration_us=round(duration * 1_000_000))
@@ -384,10 +465,10 @@ def perform(payload, factory=None, *, synthetic_replay=False):
                     del metadata["synthetic_replay"]
         return result
 
-    def video_details(ydl):
+    def with_retries(ask):
         for failures in range(DETAIL_TRIES + 1):
             try:
-                return ydl.extract_info(payload["url"], download=False)
+                return ask()
             except Exception as error:
                 failure = youtube_failure(error)
                 # Only a lost connection. An answer from YouTube, also a refusal, is not repeated here.
@@ -396,10 +477,14 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             sleep(wait_seconds(failures))
 
     with downloader(options) as ydl:
-        info = video_details(ydl)
+        info = with_retries(lambda: ydl.extract_info(payload["url"], download=False))
         if payload.get("details_only"):
             return {"metadata": public_details(info)}
-        tracks = source_formats(info, limits.max_bytes, full_hd_only=limits.full_hd_only)
+        if part:
+            whole_duration = info.get("duration") if isinstance(info, dict) else None
+            info, start, end = part_of(info, part, payload["url"], limits)
+        # Direct streams are far too slow to begin in the middle.
+        tracks = source_formats(info, limits.max_bytes, hls_only=bool(part), full_hd_only=limits.full_hd_only)
         try:
             return download(ydl, info, tracks)
         except ProviderError as error:
