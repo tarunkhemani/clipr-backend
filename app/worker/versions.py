@@ -34,6 +34,7 @@ COMPARED_REVIEW_VERSION = "dialogue-style-review-v2"  # Compares every cut, rank
 COVERED_PHRASES_VERSION = "covered-phrases-v1"
 FAN_VIEWER_VERSION = "fan-viewer-v1"
 WEB_NOTES_VERSION = "web-notes-v1"
+DOUBTFUL_LINES_VERSION = "doubtful-lines-v1"  # The finder is told which lines the transcription was unsure of.
 MOMENT_LOOK_VERSION = "moment-look-v1"
 REACTION_LOOK_VERSION = "moment-look-v2"  # Nine stills, chosen where the picture changes.
 EARLIER_SHOT_CROP_VERSION = "shot-crop-v1"  # One crop for each shot, and photos count as people.
@@ -49,7 +50,7 @@ STYLE_DISCOVERY_VERSION_FIELDS = (
 
 
 def style_discovery_versions(versions):
-    fields = STYLE_DISCOVERY_VERSION_FIELDS + tuple(key for key in ("clip_passages", "clip_viewer") if key in versions)
+    fields = STYLE_DISCOVERY_VERSION_FIELDS + tuple(key for key in ("clip_passages", "clip_viewer", "clip_doubtful") if key in versions)
     return {key: versions[key] for key in fields}
 
 
@@ -82,7 +83,7 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
                       shot_regions=True, screen_regions=True, shot_caption_clearance=True, shot_panels=True,
                       transcript_framing=True, fit_caption_band=True, transcript_payoffs=True, fill_frame=True, big_captions=True,
                       shot_crop=None, fast_encode=None, even_loudness=None, trim_subtitles=None, beside_faces=None,
-                      background=True, fan_viewer=True, web_notes=None, moment_look=None, compare_all=None, line_times=None,
+                      background=True, fan_viewer=True, web_notes=None, moment_look=None, compare_all=None, line_times=None, doubtful=None,
                       passage_shortlist=None, phrase_review=True, passage_prompt=PASSAGE_PROMPT_VERSION):
     settings = settings or get_settings()
     if style_clips is None:
@@ -140,6 +141,8 @@ def workflow_versions(workflow, settings=None, *, legacy_selection=False, audio_
             if style_passages:
                 result["clip_passages"] = PASSAGE_PROMPT_VERSION
             if style_scan:
+                if fan_viewer and (settings.clip_doubtful_lines if doubtful is None else doubtful):
+                    result["clip_doubtful"] = DOUBTFUL_LINES_VERSION
                 line_times = settings.clip_line_times if line_times is None else line_times
                 compare_all = fan_viewer and (settings.clip_compare_all if compare_all is None else compare_all)
                 result["clip_scan"] = TIMED_SCAN_VERSION if line_times else CLIP_SCAN_VERSION

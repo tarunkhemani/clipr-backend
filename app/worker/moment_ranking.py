@@ -6,6 +6,7 @@ The model gets short labels instead of long ids, and an unusable choice costs on
 """
 from collections import Counter
 import re
+import unicodedata
 
 from app.domain.records import ErrorDetail
 from app.media.errors import JobCancelled, MediaError
@@ -30,6 +31,18 @@ def clean_title(title):
     title = " ".join(title.split()).strip("\"“”„«»*_ ")
     title = title[:-1] if title.endswith(".") and not title.endswith("..") else title
     return title if WORDS.search(title) and len(title) <= MAX_TITLE else None
+
+
+def scripts(text):
+    """The writing systems of a text, such as LATIN and DEVANAGARI, with the most used one first."""
+    return [name for name, _ in Counter(unicodedata.name(char, "?").split()[0] for char in text if char.isalpha()).most_common()]
+
+
+def fitting_titles(choices, cuts):
+    """Drop a title in letters that its clip never uses, such as a Hindi title above English talk."""
+    return [{key: value for key, value in choice.items() if key != "title"}
+            if "title" in choice and scripts(choice["title"])[:1] and scripts(choice["title"])[0] not in scripts(cuts[choice["cut_id"]]["text"])
+            else choice for choice in choices]
 
 
 def labels_in_order(raw, aliases, moments, count):
@@ -92,7 +105,8 @@ def compare_all(construction, proposals, prompts, limits, request, report, failu
     cuts = {cut["cut_id"]: cut for cut in offered}
     moments = {cut["cut_id"]: cut["moment_id"] for cut in offered}
     items, aliases = cut_labels([{"cut_id": cut["cut_id"], "seconds": round((cut["end_us"] - cut["start_us"]) / 1e6),
-                                  "text": cut["text"], **({"needs_media": True} if cut["needs_media"] else {})}
+                                  "text": cut["text"], **({"needs_media": True} if cut["needs_media"] else {}),
+                                  **({"doubtful": True} if prompts.unsure_of(cut) else {})}
                                  for cut in offered], True)
     groups = []
     for batch, prompt in prompt_batches(items, lambda part: prompts.shortlist(part, min(MAX_MOMENTS, len(part))), limits):
@@ -129,6 +143,7 @@ def rank_best(finalists, prompts, limits, request, report, failures):
         items, aliases = cut_labels([{
             "cut_id": cut["cut_id"], "at": [round(cut[edge] / 1e6, 1) for edge in ("start_us", "end_us")], "text": cut["text"],
             **({"needs_media": True} if cut["needs_media"] else {}),
+            **({"doubtful": True} if prompts.unsure_of(cut) else {}),
             **({"seen": seen[cut["cut_id"]]} if cut["cut_id"] in seen else {}),
         } for cut in some], True)
         return list(prompt_batches(items, lambda part: prompts.compared_ranking(part, limit), limits)), aliases
@@ -150,7 +165,7 @@ def rank_best(finalists, prompts, limits, request, report, failures):
                 raise MediaError("style_review_request_too_large", "A complete cut exceeds the ranking request limit.",
                                  stage="selection")
             key, choices, reused = request(kind, batches[0][1],
-                                           lambda raw: ranked_choices(raw, aliases, cuts, limit, dropped=dropped))
+                                           lambda raw: fitting_titles(ranked_choices(raw, aliases, cuts, limit, dropped=dropped), cuts))
         except JobCancelled:
             raise
         except MediaError as failure:

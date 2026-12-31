@@ -687,7 +687,8 @@ def _execute(context):
             fill_frame="clip_framing" in plan.versions, big_captions="caption_look" in plan.versions,
             shot_crop=planned_shot_crop(plan) or False, **planned_clip_output(plan), **planned_selection(plan),
             background="clip_background" in plan.versions, fan_viewer="clip_viewer" in plan.versions,
-            web_notes="clip_web_notes" in plan.versions, moment_look="clip_look" in plan.versions):
+            web_notes="clip_web_notes" in plan.versions, moment_look="clip_look" in plan.versions,
+            doubtful="clip_doubtful" in plan.versions):
         raise MediaError("worker_configuration_changed", "The processing implementation, renderer binary or caption font changed after submission. Submit again with the intended settings.", stage=stage)
     if "gemini_model" in parameters and context.queue.settings.text_provider != "gemini":
         raise MediaError("worker_configuration_changed", "This job uses Gemini. Submit a new job to use the configured provider.", stage=stage)

@@ -12,6 +12,7 @@ from app.domain.hashing import digest
 from app.domain.records import ErrorDetail
 from app.domain.style_budget import REQUEST_ENVELOPE_TOKENS, StyleBudget, StyleTokenProfile, StyleTokens, token_envelope
 from app.media.errors import JobCancelled, MediaError
+from app.media.language_retry import UNSURE
 from app.providers.model_output import MAX_RESPONSE_BYTES
 from app.providers.retry import ProviderError
 from app.providers.text_generation import TextResponse, generate_text
@@ -455,6 +456,9 @@ def discover_style(context, dialogue, duration_us, data, *, scan_hash, source, p
     context.check()
     plan = context.claim.plan
     prompts = replace(StylePrompts.from_plan(plan, data.get("background")), language=language)
+    if "clip_doubtful" in plan.versions:
+        prompts = replace(prompts, doubtful=tuple((row, unit.source.start_us, unit.source.end_us) for row, unit in enumerate(dialogue.units, 1)
+                                                  if unit.min_confidence is not None and unit.min_confidence < UNSURE))
     limits = ClipScanLimits()
     profile = plan.parameters.get("clip_token_profile")
     provider = plan.parameters["text_provider"]
