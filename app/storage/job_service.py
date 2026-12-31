@@ -214,7 +214,8 @@ class JobService:
                 # selection can start over with language detection from the saved audio.
                 if retry_selection and "language" not in prior_plan.parameters and retained_analysis.request.language == "en":
                     retained_analysis = None
-                if transcribe_again:
+                relabelled = (not retry_render or new_style) and draft.spoken_language != prior_plan.parameters.get("spoken_language")
+                if transcribe_again or relabelled:  # Another language was chosen, so the saved words do not fit it.
                     retained_analysis = None
                 elif retry_render and not new_style and results["selection"].data.get("selection_input_hash"):
                     retained_selection_job_id = prior_job.id
@@ -428,7 +429,8 @@ class JobService:
                         "retained_analysis_id": retained_analysis.id, "retained_selection_job_id": retained_selection_job_id}
                     plan_parameters.pop("transcription_model", None)
                 elif workflow == "clip_extraction" and not manual_source_id:
-                    plan_parameters["language"] = retained_analysis.request.language if retained_analysis else None
+                    plan_parameters["language"] = (retained_analysis.request.language if retained_analysis
+                                                   else "en" if preferences.spoken_language == "en" else None)
                     if retained_analysis is None:
                         plan_parameters["transcription_model"] = self.settings.transcription_model
                     selector = versions.get("clip_selector")

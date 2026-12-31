@@ -87,6 +87,10 @@ class Settings:
     clip_line_times: bool = True
     # How many parts of a transcript ChatGPT reads at the same time.
     selection_requests: int = 2
+    # Read uncertain passages of videos with Hindi once more as Hindi. False keeps the first reading, as before.
+    hindi_second_reading: bool = True
+    # Tell the finder which lines the transcription is unsure of.
+    clip_doubtful_lines: bool = True
     # How long what a web search found about a video is reused. 0 searches for every job.
     keep_web_notes_days: int = 3
     # Groq's replies are used again when the same sound comes back within this many days. 0 keeps nothing.
@@ -316,6 +320,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         check_chatgpt_login=boolean("CLIPR_CHECK_CHATGPT_LOGIN", Settings.check_chatgpt_login),
         clip_compare_all=boolean("CLIPR_CLIP_COMPARE_ALL", Settings.clip_compare_all),
         clip_line_times=boolean("CLIPR_CLIP_LINE_TIMES", Settings.clip_line_times),
+        hindi_second_reading=boolean("CLIPR_HINDI_SECOND_READING", Settings.hindi_second_reading),
+        clip_doubtful_lines=boolean("CLIPR_CLIP_DOUBTFUL_LINES", Settings.clip_doubtful_lines),
         selection_requests=bounded("CLIPR_SELECTION_REQUESTS", Settings.selection_requests, 1, 2),
         keep_web_notes_days=bounded("CLIPR_KEEP_WEB_NOTES_DAYS", Settings.keep_web_notes_days, 0, 30),
         transcription_requests=bounded("CLIPR_TRANSCRIPTION_REQUESTS", Settings.transcription_requests, 1, 4),

@@ -98,6 +98,10 @@ class GroqTranscriptionProvider:
         """The same service told which names to expect. Each Groq model has its own daily request limit."""
         return GroqTranscriptionProvider(client_factory=self.client_factory, model=HINTED_MODEL, hint=hint)
 
+    def for_mixed_speech(self):
+        """The larger model. Told that the talk is Hindi, it keeps the English in between far better than the faster one."""
+        return GroqTranscriptionProvider(client_factory=self.client_factory, model=HINTED_MODEL)
+
     def check_configuration(self):
         try:
             self.client_factory()

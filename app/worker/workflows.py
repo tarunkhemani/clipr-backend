@@ -116,6 +116,7 @@ def speech(context, asset_id, *, clips=False):
     else:
         request = TranscriptionRequest(language=parameters.get("language", "en"))
         result = service.create(asset_id, request, hint=spelling_hint(clip_background(context)) if clips else None,
+                                hindi={"hi-en": True, "en": False}.get(parameters.get("spoken_language")) if clips else None,
                                 again=context.claim.job.id if parameters.get("transcribe_again") else None)
     artifacts = [asset_id]
     for record in [result, *(context.repository.get_speech_analysis(cid) for cid in result.chunk_analysis_ids)]:

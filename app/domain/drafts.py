@@ -30,6 +30,8 @@ class ClipPreferences(Contract):
     audience: str | None = Field(default=None, max_length=500, exclude_if=unset)
     about: str | None = Field(default=None, max_length=500, exclude_if=unset,
         description="What the video is and who is in it, in the owner's words.")
+    spoken_language: Literal["en", "hi-en"] | None = Field(default=None, exclude_if=unset,
+        description="What is spoken: only English, or Hindi with or without English. Without it each part is recognized by itself.")
     min_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)
     max_duration_seconds: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIP_SECONDS, exclude_if=unset)
     max_clips: int | None = Field(default=None, strict=True, ge=1, le=MAX_CLIPS, exclude_if=unset)

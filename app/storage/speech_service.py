@@ -22,6 +22,7 @@ from app.media.process import run_process
 from app.media.speech_audio import AUDIO_VERSION, SourceSound
 from app.media.speech_chunks import CHUNK_VERSION, MERGE_VERSION, complement, coverage_for, merge_chunks, plan_chunks, tail_repair_window
 from app.media.name_spelling import SPELLING_VERSION, SPELLING_WINDOW_US, SpellingPlan, doubtful_names, respell, respell_same
+from app.media.language_retry import LANGUAGE_RETRY_VERSION, SECOND_LANGUAGE, in_hindi, keep_surer, speaks_hindi, weak_passages, worth_a_second_reading
 from app.media.speech_retry import MIN_HOLE_US, MIN_REQUESTS_LEFT, RETRY_VERSION, fill_stretches, missing_stretches, plan_retries
 from app.providers.groq_speech import SPEECH_LIMIT, GroqTranscriptionProvider
 from app.providers.speech import AudioInput, ProviderResponse
@@ -58,6 +59,7 @@ def coverage_error(chunks, planned=0):
 # This one reply was unusable, which says nothing about the next one.
 OWN_REPLY_ERRORS = {"invalid_transcription", "transcription_bounds", "transcription_order"}
 MAX_PAUSE_US = 60_000_000
+HEARD_AS_HINDI = "Some passages were transcribed again as Hindi, because the first reading was unsure of them."
 RESPELLED = "Some names were respelled from the video's details and a second reading."
 
 
@@ -86,8 +88,10 @@ class SpeechService:
         return record
 
     @bounded_operation("transcription")
-    def create(self, source_asset_id, request=None, *, hint=None, again=None):
+    def create(self, source_asset_id, request=None, *, hint=None, again=None, hindi=None):
         """`hint` names people and things in the recording. It only corrects how those names are spelled.
+
+        `hindi` says whether Hindi is spoken. None means that nobody said, and the first reading shows it.
 
         `again` identifies a request to listen anew: saved replies from before it are left alone and not used.
         """
@@ -109,7 +113,7 @@ class SpeechService:
                 sound = SourceSound(path, attempt, limits=self.provider.limits, zero_origin=proxy is not None,
                                     duration_us=proxy.source_duration_us if proxy else source.metadata.duration_us,
                                     expected_us=None if proxy else source.metadata.duration_us)
-                result = self._create(source, sound, request, proxy, hint, again)
+                result = self._create(source, sound, request, proxy, hint, again, hindi)
                 if sound.file is not None:
                     self.energy = sound.energy()
                 return result
@@ -152,7 +156,7 @@ class SpeechService:
         context["ffmpeg"] = run_process([binary("ffmpeg"), "-version"], timeout=10).stdout.splitlines()[0] if source.metadata.has_audio else None
         return context
 
-    def _first_readings(self, windows, read):
+    def _first_readings(self, windows, read, *, first=True):
         """Read every part, a few at a time. Once a daily limit is used up, the other parts are not asked for."""
         execution, recorder = current_execution(), current_recorder()
         settings = get_settings()
@@ -171,7 +175,7 @@ class SpeechService:
                     stop.set()
                 with lock:
                     done += 1
-                    if recorder and len(windows) > 1:
+                    if first and recorder and len(windows) > 1:
                         recorder.report_progress(.95 * done / len(windows))
                 return chunk
             except BaseException:
@@ -184,8 +188,9 @@ class SpeechService:
             futures = [pool.submit(copy_context().run, work, window) for window in windows]
         return [chunk for future in futures if (chunk := future.result())]
 
-    def _create(self, source, sound, request, proxy, hint=None, again=None):
+    def _create(self, source, sound, request, proxy, hint=None, again=None, hindi=None):
         provider = self.provider
+        may_be_hindi = get_settings().hindi_second_reading and hindi is not False and request.language is None
         duration = proxy.source_duration_us if proxy else source.metadata.duration_us
         interval = Interval(start_us=0, end_us=duration)
         context = {"source": source.id, "request": request.model_dump(mode="json"), "provider": provider.provider}
@@ -202,7 +207,8 @@ class SpeechService:
                              "chunker": CHUNK_VERSION, "merger": MERGE_VERSION, "retry": RETRY_VERSION,
                              "max_retries": provider.limits.max_retries,
                              "repair_overlap_us": provider.limits.overlap_us, "max_chunks": provider.limits.max_chunks,
-                             **({"names": {"hint": hint, "version": SPELLING_VERSION}} if hint else {})})
+                             **({"names": {"hint": hint, "version": SPELLING_VERSION}} if hint else {}),
+                             **({"second_language": {"said": hindi, "version": LANGUAGE_RETRY_VERSION}} if may_be_hindi else {})})
         cached = self.repository.find_speech_analysis(input_hash)
         if cached:
             return self.resolve(cached.id)
@@ -227,6 +233,11 @@ class SpeechService:
             return self._failed(source, request, interval, input_hash, error, chunks=chunks)
         transcript, conflicts, retried = self._recover(source, sound, request, proxy, context, interval, chunks, transcript,
                                                       conflicts, analysis_id)
+        if may_be_hindi:
+            transcript, second = self._read_as_hindi(source, sound, request, proxy, context, windows, chunks, transcript, analysis_id, hindi)
+            retried = [*retried, *second]
+        else:
+            second = []
         named = False
         if hint:
             transcript, named = self._respell(source, sound, request, proxy, context, chunks, transcript, analysis_id, hint)
@@ -237,8 +248,10 @@ class SpeechService:
             record = chunks[0].model_copy(update={"id": analysis_id, "input_hash": input_hash, "transcript": transcript,
                                                   "warnings": [*chunks[0].warnings, RESPELLED], "created_at": utc_now()})
             return self.repository.register_speech_analysis(record, [])
-        chunks = sorted([*chunks, *retried], key=lambda c: (c.source_interval.start_us, c.source_interval.end_us))
-        if retried:
+        chunks = sorted([*chunks, *retried], key=lambda c: (c.source_interval.start_us, c.source_interval.end_us, c.request != request))
+        if second:
+            warnings.append(HEARD_AS_HINDI)
+        if len(retried) > len(second):
             warnings.append("Some speech missing from the first reading was recovered by transcribing those seconds again.")
         if named:
             warnings.append(RESPELLED)
@@ -260,6 +273,37 @@ class SpeechService:
             chunk_analysis_ids=[c.id for c in chunks], coverage=coverage)
         return self.repository.register_speech_analysis(record, [])
 
+    def _read_as_hindi(self, source, sound, request, proxy, context, windows, chunks, transcript, analysis_id, hindi):
+        """Read parts with uncertain passages once more as Hindi, and keep whichever reading of each passage is surer."""
+        if (transcript is None or transcript.timing_granularity != "word" or any(c.outcome == "failed" for c in chunks)
+                or not (hindi or speaks_hindi(c.transcript for c in chunks))):
+            return transcript, []
+        provider = self.provider.for_mixed_speech() if hasattr(self.provider, "for_mixed_speech") else self.provider
+        doubtful, middle = {}, lambda passage: (passage.interval.start_us + passage.interval.end_us) // 2
+        for passage in weak_passages(transcript.words, said=bool(hindi)):
+            window = next(w for w in windows if middle(passage) < w.end_us)
+            doubtful.setdefault(window.start_us, (window, []))[1].append(passage)
+        doubtful = [(window, passages) for window, passages in doubtful.values() if worth_a_second_reading(passages)]
+        execution, spare = current_execution(), self.provider.limits.max_chunks - len(chunks)
+        if execution:
+            spare = min(spare, execution.service.remaining_provider_requests(execution.record.id) - MIN_REQUESTS_LEFT)
+        doubtful = doubtful[:max(0, spare)]
+        if not doubtful:
+            return transcript, []
+        spoken = request.model_copy(update={"language": SECOND_LANGUAGE})
+        context = {**context, "model": provider.model, "request": spoken.model_dump(mode="json")}
+        readings = {reading.source_interval.start_us: reading for reading in self._first_readings(
+            [window for window, _ in doubtful], lambda window: self._chunk(source, sound, spoken, proxy, window, context, provider), first=False)}
+        used = []
+        for window, passages in doubtful:
+            reading = readings.get(window.start_us)  # Without one, for example at a used-up limit, the first reading stands.
+            if reading is None or reading.outcome != "speech":
+                continue
+            transcript, replaced = keep_surer(transcript, passages, reading.transcript, analysis_id=analysis_id)
+            if replaced:
+                used.append(reading)
+        return transcript, used
+
     def _respell(self, source, sound, request, proxy, context, chunks, transcript, analysis_id, hint):
         """Read a few short stretches with a doubtful name once more, with the names given, and keep only their spelling."""
         if transcript is None or transcript.timing_granularity != "word":
@@ -274,6 +318,9 @@ class SpeechService:
             # Parts of one video can be in different languages. Whisper is told this part's language, or it may guess another.
             heard_in = next((c.transcript.language for c in chunks if c.transcript
                              and c.source_interval.start_us <= middle < c.source_interval.end_us), transcript.language)
+            if window_words := [in_hindi(word.text) for word in words if window.start_us <= word.source.start_us < window.end_us]:
+                if 2 * sum(window_words) > len(window_words):
+                    heard_in = SECOND_LANGUAGE
             spoken = request.model_copy(update={"language": request.language or (heard_in if heard_in not in {None, "mul"} else None)})
             reading = self._chunk(source, sound, spoken, proxy, window,
                                   {**context, "model": provider.model, "hint": hint, "request": spoken.model_dump(mode="json")}, provider)

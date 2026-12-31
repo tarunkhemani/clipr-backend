@@ -318,12 +318,16 @@ class Repository:
             for position, child_id in enumerate(record.chunk_analysis_ids):
                 row = connection.execute(sa.select(t.speech_analyses.c.record).where(t.speech_analyses.c.id == child_id)).scalar_one_or_none()
                 child = SpeechAnalysis.model_validate(row) if row else None
-                if (child is None or child.chunk_analysis_ids or child.source_asset_id != source.id or child.request != record.request
-                        or child.provider != record.provider or child.model != record.model
+                # A second reading may cover the same time as the first, and comes after it.
+                again = child is not None and child.is_second_reading_for(record)
+                if (child is None or child.chunk_analysis_ids or child.source_asset_id != source.id
+                        or not (again or child.request == record.request)
+                        or child.provider != record.provider or not (again or child.model == record.model)
                         or child.source_interval.start_us < record.source_interval.start_us or child.source_interval.end_us > record.source_interval.end_us
-                        or (previous and (child.source_interval.start_us, child.source_interval.end_us) <= (previous.start_us, previous.end_us))):
+                        or (previous and (child.source_interval.start_us, child.source_interval.end_us, again)
+                            <= (previous[0].start_us, previous[0].end_us, previous[1]))):
                     raise StoreError("invalid_transcription", "Combined analysis requires ordered chunks from the same source and request.")
-                previous = child.source_interval
+                previous = child.source_interval, again
                 connection.execute(t.speech_analysis_chunks.insert().values(analysis_id=record.id, chunk_id=child_id, position=position))
             cache.register("speech", record.input_hash, record, connection=connection)
         return record
