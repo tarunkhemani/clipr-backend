@@ -7,7 +7,7 @@ from fastapi.openapi.utils import get_openapi
 from pydantic.json_schema import models_json_schema
 
 from app.api.publishing import QueueRecovery, queue_router
-from app.api.v1 import RenderRequest, VersionedCapabilities, YouTubeImport
+from app.api.v1 import RenderRequest, VersionedCapabilities, VideoLength, YouTubeImport
 from app.domain.proxy import AnalysisProxy, FrameMap, ProxySpec
 from app.domain.export import ExportSpec
 from app.domain.preview import PreviewRequest
@@ -37,6 +37,7 @@ MODELS += [DraftSave, ProjectCreationRequest, ProjectWorkspace]
 MODELS += [InstagramQueueRequest, InstagramQueueReceipt]
 MODELS += [ClipPostCheck, ClipPostRequest]
 MODELS += [ProjectSummary]
+MODELS += [VideoLength]
 MODELS += [InstagramQueueStatus, QueueRecovery, ReelAnswer, ReelCaptionChange, ReelQueueChange]
 MODELS += [PlaybackManifest, PlaybackRequest]
 MODELS += [FramingWorkspace, FramingSave]

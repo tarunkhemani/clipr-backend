@@ -397,3 +397,15 @@ def test_a_job_on_a_part_makes_its_clip_and_a_retry_keeps_the_part(api, tmp_path
     output = tmp_path / "clip.mp4"
     output.write_bytes(client.get(clip["download_url"]).content)
     assert abs(validate_media(output, required=("video", "audio")).duration - 7) < .2
+
+
+def test_the_page_learns_the_chosen_part_and_where_it_really_begins(server):
+    project, revision = saved_draft(server, **CHOSEN)
+    job = submitted(server, project, revision).json()["id"]
+    assert server.client.get(f"/status/{job}").json()["source_part"] == {"start_seconds": 7200, "end_seconds": 14400}
+    server.worker.run_once()
+    assert server.client.get(f"/status/{job}").json()["source_part"] == {"start_seconds": 7200, "end_seconds": 14400,
+        "start_us": 7196 * SECOND, "end_us": 14400 * SECOND, "video_duration_us": 20_000 * SECOND}
+    project, revision = saved_draft(server)
+    whole = submitted(server, project, revision, "whole").json()["id"]
+    assert "source_part" not in server.client.get(f"/status/{whole}").json()

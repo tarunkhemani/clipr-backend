@@ -16,7 +16,7 @@ from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits, fits_full_hd
 from app.media.process import run_supervised
 from app.media.video_parts import check_part, scaled_formats, shorten
-from app.media.youtube import MAX_DESCRIPTION, MAX_DOWNLOAD_RESULT_BYTES, SOURCE_METADATA_FIELDS, validate_youtube_metadata
+from app.media.youtube import MAX_DESCRIPTION, MAX_DOWNLOAD_RESULT_BYTES, SOURCE_METADATA_FIELDS, is_live, validate_youtube_metadata
 from app.providers.retry import ProviderError, error_chain, provider_error
 from app.storage.repository import StoreError
 
@@ -480,7 +480,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
     with downloader(options) as ydl:
         info = with_retries(lambda: ydl.extract_info(payload["url"], download=False))
         if payload.get("details_only"):
-            return {"metadata": public_details(info)}
+            return {"metadata": {**public_details(info), "duration": info.get("duration"), "live": is_live(info)}}
         if part:
             whole_duration = info.get("duration") if isinstance(info, dict) else None
             info, start, end = part_of(info, part, payload["url"], limits)

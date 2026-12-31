@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, replace
+from functools import partial
 import hashlib
 import json
 import math
@@ -18,7 +19,7 @@ from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
 from app.media.import_progress import IMPORT_CHECK_FROM, write_pieces
-from app.media.process import beside_import, process_scope, run_process
+from app.media.process import beside_import, process_scope, run_process, run_supervised
 from app.media.probe import binary
 from app.storage.repository import StoreError
 
@@ -28,6 +29,10 @@ MAX_DESCRIPTION = 5000  # YouTube's own limit.
 # After YouTube refused something or asked to slow down, videos come one piece at a time for this long.
 CAREFUL_SECONDS = 60 * 60
 _careful_until = float("-inf")
+# The page waits for the length of a video before a job. One is asked at a time, and an answer is kept for a while.
+LENGTH_CHECK_SECONDS = 25
+LENGTH_KEPT_SECONDS, LENGTHS_KEPT = 30 * 60, 50
+_length_check, _lengths = threading.Lock(), {}
 _early_files = ContextVar("clipr_early_files", default=None)
 
 
@@ -120,10 +125,15 @@ def clip_link(parameters):
     return canonical_source_link(part_link(canonical_youtube_url(url), (start or 0, end)))
 
 
+def is_live(info):
+    """A stream that runs, will come, or that YouTube still processes."""
+    return bool(info.get("is_live") or info.get("is_upcoming") or info.get("live_status") in {"is_live", "is_upcoming", "post_live"})
+
+
 def validate_youtube_metadata(info, url, limits):
     if not isinstance(info, dict) or info.get("_type", "video") != "video" or info.get("id") != url.rsplit("=", 1)[-1]:
         raise StoreError("unsupported_youtube_source", "YouTube did not return the requested single video.")
-    if info.get("is_live") or info.get("is_upcoming") or info.get("live_status") in {"is_live", "is_upcoming", "post_live"}:
+    if is_live(info):
         raise StoreError("unsupported_live_video", "Live, upcoming and still-processing streams are unsupported.")
     duration = info.get("duration")
     if not isinstance(duration, (int, float)) or isinstance(duration, bool) or not math.isfinite(duration) or duration <= 0:
@@ -377,7 +387,7 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1, 
         raise StoreError("invalid_download_result", "YouTube did not produce a complete media file.", 502) from error
 
 
-def read_details(attempt, youtube_url, *, timeout=60):
+def read_details(attempt, youtube_url, *, timeout=60, run=partial(run_process, resource="import")):
     """Ask YouTube about a video without downloading it."""
     settings = get_settings()
     request_path, result_path = Path(attempt.path(".json")), Path(attempt.path(".json"))
@@ -385,13 +395,40 @@ def read_details(attempt, youtube_url, *, timeout=60):
         "output_template": str(attempt.directory / "details"), "ffmpeg": binary("ffmpeg"),
         "cookie_file": str(settings.cookie_file) if settings.cookie_file and settings.cookie_file.is_file() else None,
         "limits": asdict(ImportLimits.configured(youtube=True))}), encoding="utf-8")
-    run_process([sys.executable, "-B", str(BACKEND_ROOT / "tools/download_source.py"), str(request_path)], timeout=timeout, resource="import")
+    run([sys.executable, "-B", str(BACKEND_ROOT / "tools/download_source.py"), str(request_path)], timeout=timeout)
     try:
         if result_path.stat().st_size > MAX_DOWNLOAD_RESULT_BYTES:
             raise ValueError
         return json.loads(result_path.read_text(encoding="utf-8"))["metadata"]
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise MediaError("invalid_download_result", "YouTube did not return this video's details.", stage="import") from error
+
+
+def video_length(repository, youtube_url):
+    """How long a video is, for the page to know before a job starts. Nothing is downloaded and no job has to wait for it."""
+    url = canonical_youtube_url(youtube_url)
+    for asset_id in repository.saved_youtube_source_ids(url):
+        asset = repository.get_asset(asset_id)
+        if asset.provenance.provider == "youtube":  # The whole video is or was here. An upload can have another length.
+            return {"duration_seconds": max(1, asset.metadata.duration_us // 1_000_000), "live": False, "title": None}
+    if not _length_check.acquire(timeout=LENGTH_CHECK_SECONDS):
+        raise MediaError("length_check_busy", "Another video is being checked. Try again.", stage="import", retryable=True)
+    try:
+        known = _lengths.get(url)
+        if known and time.monotonic() - known[0] < LENGTH_KEPT_SECONDS:
+            return known[1]
+        with repository.store.attempt() as attempt:
+            info = read_details(attempt, url, timeout=LENGTH_CHECK_SECONDS, run=run_supervised)
+        duration, live = info.get("duration"), info.get("live") is True
+        usable = isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration) and duration > 0
+        found = {"duration_seconds": int(duration) if usable and not live else None, "live": live, "title": info.get("title")}
+        if found["duration_seconds"]:
+            while len(_lengths) >= LENGTHS_KEPT:
+                del _lengths[next(iter(_lengths))]
+            _lengths[url] = time.monotonic(), found
+        return found
+    finally:
+        _length_check.release()
 
 
 def download_video(youtube_url, output_dir=None):

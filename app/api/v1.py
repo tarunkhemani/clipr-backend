@@ -20,7 +20,7 @@ from app.domain.records import (Asset, AssetReference, CaptionSidecarFormat, Err
                                 JobKind, JobRequest, Project, ProjectCreate, ProjectRevision, ProjectUpdate, RevisionSave)
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
-from app.media.youtube import canonical_source_link
+from app.media.youtube import canonical_source_link, video_length
 from app.storage.asset_service import AssetService, MAX_IMPORT_BYTES
 from app.storage.repository import StoreError
 from app.api.uploads import import_slot, offload, receive_upload, upload_body
@@ -298,6 +298,18 @@ async def import_youtube(body: YouTubeImport, request: Request, repo: Repo):
     url = canonical_source_link(body.url)
     async with import_slot(request.app, operation="youtube_import"):
         return await offload(AssetService(repo).import_youtube, url)
+
+
+class VideoLength(Versioned):
+    duration_seconds: PositiveInt | None = Field(description="None when the site does not say, as for a live stream.")
+    live: bool = Field(description="The stream runs, will come, or is still processed by the site.")
+    title: str | None
+
+
+@router.post("/video-length", response_model=VideoLength, tags=["assets"],
+             description="Ask how long a linked video is, without downloading it. Pages use it to offer a part of a long video. A failure does not mean that a job would fail.")
+def get_video_length(body: YouTubeImport, repo: Repo):
+    return VideoLength(**video_length(repo, body.url))
 
 
 @router.get("/assets/{asset_id}", response_model=Asset, tags=["assets"])

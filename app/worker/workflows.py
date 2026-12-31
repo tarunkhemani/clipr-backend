@@ -19,6 +19,7 @@ from app.domain.records import ErrorDetail, Provenance, Stage
 from app.domain.speech import TranscriptionRequest
 from app.domain.timeline import Interval, ScriptWord
 from app.domain.video_background import spelling_hint, video_background, with_note
+from app.domain.youtube import linked_part
 from app.domain.hashing import digest
 from app.media.errors import MediaError, public_error
 from app.media.export import EXPORT_VERSION, LEGACY_EXPORT_VERSION
@@ -1015,6 +1016,10 @@ def creation_status(queue, job):
             selection_source = {"source_asset_id": plan.parameters["source_asset_id"]}
         elif plan.parameters.get("url"):
             selection_source = {"url": plan.parameters["url"]}
+    part = linked_part(plan.parameters.get("url")) if plan else None
+    source_part = part and {"start_seconds": part[0], "end_seconds": part[1],
+                            # Once it is here: where it really begins, up to a few seconds early.
+                            **{key: data["part"][key] for key in ("start_us", "end_us", "video_duration_us") if data.get("part")}}
     if job.state == "cancelled":
         message = "Processing cancelled. Your source and completed earlier work are preserved."
     elif job.cancel_requested_at:
@@ -1109,4 +1114,5 @@ def creation_status(queue, job):
         **({"caption_timing": data["caption_timing"]} if "caption_timing" in data else {}),
         **({"selection_summary": summary} if summary else {}),
         **({"selection_source": selection_source} if selection_source else {}),
+        **({"source_part": source_part} if source_part else {}),
         **({"outcome": job.outcome} if job.outcome else {})}
