@@ -97,9 +97,13 @@ if [[ $mode == back ]]; then
     [[ -n $PREVIOUS_BACKEND && -n $PREVIOUS_FRONTEND ]] && folder "$PREVIOUS_BACKEND" >/dev/null ||
         { echo 'There is no previous release on this server.' >&2; exit 1; }
     idle check
-    # Versions before 2027 cannot open a draft with a chosen language.
-    docker exec freeclip-api-1 python -B -m tools.ready_older_version ||
-        echo 'WARNING: a project with a chosen language may not open in the previous release.' >&2
+    # The version of 29 December 2026 knows neither chosen languages nor clips posted by hand.
+    if ! docker run --rm --entrypoint test "freeclip-owner:$PREVIOUS_BACKEND" -f tools/ready_older_version.py 2>/dev/null; then
+        docker exec freeclip-api-1 python -B -m tools.ready_older_version || {
+            [[ $? != 3 ]] || exit 1
+            echo 'WARNING: the saved projects could not be prepared. One with a chosen language may not open.' >&2
+        }
+    fi
     swap_settings
     start "$PREVIOUS_BACKEND" "$PREVIOUS_FRONTEND" || { echo 'The previous release did not start either.' >&2; exit 1; }
     remember "$PREVIOUS_BACKEND" "$PREVIOUS_FRONTEND" "$running_backend" "$running_frontend"

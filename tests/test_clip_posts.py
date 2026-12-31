@@ -185,6 +185,18 @@ def test_a_cancelled_post_can_be_made_again(shop):
     assert len(shop.instagram.posts) == 1
 
 
+def test_going_back_waits_for_a_clip_posted_by_hand(shop, capsys):
+    from tools import ready_older_version
+    _, job, (clip,) = shop.job([(10, 40)])
+    first = shop.post(job, clip).json()
+    shop.work()
+    with pytest.raises(SystemExit) as refused:
+        ready_older_version.main()
+    assert refused.value.code == 3 and "1 clips posted by hand" in capsys.readouterr().err
+    assert shop.client.post(f"{PREFIX}/queue/{first['sequence']}/reels", json=dict(action="cancel")).status_code == 204
+    assert ready_older_version.main() == 0
+
+
 def test_cancelled_before_the_copy_is_ready(shop):
     _, job, (clip,) = shop.job([(10, 40)])
     first = shop.post(job, clip).json()

@@ -28,7 +28,7 @@ Any other `CLIPR_` setting changed by hand in `/etc/freeclip/workspace.env` stay
 
 **Once a month** run the installer again with the same two commits. It fetches the current system and FFmpeg fixes. yt-dlp and Codex have fixed versions in `pyproject.toml` and [Dockerfile](Dockerfile), so they need a release of their own.
 
-**Going back.** The database copy of each release is in `/var/lib/freeclip/releases`. An earlier version cannot open everything that a later one has saved. The release notes say what is affected. The installer does not put the old database back, because that would lose newer projects.
+**Going back.** The database copy of each release is in `/var/lib/freeclip/releases`. An earlier version cannot open everything that a later one has saved. The release notes say what is affected. The installer does not put the old database back, because that would lose newer projects. When the previous version does not know clips posted by hand, going back is refused while one still waits in the Instagram queue. Drafts that name a spoken language are saved again without it, because that version could not open them.
 
 ## Backups and alerts
 
