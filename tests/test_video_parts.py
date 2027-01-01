@@ -98,6 +98,23 @@ def test_a_stream_with_its_own_sound_keeps_whole_pieces_within_the_limit(environ
             assert probe_media(result["filepath"], required=("video", "audio")).duration_us <= longest * 1_000_000
 
 
+@pytest.mark.parametrize("part, begins, end", [([21, 47], 20, 48), ([0, 13], 0, 16)])
+def test_a_stream_in_mp4_pieces_does_not_keep_the_clock_of_the_stream(environment, tracks, part, begins, end):
+    """Twitch's newer streams. Their pieces carry the stream's own time, which once counted as the length of the part."""
+    run_process([binary("ffmpeg"), "-v", "error", "-y", "-i", str(tracks / "picture.m3u8"), "-i", str(tracks / "sound.m3u8"), "-c", "copy",
+                 "-bsf:a", "aac_adtstoasc", "-output_ts_offset", "62", "-f", "hls", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "clock-init.mp4",
+                 "-hls_time", "4", "-hls_playlist_type", "vod", (tracks / "clock.m3u8").as_posix()])
+    with AssetStore().attempt() as attempt, server(tracks) as (address, _):
+        result = fetch(attempt, [pieces("picture", address, url=address + "/clock.m3u8", acodec="aac")], part,
+                       limits=replace(ImportLimits(), max_duration_seconds=30))
+        file = probe_media(result["filepath"], required=("video", "audio"))
+        expected = [at - begins for at in SIGNALS if begins <= at < end]
+        assert flashes(result["filepath"]) == pytest.approx(expected, abs=.11) and tones(result["filepath"]) == pytest.approx(expected, abs=.1)
+        assert not list(attempt.directory.glob("clock-*"))
+    assert file.duration_us == pytest.approx((end - begins) * 1_000_000, abs=200_000) and file.start_us < 200_000
+    assert result["metadata"]["part"] == pytest.approx({"start": begins, "end": end, "video_duration": SECONDS}, abs=.1)
+
+
 def test_the_early_copy_of_the_sound_matches_the_finished_part(environment, tracks):
     with AssetStore().attempt() as attempt, server(tracks) as (address, _):
         copy = attempt.directory / "copy.mka"

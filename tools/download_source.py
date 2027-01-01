@@ -16,6 +16,7 @@ from app.domain.replay import ReplaySeries
 from app.domain.youtube import linked_video
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits, fits_full_hd
+from app.media.probe import probe_media
 from app.media.process import run_supervised
 from app.media.video_parts import check_part, scaled_formats, shorten
 from app.media.youtube import MAX_DESCRIPTION, MAX_DOWNLOAD_RESULT_BYTES, SOURCE_METADATA_FIELDS, is_live, validate_youtube_metadata
@@ -28,6 +29,7 @@ from app.storage.repository import StoreError
 TRIES = 10
 LONGEST_WAIT = 30
 DETAIL_TRIES = 6  # About a minute, before anything was downloaded.
+LATE_START_US = 1_000_000  # Sound and picture of an ordinary file begin within a fraction of a second.
 PART_MARGIN = .1  # The last packets of a copied part can end a little after the asked length.
 
 
@@ -232,6 +234,20 @@ def unlisted_kick_details(ydl, info):
     with ydl.urlopen(Request(address, extensions={"impersonate": ImpersonateTarget()})) as response:
         record = json.loads(response.read())["data"]
     return KickBaseIE._extract_vod_metadata(record) if record.get("id") == info["id"] else {}
+
+
+def start_at_zero(path, ffmpeg, limits):
+    """Give a file whose clock begins late, as in pieces of a stream that carry the stream's time, a clock from zero.
+
+    yt-dlp only does so for pieces in MPEG-TS. Otherwise the time before the first picture counts as part of the video.
+    """
+    if (probe_media(path, required=()).start_us or 0) < LATE_START_US:
+        return
+    limits.check_disk(path.parent, path.stat().st_size)
+    draft = path.with_name("clock-" + path.name)
+    run_supervised([ffmpeg, "-v", "error", "-y", "-i", str(path), "-map", "0:v?", "-map", "0:a?", "-c", "copy", str(draft)],
+                   timeout=limits.timeout_seconds)
+    os.replace(draft, path)
 
 
 def perform(payload, factory=None, *, synthetic_replay=False):
@@ -483,6 +499,7 @@ def perform(payload, factory=None, *, synthetic_replay=False):
             raise site_failure(error, transferring=True) from error
         if len(finished) != 1:
             raise StoreError("invalid_download_result", f"{video.name} did not finish exactly one media file.", 502)
+        start_at_zero(Path(finished[0]), payload["ffmpeg"], limits)
         metadata = {key: processed.get(key) for key in SOURCE_METADATA_FIELDS}
         if isinstance(metadata["description"], str):
             metadata["description"] = metadata["description"][:MAX_DESCRIPTION]
