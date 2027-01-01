@@ -3,12 +3,12 @@ from datetime import datetime
 from typing import Literal
 
 import sqlalchemy as sa
-from pydantic import Field, StrictBool
+from pydantic import Field, StrictBool, field_validator
 
 from app.domain.base import Contract, Digest, utc_now
 from app.domain.drafts import AcceptedInstagramLink, InstagramQueueReceipt
 from app.domain.publishing import PublishingInstruction
-from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption
+from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption, CaptionText, typed_title
 from app.domain.records import Job
 from app.storage import tables as t
 from app.storage.clip_posts import SimilarPost, post_for, repeats_of
@@ -74,7 +74,14 @@ class ReelQueueChange(Contract):
 class ReelCaptionChange(Contract):
     version: Digest
     metadata: ApprovedReelCaption
+    title: str | None = Field(default=None, max_length=1000, exclude_if=lambda value: value is None,
+        description="Only for a Short. Without it the Short keeps its title.")
     confirmed: StrictBool
+
+    @field_validator("title")
+    @classmethod
+    def usable_title(cls, value):
+        return None if value is None else typed_title(value)
 
 
 class ReelAnswer(Contract):
@@ -172,7 +179,7 @@ class InstagramQueueDashboard:
         for record, item in reels:
             payload = {name: item[name] for name in ReelStatus.model_fields if name not in {"editable", "actions", "repeats"}}
             items.append(ReelStatus(**payload, repeats=repeats.get(item["id"], []), actions=_actions(record, item, control, now),
-                editable=control != "cancelled" and item["platform"] == "instagram" and "edit" in item["actions"]))
+                editable=control != "cancelled" and "edit" in item["actions"]))
         return InstagramQueueStatus(receipt=receipt(row), position=position, stage=stage,
             processing_state=("stopping" if job.cancel_requested_at and job.state == "running" else job.state) if job else row.state,
             processing_reason=reason, subtitles=link.draft.include_captions is not False, max_clips=link.draft.max_clips or 5,
@@ -234,7 +241,13 @@ class InstagramQueueDashboard:
                 raise StoreError("delivery_missing", "This delivery is unavailable.", 404)
             now = self.clock()
             item = _item(db, binding, record, now)
-            if (item["platform"] != "instagram" or item["version"] != change.version or "edit" not in item["actions"] or
-                    instagram_control(db, sequence) == "cancelled"):
+            if item["version"] != change.version or "edit" not in item["actions"] or instagram_control(db, sequence) == "cancelled":
                 raise conflict()
+            if item["platform"] == "youtube":
+                # Only the words change. Who sees the Short and the answers for YouTube stay as they were approved.
+                approved, caption = ApprovedMetadata.model_validate(item["metadata"]), change.metadata.reel_caption
+                if len(caption.encode("utf-8")) > 5000:
+                    raise StoreError("caption_too_long", "Shorten the caption to fit a YouTube description.", 422)
+                text = CaptionText(title=change.title or approved.text.title, description=caption, reel_caption="", language=approved.text.language)
+                change = change.model_copy(update={"metadata": approved.model_copy(update={"text": text})})
             PublishingDashboard._edit(db, record, change, now)

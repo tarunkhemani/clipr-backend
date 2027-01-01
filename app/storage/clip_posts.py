@@ -9,7 +9,7 @@ from app.domain.base import ClientId, Contract, Digest, Id
 from app.domain.drafts import AcceptedInstagramLink, ClipDraft, InstagramQueueRequest
 from app.domain.hashing import digest
 from app.domain.publishing import InstagramBinding, InstagramConsent, OriginalIdentity, PublishingDestination, PublishingInstruction
-from app.domain.publishing_metadata import check_publishing_characters, short_title
+from app.domain.publishing_metadata import typed_title
 from app.domain.records import Asset, Job, JobRequest
 from app.domain.youtube import linked_part, linked_video
 from app.storage import tables as t
@@ -75,11 +75,7 @@ class ShortPost(Contract):
     @field_validator("title")
     @classmethod
     def usable_title(cls, value):
-        check_publishing_characters(value)
-        title = " ".join(value.split())
-        if not title or "\n" in value or len(title.encode("utf-16-le")) > 200:
-            raise ValueError("Use a YouTube title of 1 to 100 characters on one line")
-        return short_title(title)
+        return typed_title(value)
 
 
 class ClipPostRequest(Contract):
@@ -96,6 +92,8 @@ class ClipPostRequest(Contract):
     def complete(self):
         if (self.consent.youtube is None) != (self.youtube is None):
             raise ValueError("A Short needs its title and its settings")
+        if self.consent.written:
+            raise ValueError("Approve the exact caption of this clip")
         if self.consent.account is not None and self.similar_version is None:
             raise ValueError("Confirm the earlier posts on Instagram")
         return self

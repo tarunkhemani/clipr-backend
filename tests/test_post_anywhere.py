@@ -117,7 +117,7 @@ class Everything:
         assert not rows(self.repo, t.publishing_intake) and not rows(self.repo, t.jobs)
         return response.json()["error"]
 
-    def finish(self, spans):
+    def finish(self, spans, titles=None):
         """Run the real import of the next queued link and hand over finished clips."""
         assert self.worker.run_once()
         queue = self.worker.queue
@@ -131,7 +131,7 @@ class Everything:
             path.write_bytes(self.files[number - 1] + b"\0\0\0\x0cfree" + claim.job.id[:4].encode())
             asset = AssetService(self.repo)._record(path, *inspect_asset(path), Provenance(origin="derived"))
             queue.register_asset(claim, asset, path, alias=("clip", claim.job.id, number), clip_card=dict(clip_number=number,
-                title=f"Clip {number}", selection_method="ranked", recommendation=dict(source=dict(start_us=start * SECOND, end_us=end * SECOND))))
+                **(titles[number - 1] if titles else dict(title=f"Clip {number}")), selection_method="ranked", recommendation=dict(source=dict(start_us=start * SECOND, end_us=end * SECOND))))
             clips.append(asset.id)
         queue.complete(claim, queue.results(claim.job.id)["render"])
         self.worker.publishing.expand_next()
@@ -539,3 +539,128 @@ def test_nothing_is_posted_without_a_complete_approval(clipr, hand, change):
         body[name] = {**body[name], **value} if isinstance(value, dict) else value
     assert hand.send(job, clip, body).status_code == 422
     assert not rows(clipr.repo, t.clip_posts)
+
+
+@pytest.mark.parametrize("rate, pictures", [("30", 91), ("30000/1001", 92)])
+def test_a_clip_whose_length_was_once_a_picture_too_long_also_becomes_a_short(clipr, hand, tmp_path, rate, pictures):
+    from app.media.probe import binary
+    from app.media.process import run_process
+    path = tmp_path / "clip.mp4"
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", f"testsrc2=s=180x320:r={rate}", "-f", "lavfi", "-i",
+        "sine=440:sample_rate=48000", "-frames:v", str(pictures), "-t", "4", "-shortest", "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-movflags", "+faststart", str(path)])
+    clipr.files = [path.read_bytes()]
+    job, (clip,) = hand.job([(1, 11)])
+    hand.post(job, clip)
+    clipr.post(5)
+    assert hand.states() == {"instagram": "published", "youtube": "published"}
+
+
+WRITTEN = dict(written_by="clipr", visibility="public")
+TITLES = [dict(title="Who won the race? 🏁"), dict(title="A <b>wild</b> ending", hook="And then"), dict(title="The last lap")]
+
+
+def typed(text):
+    return dict(reel_caption=text, without_caption=not text, visibility="public")
+
+
+def queue_written(clipr, metadata, where="both", key="link"):
+    project, revision = clipr.draft(TWITCH, part=PART, name=key)
+    body = clipr.body(revision, TWITCH + "#t=7200-7230", where, key=key)
+    body["consent"]["metadata"] = metadata
+    return enqueue(clipr.client, project, body)
+
+
+def texts(entry):
+    """What each post says, by account and clip."""
+    found = {}
+    for reel in entry["reels"]:
+        metadata = reel["metadata"]
+        found[reel["platform"], reel["clip_number"]] = metadata["text"]["description"] if reel["platform"] == "youtube" else metadata["reel_caption"]
+    return found
+
+
+def test_clipr_writes_the_captions_and_a_typed_one_wins(clipr):
+    receipt = queue_written(clipr, [WRITTEN, WRITTEN, typed("My own words #racing")])
+    assert receipt["consent"]["metadata"] == [WRITTEN, WRITTEN, typed("My own words #racing")]
+    assert not clipr.overview()[0]["reels"]  # The texts do not exist yet, and the page can say so.
+    clipr.finish([(1, 11), (12, 22), (23, 33)], TITLES)
+    expected = {1: "Who won the race? 🏁", 2: "A b wild /b ending", 3: "My own words #racing"}
+    assert texts(clipr.overview()[0]) == {(place, number): text for place in ("instagram", "youtube") for number, text in expected.items()}
+    clipr.post(150, step=5)
+    assert sorted(clipr.instagram.captions.values()) == sorted(expected.values())
+    sent = [upload["metadata"]["snippet"] for upload in clipr.shorts.uploads.values()]
+    assert sorted(snippet["description"] for snippet in sent) == sorted(expected.values())
+    assert {snippet["title"] for snippet in sent} == {"Who won the race? 🏁", "A b wild /b ending", "The last lap"}
+
+
+def test_one_choice_gives_every_clip_its_own_text_and_a_skipped_clip_shifts_nothing(clipr):
+    queue_written(clipr, WRITTEN, "instagram")
+    clipr.finish([(1, 11), (12, 22)], TITLES)
+    assert texts(clipr.overview()[0]) == {("instagram", 1): "Who won the race? 🏁", ("instagram", 2): "A b wild /b ending"}
+
+
+@pytest.mark.parametrize("card, caption", [
+    (dict(title="#a #b #c #d #e #f ##g"), "#a #b #c #d #e f g"), (dict(title="x" * 9000), "x" * 1000), (dict(title="🏁" * 9000), "🏁" * 1000),
+    (dict(title="two\nlines\tand\x00more"), "two lines and more"), (dict(title=" <> ", hook="The opening words"), "The opening words"),
+    (dict(title="Untitled clip", hook="The opening words"), "The opening words"), (dict(title="Untitled clip", hook=""), ""), (dict(title=None), ""),
+    (dict(), ""), (dict(title=7), "7"), (dict(title="\ud83c"), "")])
+def test_no_title_can_stop_a_post(clipr, card, caption):
+    from app.domain.written_captions import written_caption
+    assert written_caption(card.get("title"), card.get("hook")).reel_caption == caption
+    if "\ud83c" in str(card.get("title")):
+        return  # A broken sign cannot be saved with a job in the first place.
+    queue_written(clipr, [WRITTEN] * 3)
+    clipr.finish([(1, 11)], [card])
+    clipr.post(5)
+    entry, = clipr.overview()
+    assert not entry["holds"] and {reel["state"] for reel in entry["reels"]} == {"published"}
+    assert set(texts(entry).values()) == {caption} and len(clipr.instagram.posts) == len(clipr.shorts.public) == 1
+
+
+def test_the_text_of_a_reel_and_of_a_short_can_be_changed_until_it_goes_out(clipr):
+    sequence = queue_written(clipr, [WRITTEN] * 3)["sequence"]
+    clipr.finish([(1, 11), (12, 22)], TITLES)
+    clipr.post(5)  # The first clip is out.
+
+    def find(place, number):
+        return next(reel for reel in clipr.overview()[0]["reels"] if (reel["platform"], reel["clip_number"]) == (place, number))
+
+    def change(item, text, confirmed=True, **more):
+        return clipr.client.post(f"{PREFIX}/queue/{sequence}/reels/{item['id']}", json=dict(version=item["version"], metadata=typed(text), confirmed=confirmed, **more))
+    assert not find("instagram", 1)["editable"] and not find("youtube", 1)["editable"]
+    assert change(find("youtube", 1), "Too late").status_code == 409
+    short, reel = find("youtube", 2), find("instagram", 2)
+    assert short["editable"] and reel["editable"]
+    assert change(short, "Not approved", confirmed=False).status_code == 409
+    for wrong in (dict(title="a < b"), dict(title=" "), dict(title="x" * 101)):
+        assert change(short, "Text", **wrong).status_code == 422
+    assert change(short, "🌊" * 1500).status_code == 422  # More than a YouTube description takes.
+    assert change(reel, "A new Reel text").status_code == 204
+    assert change(short, "A new description", title="A  new title").status_code == 204
+    assert change(short, "From an old page").status_code == 409
+    assert change(find("youtube", 2), "").status_code == 204  # The title stays when only the text changes.
+    metadata = find("youtube", 2)["metadata"]
+    assert metadata["text"]["title"] == "A new title" and metadata["text"]["description"] == ""
+    assert (metadata["visibility"], metadata["made_for_kids"], metadata["contains_synthetic_media"]) == ("public", False, False)
+    assert change(find("youtube", 2), "A new description").status_code == 204
+    clipr.post(70)
+    assert "A new Reel text" in clipr.instagram.captions.values()
+    last = list(clipr.shorts.uploads.values())[-1]["metadata"]
+    assert last["snippet"]["title"] == "A new title" and last["snippet"]["description"] == "A new description"
+    assert len(clipr.shorts.public) == len(clipr.instagram.posts) == 2
+
+
+def test_a_clip_posted_by_hand_needs_its_own_text(clipr, hand):
+    job, (clip,) = hand.job([(1, 11)])
+    refused = hand.send(job, clip, hand.body(hand.check(job, clip), metadata=WRITTEN))
+    assert refused.status_code == 422 and not rows(clipr.repo, t.clip_posts)
+
+
+@pytest.mark.parametrize("wrong", [dict(written_by="me", visibility="public"), dict(written_by="clipr"), {**WRITTEN, "reel_caption": "x"}, [WRITTEN] * 2])
+def test_only_a_complete_choice_lets_clipr_write(clipr, wrong):
+    project, revision = clipr.draft(TWITCH)
+    body = clipr.body(revision, TWITCH)
+    body["consent"]["metadata"] = wrong
+    assert clipr.client.post(f"{PREFIX}/projects/{project}/queue", json=body).status_code == 422
+    assert not rows(clipr.repo, t.publishing_intake)

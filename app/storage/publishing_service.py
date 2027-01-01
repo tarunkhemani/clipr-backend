@@ -114,11 +114,12 @@ def authorization_error(connection, operation, *, instagram_owner=None):
     return None
 
 
-def clip_titles(connection, job_id):
+def clip_names(connection, job_id):
+    """The title and the opening words of each finished clip."""
     queue = t.job_queue.c
     results = connection.scalar(sa.select(queue.results).where(queue.job_id == job_id)) or {}
     cards = results.get("render", {}).get("data", {}).get("clips")
-    return {card["asset_id"]: card.get("title") for card in (cards if isinstance(cards, list) else ())
+    return {card["asset_id"]: (card.get("title"), card.get("hook")) for card in (cards if isinstance(cards, list) else ())
             if isinstance(card, dict) and isinstance(card.get("asset_id"), str)}
 
 
@@ -345,11 +346,11 @@ class PublishingQueue:
                 connection.execute(t.publishing_dispatch.insert(), [
                     dict(delivery_id=item.id, error_code="metadata_required") for item in planned])
             elif instruction.instagram or consent:
-                titles = clip_titles(connection, batch["job_id"]) if instruction.instagram else {}
+                names = clip_names(connection, batch["job_id"]) if instruction.instagram else {}
                 connection.execute(t.publishing_metadata.insert(), [
                     dict(delivery_id=item.id, approved_us=instruction.instagram.approved_us if instruction.instagram else now_us,
                          record=(instruction.instagram.consent.record_for(item.account.platform, item.clip.clip_number,
-                                                                          titles.get(item.clip.asset_id, "")) if instruction.instagram
+                                                                          *names.get(item.clip.asset_id, ())) if instruction.instagram
                                  else consent.for_platform(item.account.platform)).model_dump(mode="json"))
                     for item in planned])
             connection.execute(t.publishing_reservations.insert(), [dict(delivery_id=delivery.id, platform=delivery.account.platform,

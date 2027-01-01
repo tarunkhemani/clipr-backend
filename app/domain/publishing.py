@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, ConfigDict, Field, StrictBool, StringConstra
 from app.domain.base import Contract, Digest, Id, PositiveInt, TimeUs, unique
 from app.domain.hashing import digest
 from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption, CaptionText, short_title
+from app.domain.written_captions import WrittenCaption, written_caption
 from app.domain.youtube import linked_part, linked_video, part_link, whole_youtube
 
 
@@ -42,22 +43,27 @@ class InstagramConsent(Contract):
     rights_confirmed: StrictBool
     confirmed: StrictBool
     interval_minutes: int = Field(strict=True, ge=60, le=60)
-    metadata: ApprovedReelCaption | Annotated[tuple[ApprovedReelCaption, ...], Field(min_length=1, max_length=5)]
+    metadata: ApprovedReelCaption | WrittenCaption | Annotated[tuple[ApprovedReelCaption | WrittenCaption, ...], Field(min_length=1, max_length=5)]
     download_confirmed: StrictBool = Field(default=False, exclude_if=lambda value: not value)
 
-    def for_clip(self, number: int) -> ApprovedReelCaption:
+    def for_clip(self, number: int, *names) -> ApprovedReelCaption:
+        """The text for one clip. `names` is what the finished clip offers for a caption by Clipr, the best first."""
         # Render failures leave gaps. Never shift captions to the next successful Reel.
-        if isinstance(self.metadata, tuple):
-            return self.metadata[number - 1]
-        return self.metadata
+        caption = self.metadata[number - 1] if isinstance(self.metadata, tuple) else self.metadata
+        return written_caption(*names) if isinstance(caption, WrittenCaption) else caption
+
+    @property
+    def written(self) -> bool:
+        """Whether Clipr writes any of the captions."""
+        return any(isinstance(caption, WrittenCaption) for caption in (self.metadata if isinstance(self.metadata, tuple) else (self.metadata,)))
 
     @property
     def accounts(self) -> tuple[PublishingAccount, ...]:
         chosen = (self.account, self.youtube and self.youtube.account)
         return tuple(PublishingAccount(platform=a.platform, account_id=a.account_id) for a in chosen if a)
 
-    def record_for(self, platform: str, number: int, title: str) -> ApprovedReelCaption | ApprovedMetadata:
-        caption = self.for_clip(number)
+    def record_for(self, platform: str, number: int, title: str = "", hook: str = "") -> ApprovedReelCaption | ApprovedMetadata:
+        caption = self.for_clip(number, title, hook)
         if platform != "youtube":
             return caption
         post = self.youtube
@@ -71,7 +77,7 @@ class InstagramConsent(Contract):
         if not self.accounts:
             raise ValueError("Choose Instagram, YouTube or both")
         captions = self.metadata if isinstance(self.metadata, tuple) else (self.metadata,)
-        if self.youtube and any(len(caption.reel_caption.encode("utf-8")) > 5000 for caption in captions):
+        if self.youtube and any(len(caption.reel_caption.encode("utf-8")) > 5000 for caption in captions if isinstance(caption, ApprovedReelCaption)):
             raise ValueError("Shorten the caption to fit a YouTube description")
         if not self.rights_confirmed or not self.confirmed:
             raise ValueError("Confirm publishing rights and this batch")
