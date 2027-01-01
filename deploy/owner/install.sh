@@ -98,11 +98,15 @@ if [[ $mode == back ]]; then
     [[ -n $PREVIOUS_BACKEND && -n $PREVIOUS_FRONTEND ]] && folder "$PREVIOUS_BACKEND" >/dev/null ||
         { echo 'There is no previous release on this server.' >&2; exit 1; }
     idle check
-    # The version of 29 December 2026 knows neither chosen languages nor clips posted by hand.
-    if ! docker run --rm --entrypoint test "freeclip-owner:$PREVIOUS_BACKEND" -f tools/ready_older_version.py 2>/dev/null; then
-        docker exec freeclip-api-1 python -B -m tools.ready_older_version || {
+    # The version of 29 December 2026 knows neither chosen languages nor clips posted by hand, and the next ones no parts of videos.
+    previous_has() { docker run --rm --entrypoint test "freeclip-owner:$PREVIOUS_BACKEND" -f "$1" 2>/dev/null; }
+    known=()
+    ! previous_has tools/ready_older_version.py || known+=(languages)
+    ! previous_has app/media/video_parts.py || known+=(parts)
+    if ((${#known[@]} < 2)); then
+        docker exec freeclip-api-1 python -B -m tools.ready_older_version ${known[@]+"${known[@]}"} || {
             [[ $? != 3 ]] || exit 1
-            echo 'WARNING: the saved projects could not be prepared. One with a chosen language may not open.' >&2
+            echo 'WARNING: the saved projects could not be prepared. One with a chosen language or a part of a video may not open.' >&2
         }
     fi
     swap_settings

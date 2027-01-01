@@ -172,3 +172,85 @@ def test_an_older_version_can_open_a_draft_with_a_chosen_language(tmp_path, monk
     assert all("spoken_language" not in draft and draft["clip_style"] == "funny" for draft in newest.values())
     database.close()
     get_settings.cache_clear()
+
+
+def test_an_older_version_can_open_a_draft_with_a_part_of_a_video(tmp_path, monkeypatch, capsys):
+    import uuid
+    from app.core.settings import get_settings
+    from app.domain.drafts import ClipDraft, DraftSave
+    from app.media.youtube import clip_link
+    from app.storage.database import Database
+    from app.storage.draft_service import DraftService
+    from app.storage.repository import Repository
+    from tools import ready_older_version
+    monkeypatch.setenv("CLIPR_ENV_FILE", "")
+    monkeypatch.setenv("CLIPR_DATA_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    database = Database(tmp_path)
+    database.upgrade()
+    repository = Repository(database)
+    video, stream = "https://www.youtube.com/watch?v=jNQXAc9IVRw", "https://www.twitch.tv/videos/123456789"
+
+    def draft(**fields):
+        project = repository.create_project(ProjectCreate(name="A video", kind="clips"))
+        DraftService(repository).save(project.id, DraftSave(expected_revision=project.current_revision, save_id=uuid.uuid4().hex,
+                                                            name="A video", draft=ClipDraft(**fields)))
+        return project.id
+    both = dict(part_start_seconds=7200, part_end_seconds=14400)
+    wanted = {draft(url=video, spoken_language="en", **both): video + "#t=7200-14400", draft(url=stream + "?t=1h#old", part_end_seconds=60): stream + "?t=1h#t=0-60",
+              draft(url=video, part_start_seconds=60): video, draft(url="", **both): "", draft(url=video): video}
+    meant = {project: clip_link(DraftService(repository).get(project).draft.model_dump()) for project, link in wanted.items() if "#" in link}
+    assert [ready_older_version.main(["languages"]), ready_older_version.main(["languages"]), ready_older_version.main(["languages", "parts"])] == [4, 0, 0]
+    for project, link in wanted.items():
+        saved = DraftService(repository).get(project).draft
+        assert saved.url == link and not {"part_start_seconds", "part_end_seconds"} & {*saved.model_dump(mode="json")}
+        assert project not in meant or clip_link(saved.model_dump()) == meant[project]  # The newer version still reads the same part.
+    assert ready_older_version.main(["parts"]) == 1  # The one with a language.
+    assert "WARNING" not in capsys.readouterr().err
+    database.close()
+    get_settings.cache_clear()
+
+
+def test_downloads_that_an_older_version_never_deletes_are_named(repo, capsys):
+    from app.domain.records import Asset, MediaMetadata, Provenance
+    from app.storage import tables as t
+    from tools.ready_older_version import stream_downloads
+    with repo.engine.begin() as db:
+        for number, provider in enumerate(("youtube", "twitch", "kick", "kick")):
+            asset = Asset(id=new_id(), sha256=f"{number}" * 64, size_bytes=1000 + number, media_type="video/mp4", metadata=MediaMetadata(kind="video", duration_us=1, width=2, height=2),
+                          provenance=Provenance(origin="provider", provider=provider, source_identity="x"), created_at=datetime.now(timezone.utc), validated_at=datetime.now(timezone.utc), validator_version="test")
+            db.execute(t.assets.insert().values(id=asset.id, storage_key=f"uploads/{asset.id}.mp4", record=asset.model_dump(mode="json")))
+            if number == 3:
+                db.execute(t.retention_objects.insert().values(id=new_id(), asset_id=asset.id, storage_key=f"uploads/{asset.id}.mp4", directory=False,
+                                                               state="expired", eligible_us=1, expires_us=1, expired_us=1))
+        assert tuple(stream_downloads(db)) == (2, 2003)
+
+
+def test_the_download_check_reports_each_site_and_goes_on_after_a_refusal(tmp_path, monkeypatch, capsys):
+    from app.core.settings import get_settings
+    from app.media import youtube
+    from app.media.probe import binary
+    from app.providers.retry import ProviderError
+    from tools import check_downloads
+    monkeypatch.setenv("CLIPR_ENV_FILE", "")
+    monkeypatch.setenv("CLIPR_DATA_DIR", str(tmp_path / "new"))
+    get_settings.cache_clear()
+    asked = []
+
+    def download(attempt, url, *, part, pieces):
+        asked.append((url, part))
+        if "twitch" in url:
+            raise ProviderError("provider_blocked", "Twitch refused.", stage="import", status=403)
+        path = Path(attempt.path(".mp4"))
+        subprocess.run([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=size=64x36:duration=1", str(path)], check=True)
+        return path, {"title": "A title", "part": {"start": 1.0, "end": 2.0, "video_duration": 9.0}}, url
+    monkeypatch.setattr(youtube, "download_into", download)
+    assert check_downloads.main() == 1
+    first, *results = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert first == {"browser_imitation": True, "youtube_cookies": False}  # Kick needs the first. It comes with curl_cffi.
+    assert [(r["site"], r["ok"]) for r in results] == [("YouTube", True), ("Twitch", False), ("Kick", True)]
+    assert (results[1]["code"], results[1]["status"], results[0]["height"]) == ("provider_blocked", 403, 36)
+    assert all(part[1] - part[0] == 60 and "#" not in url for url, part in asked)
+    assert check_downloads.main(["https://kick.com/a/videos/01a27b6b-66f0-7ab5-abe8-9b3ec06c2934"]) == 1
+    assert "part_missing" in capsys.readouterr().out and not list((tmp_path / "new/tmp").iterdir())
+    get_settings.cache_clear()

@@ -30,6 +30,21 @@ Any other `CLIPR_` setting changed by hand in `/etc/freeclip/workspace.env` stay
 
 **Going back.** The database copy of each release is in `/var/lib/freeclip/releases`. An earlier version cannot open everything that a later one has saved. The release notes say what is affected. The installer does not put the old database back, because that would lose newer projects. When the previous version does not know clips posted by hand, going back is refused while one still waits in the Instagram queue. Drafts that name a spoken language are saved again without it, because that version could not open them.
 
+A version from before parts of videos could not open a draft with a start and end, so they move into its link (`#t=7200-14400`). That version then ignores them and uses the whole video. It refuses Twitch and Kick links and never deletes downloads from there. To avoid leftovers, wait 20 minutes after the last such job before going back. Otherwise they stay until the newer version runs again.
+
+## Twitch and Kick
+
+Each has its own switch. To turn one off, put `CLIPR_TWITCH_LINKS=false` or `CLIPR_KICK_LINKS=false` into `/etc/freeclip/workspace.env` and run the installer again with the same two commits. New links to that site are then refused, and the page no longer names it. Saved projects, clips and downloads stay usable.
+
+A site may treat a server differently from a PC at home. This takes one minute of video from YouTube, Twitch and Kick, and deletes it again. It can run before a release, after `install.sh <backend> <frontend> --build`, while the site keeps running. It starts no job and uses no ChatGPT or Groq.
+
+```sh
+cookies=(); sudo test -s /var/lib/freeclip/youtube/session.txt && cookies=(-e CLIPR_COOKIE_FILE=/run/freeclip-youtube/session.txt -v /var/lib/freeclip/youtube:/run/freeclip-youtube:ro)
+sudo docker run --rm --init --cap-drop ALL --security-opt no-new-privileges --memory 2g "${cookies[@]}" freeclip-owner:<backend> python -B -m tools.check_downloads
+```
+
+Each line says `"ok": true`, or names the refusal. `"browser_imitation": true` must be in the first line, because Kick needs it. Recordings disappear, those of Kick after about 30 days. Then add other links at the end, such as `https://kick.com/CHANNEL/videos/ID#t=600-660`, with the times in seconds.
+
 ## Backups and alerts
 
 Both are off until they are set up once. They need [safety.yml](safety.yml), a small CloudFormation stack with a private bucket, an email topic and one alarm.
