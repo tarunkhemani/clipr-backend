@@ -6,7 +6,8 @@ import pytest
 from app.api.publishing import PREFIX, intake
 from app.core.settings import get_settings
 from app.domain.base import new_id
-from app.media.probe import probe_media
+from app.media.probe import binary, probe_media
+from app.media.process import run_process
 from app.publisher.instagram import InstagramAdapter
 from app.publisher.runtime import Publisher
 from app.storage import tables as t
@@ -243,3 +244,21 @@ def test_the_switch_turns_it_off(shop, monkeypatch):
     shop.worker.queue.settings = get_settings()
     assert "post_finished_clips" not in shop.client.get("/api/v1/capabilities").json()
     assert shop.client.get(f"{PREFIX}/clips/{job}/{clip}").status_code == 404
+
+
+@pytest.mark.parametrize("rate,pictures", [("30", 90), ("30", 91), ("30", 92), ("30000/1001", 91), ("30000/1001", 92), ("24", 74)])
+def test_a_clip_of_any_length_keeps_every_picture(shop, repo, tmp_path, rate, pictures):
+    """A third of all lengths at 30 pictures a second end in ...667 microseconds, which once asked for a picture too many."""
+    path = tmp_path / "clip.mp4"
+    run_process([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", f"testsrc2=s=180x320:r={rate}", "-f", "lavfi", "-i",
+        "sine=440:sample_rate=48000", "-frames:v", str(pictures), "-t", "4", "-shortest", "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-movflags", "+faststart", str(path)])
+    shop.files = [path.read_bytes()]
+    _, job, (clip,) = shop.job([(10, 40)])
+    before = repo.get_asset(clip).metadata.streams[0].duration_us
+    assert shop.post(job, clip).status_code in (200, 201, 202)
+    shop.work()
+    made = repo.get_job(shop.overview()[0]["receipt"]["job_id"])
+    assert made.state == "completed", made.errors
+    copy = repo.get_asset(shop.worker.queue.results(made.id)["render"].data["clips"][0]["asset_id"])
+    assert abs(copy.metadata.streams[0].duration_us - before) <= 2
