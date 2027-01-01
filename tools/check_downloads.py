@@ -53,7 +53,7 @@ def main(links=()):
     results = []
     for link in links or LINKS:
         results.append(check(link))
-        print(json.dumps(results[-1], ensure_ascii=False), flush=True)
+        print(json.dumps(results[-1]), flush=True)
     return 0 if all(result["ok"] for result in results) else 1
 
 

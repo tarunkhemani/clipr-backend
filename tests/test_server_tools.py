@@ -1,6 +1,7 @@
 """The programs that look after the server: settings, idle check, backup, restore and alerts. Nothing here reaches AWS."""
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import io
 import json
 from pathlib import Path
 import runpy
@@ -226,7 +227,7 @@ def test_downloads_that_an_older_version_never_deletes_are_named(repo, capsys):
         assert tuple(stream_downloads(db)) == (2, 2003)
 
 
-def test_the_download_check_reports_each_site_and_goes_on_after_a_refusal(tmp_path, monkeypatch, capsys):
+def test_the_download_check_reports_each_site_and_goes_on_after_a_refusal(tmp_path, monkeypatch):
     from app.core.settings import get_settings
     from app.media import youtube
     from app.media.probe import binary
@@ -243,14 +244,15 @@ def test_the_download_check_reports_each_site_and_goes_on_after_a_refusal(tmp_pa
             raise ProviderError("provider_blocked", "Twitch refused.", stage="import", status=403)
         path = Path(attempt.path(".mp4"))
         subprocess.run([binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=size=64x36:duration=1", str(path)], check=True)
-        return path, {"title": "A title", "part": {"start": 1.0, "end": 2.0, "video_duration": 9.0}}, url
+        return path, {"title": "A title \U0001f534", "part": {"start": 1.0, "end": 2.0, "video_duration": 9.0}}, url
     monkeypatch.setattr(youtube, "download_into", download)
+    monkeypatch.setattr("sys.stdout", io.TextIOWrapper(buffer := io.BytesIO(), "cp1252", write_through=True))  # A Windows console knows no such sign.
     assert check_downloads.main() == 1
-    first, *results = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    first, *results = [json.loads(line) for line in buffer.getvalue().decode("cp1252").splitlines()]
     assert first == {"browser_imitation": True, "youtube_cookies": False}  # Kick needs the first. It comes with curl_cffi.
     assert [(r["site"], r["ok"]) for r in results] == [("YouTube", True), ("Twitch", False), ("Kick", True)]
     assert (results[1]["code"], results[1]["status"], results[0]["height"]) == ("provider_blocked", 403, 36)
     assert all(part[1] - part[0] == 60 and "#" not in url for url, part in asked)
     assert check_downloads.main(["https://kick.com/a/videos/01a27b6b-66f0-7ab5-abe8-9b3ec06c2934"]) == 1
-    assert "part_missing" in capsys.readouterr().out and not list((tmp_path / "new/tmp").iterdir())
+    assert b"part_missing" in buffer.getvalue() and not list((tmp_path / "new/tmp").iterdir())
     get_settings.cache_clear()
