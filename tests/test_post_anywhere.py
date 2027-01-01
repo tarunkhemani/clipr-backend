@@ -94,7 +94,7 @@ class Everything:
         project = self.client.post("/api/v1/projects", json={"name": name, "kind": "clips"}).json()["id"]
         chosen = dict(part_start_seconds=part[0], part_end_seconds=part[1]) if part else {}
         saved = self.client.put(f"/api/v1/projects/{project}/draft", json=dict(expected_revision=1, save_id=new_id(), name=name,
-            draft=dict(kind="clips", url=url, include_gameplay=False, max_clips=3, **{**chosen, **changes})))
+            draft=dict(kind="clips", url=url, include_gameplay=False, **{"max_clips": 3, **chosen, **changes})))
         assert saved.status_code == 200, saved.text
         return project, saved.json()["draft_revision"]
 
