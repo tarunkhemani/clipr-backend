@@ -303,24 +303,24 @@ def test_the_length_of_a_stream_is_asked_at_its_own_address(lengths):
     assert lengths.length("https://www.twitch.tv/monstercat").json()["error"]["code"] == "unsupported_twitch_link"
 
 
-def test_automatic_posting_refuses_a_stream_before_anything_runs(intake, repo):
+def test_the_original_of_another_video_is_never_used_for_a_stream(intake, repo):
     bind(repo)
     project, request = simulate(repo, "stream", url=TWITCH)
     jobs = JobService(repo, publishing_owner="owner", publishing_simulation=True)
-    for start in (lambda: intake.enqueue("owner", project, request), lambda: jobs.submit_saved_creation(project, request)):
-        with pytest.raises(StoreError) as error:
-            start()
-        assert error.value.code == "publishing_link_invalid"
+    with pytest.raises(StoreError) as error:
+        jobs.submit_saved_creation(project, request)
+    assert error.value.code == "publishing_original_required"
+    entry = intake.enqueue("owner", project, request)
+    assert intake.promote_next() is None and intake.get("owner", entry.sequence).state == "needs_original"
 
 
 def test_a_clip_of_a_stream_can_be_posted_by_hand(shop, repo):
-    """The queue knows YouTube videos only, so it is treated like a clip from an uploaded file."""
     from app.storage import tables as t
     _, job, (clip, *_) = shop.job([(10, 40), (50, 80), (90, 120)], key="stream", url=PART)
     assert not shop.check(job, clip)["similar"]
     assert shop.post(job, clip).status_code == 202
     post, = rows(repo, t.clip_posts)
-    assert post.video_id is None and (post.start_us, post.end_us) == (7210 * SECOND, 7240 * SECOND)
+    assert post.video_id == "twitch:" + TWITCH.rsplit("/", 1)[1] and (post.start_us, post.end_us) == (7210 * SECOND, 7240 * SECOND)
 
 
 def test_the_public_page_still_takes_youtube_only(environment, monkeypatch):

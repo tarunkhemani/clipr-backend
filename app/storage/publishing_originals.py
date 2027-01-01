@@ -1,33 +1,40 @@
-"""Publishing may use a declared upload. A YouTube URL is only a lookup key."""
+"""Publishing may use a declared upload. A link is only a lookup key: two parts of one video are two sources."""
 from urllib.parse import parse_qs, urlsplit
 
 import sqlalchemy as sa
 
 from app.domain.base import utc_now
 from app.domain.publishing import OriginalIdentity
-from app.domain.youtube import linked_part, youtube_video_id
+from app.domain.youtube import linked_part, linked_video, part_link, streaming_site
+from app.media.video_parts import check_part_upload
+from app.media.youtube import canonical_video_url, clip_link
 from app.storage.asset_service import AssetService
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
 from app.storage.tables import publishing_originals as originals
 
 
-def video_key(url):
+def source_link(url, start=None, end=None):
+    """The one address of a link to publish from, with the part that it or the draft names."""
     try:
-        key = youtube_video_id(url)
+        video = linked_video(url)
         values = parse_qs(urlsplit(url.strip()).query, keep_blank_values=True).get("v")
-        if values is not None and values != [key]:
+        if video.site == "youtube" and values is not None and values != [video.id]:
             raise ValueError()
-        return key
     except ValueError:
-        raise StoreError("publishing_link_invalid", "Use a link identifying one YouTube video.") from None
+        if streaming_site(url):
+            canonical_video_url(url)  # Says which links of that site work.
+        raise StoreError("publishing_link_invalid", "Use a link to one YouTube video or one recorded Twitch or Kick stream.") from None
+    return clip_link({"url": url, "part_start_seconds": start, "part_end_seconds": end})
 
 
-def require_whole_video(draft):
-    """A declared original is the whole video, and its clips are posted without anybody looking at them first."""
-    if linked_part(draft.url) or (draft.part_start_seconds, draft.part_end_seconds) != (None, None):
-        raise StoreError("publishing_part_unsupported",
-            "Automatic posting works with whole videos only. Turn it off, or remove the start and end.", 409)
+def draft_link(draft):
+    return source_link(draft.url, draft.part_start_seconds, draft.part_end_seconds)
+
+
+def source_key(link):
+    """What an original is saved under. For a whole YouTube video it is the plain ID, as it always was."""
+    return part_link(linked_video(link).key, linked_part(link))
 
 
 def conflict():
@@ -37,21 +44,25 @@ def conflict():
 def attach_original(repository, owner_id, asset_id, *, rights_confirmed, url=None):
     if not owner_id or rights_confirmed is not True:
         raise StoreError("publishing_rights_required", "Confirm your authority to publish the original.", 403)
-    video_id = video_key(url) if url is not None else None
-    asset = validate_upload(repository, asset_id, video_id)
+    link = source_link(url) if url is not None else None
+    video_id = source_key(link) if link else None
+    asset = validate_upload(repository, asset_id, link)
     with repository.engine.begin() as connection:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
         save_original(connection, owner_id, asset, video_id)
     return {"asset_id": asset_id, "video_id": video_id}
 
 
-def validate_upload(repository, asset_id, video_id):
+def validate_upload(repository, asset_id, link):
     asset, _ = AssetService(repository).resolve(asset_id)
     provenance = asset.provenance
+    made_for = provenance.source_identity
     if (provenance.origin != "upload" or asset.metadata.kind != "video" or provenance.provider
             or provenance.parent_asset_ids
-            or linked_part(provenance.source_identity) or (provenance.source_identity and video_key(provenance.source_identity) != video_id)):
+            or (made_for and (link is None or source_key(source_link(made_for)) != source_key(link)))):
         raise conflict()
+    if link and (part := linked_part(link)):
+        check_part_upload(asset.metadata.duration_us, part)
     return asset
 
 
@@ -91,15 +102,13 @@ def withdraw_original(connection, owner_id, asset_id):
 def original_for(repository, owner_id, draft):
     if not owner_id:
         raise StoreError("publishing_owner_required", "Sign in as the publishing owner.", 403)
-    if not draft.source_asset_id:
-        require_whole_video(draft)
-    match = originals.c.asset_id == draft.source_asset_id if draft.source_asset_id else (
-        originals.c.video_id == video_key(draft.url))
+    key = source_key(draft_link(draft)) if draft.url or not draft.source_asset_id else None
+    match = originals.c.asset_id == draft.source_asset_id if draft.source_asset_id else originals.c.video_id == key
     with repository.engine.connect() as connection:
         row = connection.execute(sa.select(originals).where(match, originals.c.owner_id == owner_id)).one_or_none()
     if row is None:
         raise StoreError("publishing_original_required", "Attach an authorized original before publishing.", 409)
-    if draft.url and video_key(draft.url) != row.video_id:
+    if key and key != row.video_id:
         raise conflict()
     return row
 

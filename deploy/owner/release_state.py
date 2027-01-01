@@ -5,6 +5,7 @@
     python3 release_state.py compare FILE    after the new version has started
 """
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -38,8 +39,14 @@ def busy(db, now):
     return found
 
 
+def shown(value):
+    """A link that was hidden from an older version, as the newer one brings it back."""
+    hidden = '{"newer": '
+    return json.dumps(json.loads(value)["newer"]) if isinstance(value, str) and value.startswith(hidden) else value
+
+
 def queue(db):
-    return {name: db.execute(f"SELECT * FROM publishing_{name} ORDER BY rowid").fetchall() for name in UNCHANGED}
+    return {name: [tuple(map(shown, row)) for row in db.execute(f"SELECT * FROM publishing_{name} ORDER BY rowid")] for name in UNCHANGED}
 
 
 def read_only(path):

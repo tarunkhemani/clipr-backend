@@ -302,26 +302,25 @@ def test_clips_of_two_parts_are_compared_on_the_clock_of_the_video(shop, repo):
 
 
 @pytest.mark.parametrize("draft", [CHOSEN, {"part_end_seconds": 60}, {"url": PART}])
-def test_automatic_posting_refuses_a_part_before_anything_runs(owner, repo, draft):
+def test_automatic_posting_refuses_a_part_that_was_not_confirmed(owner, repo, draft):
     _, client = owner
     project, revision = save_link(client, URL, "auto")
     saved = client.put(f"/api/v1/projects/{project}/draft", json={"expected_revision": revision, "save_id": new_id(), "name": "auto",
         "draft": {"kind": "clips", "url": URL, "include_gameplay": False, "max_clips": 5, **draft}}).json()
     body = request_for(saved["draft_revision"])
     refused = client.post(f"{PREFIX}/projects/{project}/queue", json=body)
-    assert refused.status_code == 409 and refused.json()["error"]["code"] == "publishing_part_unsupported"
+    assert refused.status_code == 409 and refused.json()["error"]["code"] == "publishing_link_changed"
     assert not rows(repo, t.publishing_intake) and not rows(repo, t.jobs)
 
 
-def test_the_simulated_queue_and_a_direct_publishing_job_refuse_a_part_too(intake, repo):
+def test_the_original_of_a_whole_video_is_never_used_for_a_part(intake, repo):
     bind(repo)
     project, request = simulate(repo, "part", url=PART)
-    jobs = JobService(repo, publishing_owner="owner", publishing_simulation=True)
-    for start in (lambda: intake.enqueue("owner", project, request), lambda: jobs.submit_saved_creation(project, request)):
-        with pytest.raises(StoreError) as error:
-            start()
-        assert error.value.code == "publishing_part_unsupported"
-    assert not rows(repo, t.jobs)
+    with pytest.raises(StoreError) as error:
+        JobService(repo, publishing_owner="owner", publishing_simulation=True).submit_saved_creation(project, request)
+    assert error.value.code == "publishing_original_required"
+    entry = intake.enqueue("owner", project, request)
+    assert intake.promote_next() is None and intake.get("owner", entry.sequence).state == "needs_original"
 
 
 def test_the_owners_upload_tool_takes_the_part_and_not_the_whole_video(server, media, monkeypatch):

@@ -14,13 +14,12 @@ from app.domain.preview import PreviewRequest
 from app.domain.publishing import InstagramBinding, PublishingDestination, PublishingInstruction, SimulationBinding
 from app.domain.records import JobRequest, ProjectCreate
 from app.domain.timeline import EditSnapshot, ProjectSettings, ScriptWord
-from app.domain.youtube import linked_part
+from app.domain.youtube import linked_video, whole_youtube
 from app.media.versions import CAPTION_LOOK_VERSION
-from app.media.video_parts import clock
-from app.media.youtube import clip_link, require_site
+from app.media.youtube import clip_link, require_part_length, require_site
 from app.storage.asset_service import AssetService, sha256_file
 from app.storage.preview_service import PreviewService
-from app.storage.publishing_originals import conflict, declared_original, original_for, original_identity, verify_original, video_key
+from app.storage.publishing_originals import conflict, declared_original, original_for, original_identity, source_key, verify_original
 from app.storage.publishing_service import authorized_accounts, save_intent
 from app.storage.publishing_staging import RECOVERY_MARGIN, STAGED_MAX_AGE
 from app.storage.repository import StoreError
@@ -104,9 +103,9 @@ class JobService:
 
     def submit_instagram_link(self, project_id, link, *, sequence, approved_us, request_hash):
         approval = link.approval
-        video_id = video_key(approval.source_url)
+        source = approval.source_url
         with self.repository.engine.connect() as connection:
-            original = declared_original(connection, self.publishing_owner, video_id)
+            original = declared_original(connection, self.publishing_owner, source_key(source))
         # An explicitly approved direct import is bound to this job's validated checkpoint.
         if link.original is not None and (original is None or link.original != original_identity(original)):
             raise StoreError("publishing_original_required", "Attach an authorized original before publishing.", 409)
@@ -114,12 +113,13 @@ class JobService:
         instruction = PublishingInstruction(enabled=True, source_eligible=True,
             destinations=tuple(PublishingDestination(account=account, authorized=True) for account in consent.accounts),
             interval_minutes=consent.interval_minutes, instagram=InstagramBinding(owner_id=self.publishing_owner,
-                sequence=sequence, approved_us=approved_us, video_id=video_id, original=link.original, consent=consent))
+                sequence=sequence, approved_us=approved_us, video_id=linked_video(source).key,
+                source_url=None if whole_youtube(source) else source, original=link.original, consent=consent))
         parameters = link.draft.model_dump(exclude={"kind", "file_mode", "url"})
         if link.original:
             parameters["source_asset_id"] = original.asset_id
         else:
-            parameters["url"] = approval.source_url
+            parameters["url"] = source
         return self.submit_creation("clip_extraction", parameters, client_id=approval.client_id,
             idempotency_key=approval.idempotency_key, project_id=project_id, expected_revision=approval.expected_revision,
             saved_request_hash=request_hash, automatic_file=link.original is not None, intake_sequence=sequence,
@@ -294,9 +294,7 @@ class JobService:
                 source_input = {"url": clip_link({**chosen, "url": chosen["url"] or ""})}
                 if source is None:
                     require_site(source_input["url"])
-                longest = self.settings.import_max_duration_seconds
-                if (part := linked_part(source_input["url"])) and longest and part[1] - part[0] > longest:
-                    raise StoreError("import_too_long", f"Choose a part of at most {clock(longest)}. This one is {clock(part[1] - part[0])} long.", 413)
+                require_part_length(source_input["url"], self.settings.import_max_duration_seconds)
             try:
                 clip_inputs = parameters
                 if style_render_retry:

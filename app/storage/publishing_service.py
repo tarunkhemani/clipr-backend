@@ -9,8 +9,9 @@ from app.domain.publishing import (AccountReservation, FinalClip, FinishedClips,
                                    PublishingAccount, PublishingHold, PublishingInstruction, plan_publication,
                                    reschedule_account)
 from app.domain.records import Asset
+from app.domain.youtube import linked_video
 from app.storage import tables as t
-from app.storage.publishing_originals import declared_original, original_identity
+from app.storage.publishing_originals import declared_original, original_identity, source_key
 from app.storage.publishing_staging import (DEFAULT_STAGING_BYTES, TERMINAL_DELIVERIES, protection_limit,
                                             reserved_bytes, slot_deadline)
 from app.storage.repository import StoreError
@@ -58,7 +59,7 @@ def instagram_source_approved(connection, job_id, binding):
         if posted is not None:
             return binding.original is not None and binding.original.sha256 == posted
     if binding.original is not None:
-        original = declared_original(connection, binding.owner_id, binding.video_id)
+        original = declared_original(connection, binding.owner_id, source_key(binding.link))
         return original is not None and original_identity(original) == binding.original
     queue = t.job_queue
     imported = connection.scalar(sa.select(queue.c.results["import"]).where(queue.c.job_id == job_id))
@@ -70,8 +71,8 @@ def instagram_source_approved(connection, job_id, binding):
     assets = t.assets
     provenance = assets.c.record["provenance"]
     return bool(connection.scalar(sa.select(assets.c.id).where(assets.c.id == asset_ids[0],
-        provenance["origin"].as_string() == "provider", provenance["provider"].as_string() == "youtube",
-        provenance["source_identity"].as_string() == f"https://www.youtube.com/watch?v={binding.video_id}")))
+        provenance["origin"].as_string() == "provider", provenance["provider"].as_string() == linked_video(binding.link).site,
+        provenance["source_identity"].as_string() == binding.link)))
 
 
 def authorization_error(connection, operation, *, instagram_owner=None):
@@ -113,12 +114,19 @@ def authorization_error(connection, operation, *, instagram_owner=None):
     return None
 
 
-def clip_titles(connection, job_id):
+def clip_names(connection, job_id):
+    """The title and the opening words of each finished clip."""
     queue = t.job_queue.c
     results = connection.scalar(sa.select(queue.results).where(queue.job_id == job_id)) or {}
     cards = results.get("render", {}).get("data", {}).get("clips")
-    return {card["asset_id"]: card.get("title") for card in (cards if isinstance(cards, list) else ())
+    return {card["asset_id"]: (card.get("title"), card.get("hook")) for card in (cards if isinstance(cards, list) else ())
             if isinstance(card, dict) and isinstance(card.get("asset_id"), str)}
+
+
+def refused_by(connection, job_id):
+    """The platform that does not take the copy of a finished clip, if the worker found one."""
+    return connection.scalar(sa.select(t.job_queue.c.results["render"]["data"]["clips"][0]["refused_by"].as_string())
+                             .where(t.job_queue.c.job_id == job_id))
 
 
 def valid_clip_number(value):
@@ -288,7 +296,7 @@ class PublishingQueue:
         files = t.publishing_files
         batch_id = batch["id"]
         instruction = PublishingInstruction.model_validate(batch["instruction"])
-        control = None
+        control, refusals = None, []
         if instruction.instagram:
             binding = instruction.instagram
             if self.repository.database.instagram_queue_controls_ready:
@@ -302,10 +310,15 @@ class PublishingQueue:
                 instruction = instruction.model_copy(update={"destinations": tuple(
                     destination.model_copy(update={"authorized": connected(connection, binding.owner_id, destination.account)})
                     for destination in instruction.destinations)})
+                if refused := refused_by(connection, batch["job_id"]):
+                    refusals = [PublishingHold(reason="reel_not_accepted", account=destination.account)
+                                for destination in instruction.destinations if destination.account.platform == refused]
+                    instruction = instruction.model_copy(update={"destinations": tuple(
+                        destination for destination in instruction.destinations if destination.account.platform != refused)})
         accounts = authorized_accounts(instruction)
         rows = connection.execute(sa.select(files).where(files.c.batch_id == batch_id).order_by(files.c.position)).all()
         protected_checksums = {row.sha256 for row in rows if row.protected_until_us and row.protected_until_us > now_us}
-        clips, holds = [], [PublishingHold.model_validate(hold) for hold in batch["holds"]]
+        clips, holds = [], [*(PublishingHold.model_validate(hold) for hold in batch["holds"]), *refusals]
         for row in rows:
             if accounts and not row.is_draft and row.sha256 not in protected_checksums:
                 holds.append(PublishingHold(reason="staging_hold_expired", clip_number=row.clip_number))
@@ -333,11 +346,11 @@ class PublishingQueue:
                 connection.execute(t.publishing_dispatch.insert(), [
                     dict(delivery_id=item.id, error_code="metadata_required") for item in planned])
             elif instruction.instagram or consent:
-                titles = clip_titles(connection, batch["job_id"]) if instruction.instagram else {}
+                names = clip_names(connection, batch["job_id"]) if instruction.instagram else {}
                 connection.execute(t.publishing_metadata.insert(), [
                     dict(delivery_id=item.id, approved_us=instruction.instagram.approved_us if instruction.instagram else now_us,
                          record=(instruction.instagram.consent.record_for(item.account.platform, item.clip.clip_number,
-                                                                          titles.get(item.clip.asset_id, "")) if instruction.instagram
+                                                                          *names.get(item.clip.asset_id, ())) if instruction.instagram
                                  else consent.for_platform(item.account.platform)).model_dump(mode="json"))
                     for item in planned])
             connection.execute(t.publishing_reservations.insert(), [dict(delivery_id=delivery.id, platform=delivery.account.platform,

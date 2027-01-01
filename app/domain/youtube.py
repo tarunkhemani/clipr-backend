@@ -34,6 +34,11 @@ class LinkedVideo:
         return f"https://www.twitch.tv/videos/{self.id}" if self.site == "twitch" else f"https://www.youtube.com/watch?v={self.id}"
 
     @property
+    def key(self):
+        """What tells this video from every other one: the plain ID for YouTube, `twitch:ID` or `kick:ID` otherwise."""
+        return self.id if self.site == "youtube" else f"{self.site}:{self.id}"
+
+    @property
     def reported_id(self):
         """The ID as yt-dlp gives it back."""
         return "v" + self.id if self.site == "twitch" else self.id
@@ -50,6 +55,11 @@ def linked_part(value):
 
 def part_link(url, part):
     return f"{url}#t={part[0]}-{part[1]}" if part else url
+
+
+def whole_youtube(link):
+    """The only kind of link that publishing entries knew before 2027. Those entries carry just the ID."""
+    return linked_video(link).site == "youtube" and not linked_part(link)
 
 
 def _address(value):

@@ -32,6 +32,8 @@ Any other `CLIPR_` setting changed by hand in `/etc/freeclip/workspace.env` stay
 
 A version from before parts of videos could not open a draft with a start and end, so they move into its link (`#t=7200-14400`). That version then ignores them and uses the whole video. It refuses Twitch and Kick links and never deletes downloads from there. To avoid leftovers, wait 20 minutes after the last such job before going back. Otherwise they stay until the newer version runs again.
 
+The version of 1 January 2027 (`02e9759`) and older ones cannot read queued links to streams, to parts of videos or with captions by Clipr. One of them would stop its whole posting queue, also when it is finished. So going back is refused while such a link waits or has posts to come: let them go out or cancel them on the queue page. Finished and cancelled ones are hidden, and appear again when the newer version starts. Whole YouTube links with typed captions, and clips posted by hand, go on as before.
+
 ## Twitch and Kick
 
 Each has its own switch. To turn one off, put `CLIPR_TWITCH_LINKS=false` or `CLIPR_KICK_LINKS=false` into `/etc/freeclip/workspace.env` and run the installer again with the same two commits. New links to that site are then refused, and the page no longer names it. Saved projects, clips and downloads stay usable.

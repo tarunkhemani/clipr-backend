@@ -32,6 +32,15 @@ def short_title(*candidates):
     raise ValueError("A YouTube title is required")
 
 
+def typed_title(value):
+    """A title that the owner typed for a Short, as YouTube takes it."""
+    check_publishing_characters(value)
+    title = " ".join(value.split())
+    if not title or "\n" in value or len(title.encode("utf-16-le")) > 200:
+        raise ValueError("Use a YouTube title of 1 to 100 characters on one line")
+    return short_title(title)
+
+
 class ClipContext(Contract):
     title: str
     hook: str
