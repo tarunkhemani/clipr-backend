@@ -37,7 +37,7 @@ def wait_seconds(n):
 
 
 def youtube_failure(error, *, transferring=False, site="YouTube"):
-    from yt_dlp.networking.exceptions import CertificateVerifyError, TransportError
+    from yt_dlp.networking.exceptions import CertificateVerifyError, HTTPError, TransportError
     from yt_dlp.utils import ContentTooShortError, DownloadError, ExtractorError, PostProcessingError
 
     chain = list(error_chain(error))
@@ -45,7 +45,9 @@ def youtube_failure(error, *, transferring=False, site="YouTube"):
         if isinstance(item, MediaError):
             return item
         # Before the HTTP status, which only says that something was refused.
-        if isinstance(item, ExtractorError) and "subscriber-only" in item.orig_msg.casefold():
+        # Kick answers the question whether this viewer is a subscriber with a refusal.
+        if (isinstance(item, ExtractorError) and "subscriber-only" in item.orig_msg.casefold()
+                or site == "Kick" and isinstance(item, HTTPError) and item.status in {401, 403} and item.response.url.endswith("/me")):
             return ProviderError("provider_subscribers_only",
                 f"This {site} recording is only for subscribers of the channel, so Clipr cannot download it. Choose another recording or upload the video file.",
                 stage="import")
@@ -221,6 +223,17 @@ def public_details(info):
     return {key: info[key][:MAX_DESCRIPTION] for key in ("title", "channel", "description") if isinstance(info.get(key), str)}
 
 
+def unlisted_kick_details(ydl, info):
+    """yt-dlp reads a Kick recording's title and length in the channel's list, which has only the newest 30. Kick also tells them one by one."""
+    from yt_dlp.extractor.kick import KickBaseIE
+    from yt_dlp.networking import Request
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+    address = f"https://web.kick.com/api/v1/channels/{info['channel_id']}/videos/{info['id']}"
+    with ydl.urlopen(Request(address, extensions={"impersonate": ImpersonateTarget()})) as response:
+        record = json.loads(response.read())["data"]
+    return KickBaseIE._extract_vod_metadata(record) if record.get("id") == info["id"] else {}
+
+
 def perform(payload, factory=None, *, synthetic_replay=False):
     import yt_dlp
     from yt_dlp.networking import Request
@@ -380,6 +393,11 @@ def perform(payload, factory=None, *, synthetic_replay=False):
         info = with_retries(lambda: ydl.extract_info(payload["url"], download=False))
         if video.site == "twitch" and isinstance(info, dict) and info.get("uploader"):
             info = {**info, "channel": info["uploader"]}  # Twitch names the streamer only there.
+        if video.site == "kick" and isinstance(info, dict) and info.get("channel_id") and info.get("duration") is None:
+            try:
+                info = {**info, **with_retries(lambda: unlisted_kick_details(ydl, info))}
+            except Exception:
+                pass  # Without a length the video is refused, with a message of its own.
         return info
 
     def only_the_part(ydl, tracks):

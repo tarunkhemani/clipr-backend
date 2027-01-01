@@ -293,7 +293,7 @@ class YouTubeImport(Versioned):
 
 
 @router.post("/assets/youtube", response_model=Asset, status_code=201, tags=["assets"],
-             description="Import one YouTube video or recorded Twitch stream after metadata preflight, with bounded bytes, duration, disk use and elapsed time. Network availability is not guaranteed.")
+             description="Import one YouTube video or recorded Twitch or Kick stream after metadata preflight, with bounded bytes, duration, disk use and elapsed time. Network availability is not guaranteed.")
 async def import_youtube(body: YouTubeImport, request: Request, repo: Repo):
     url = canonical_source_link(body.url)
     async with import_slot(request.app, operation="youtube_import"):

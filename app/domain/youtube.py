@@ -6,9 +6,11 @@ from urllib.parse import parse_qs, urlsplit
 
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 TWITCH_PATH = re.compile(r"/videos/([1-9][0-9]{0,19})/?")
+KICK_PATH = re.compile(r"/([A-Za-z0-9_-]{1,100})/videos/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/?", re.IGNORECASE)
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
 TWITCH_HOSTS = {"twitch.tv", "www.twitch.tv", "m.twitch.tv"}
-SITE_NAMES = {"youtube": "YouTube", "twitch": "Twitch"}
+KICK_HOSTS = {"kick.com", "www.kick.com"}
+SITE_NAMES = {"youtube": "YouTube", "twitch": "Twitch", "kick": "Kick"}
 # Who can have provided the saved video of a link: the site itself, or Wikimedia's copy of a YouTube video.
 SOURCE_PROVIDERS = (*SITE_NAMES, "wikimedia_commons")
 PART = re.compile(r"t=(\d{1,8})-(\d{1,8})")
@@ -18,6 +20,7 @@ PART = re.compile(r"t=(\d{1,8})-(\d{1,8})")
 class LinkedVideo:
     site: str
     id: str
+    channel: str = ""  # Only Kick has it in the address.
 
     @property
     def name(self):
@@ -26,6 +29,8 @@ class LinkedVideo:
     @property
     def url(self):
         """The one address that Clipr saves and compares."""
+        if self.site == "kick":
+            return f"https://kick.com/{self.channel}/videos/{self.id}"
         return f"https://www.twitch.tv/videos/{self.id}" if self.site == "twitch" else f"https://www.youtube.com/watch?v={self.id}"
 
     @property
@@ -58,8 +63,13 @@ def _address(value):
 
 
 def linked_video(value):
-    """The video of a YouTube link, or of a link to a recorded Twitch stream. Anything else is a ValueError."""
+    """The video of a YouTube link, or of a link to a recorded Twitch or Kick stream. Anything else is a ValueError."""
     parsed = _address(value)
+    if parsed.hostname in KICK_HOSTS:
+        found = KICK_PATH.fullmatch(parsed.path)
+        if not found:
+            raise ValueError()
+        return LinkedVideo("kick", found[2].lower(), found[1].lower())
     if parsed.hostname not in TWITCH_HOSTS:
         return LinkedVideo("youtube", youtube_video_id(value))
     found = TWITCH_PATH.fullmatch(parsed.path)
@@ -68,13 +78,13 @@ def linked_video(value):
     return LinkedVideo("twitch", found[1])
 
 
-def on_twitch(value):
-    """Whether a link leads to Twitch at all, also to a channel, a live stream or a clip."""
+def streaming_site(value):
+    """"twitch" or "kick" when a link leads there at all, also to a channel, a live stream or a clip."""
     try:
         host = _address(value).hostname or ""
     except (AttributeError, TypeError, ValueError):
-        return False
-    return host == "twitch.tv" or host.endswith(".twitch.tv")
+        return None
+    return next((site for site, name in (("twitch", "twitch.tv"), ("kick", "kick.com")) if host == name or host.endswith("." + name)), None)
 
 
 def youtube_video_id(value):

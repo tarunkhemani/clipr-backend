@@ -1,4 +1,4 @@
-"""Canonical single-video imports for YouTube links and recorded Twitch streams."""
+"""Canonical single-video imports for YouTube links and recorded Twitch and Kick streams."""
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, replace
@@ -14,7 +14,7 @@ import time
 from app.core.settings import BACKEND_ROOT, get_settings
 from app.domain.base import new_id
 from app.domain.replay import ReplaySeries
-from app.domain.youtube import linked_part, linked_video, on_twitch, part_link, youtube_video_id
+from app.domain.youtube import linked_part, linked_video, part_link, streaming_site, youtube_video_id
 from app.media.assets import AssetStore
 from app.media.errors import MediaError
 from app.media.import_limits import ImportLimits
@@ -33,6 +33,8 @@ _careful_until = {}
 LENGTH_CHECK_SECONDS = 25
 LENGTH_KEPT_SECONDS, LENGTHS_KEPT = 30 * 60, 50
 _length_check, _lengths = threading.Lock(), {}
+STREAM_LINKS = {"twitch": ("Twitch", "https://www.twitch.tv/videos/123456789"),
+                "kick": ("Kick", "https://kick.com/channel/videos/01a2b3c4-...")}
 _early_files = ContextVar("clipr_early_files", default=None)
 
 
@@ -111,10 +113,11 @@ def canonical_video_url(value):
     try:
         return linked_video(value).url
     except (AttributeError, TypeError, ValueError) as error:
-        if on_twitch(value):
-            raise StoreError("unsupported_twitch_link", "Use the link of a recorded Twitch stream, such as "
-                "https://www.twitch.tv/videos/123456789. Links to channels, live streams and Twitch clips do not work.", 400) from error
-        raise StoreError("invalid_youtube_url", "Use a link to one YouTube video or one recorded Twitch stream. "
+        if site := streaming_site(value):
+            name, example = STREAM_LINKS[site]
+            raise StoreError(f"unsupported_{site}_link", f"Use the link of a recorded {name} stream, such as {example}. "
+                f"Links to channels, live streams and {name} clips do not work.", 400) from error
+        raise StoreError("invalid_youtube_url", "Use a link to one YouTube video or one recorded Twitch or Kick stream. "
             "Playlist-only and channel links are unsupported.", 400) from error
 
 
