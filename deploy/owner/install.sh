@@ -108,7 +108,7 @@ if [[ $mode == back ]]; then
     if ((${#known[@]} < 3)); then
         docker exec freeclip-api-1 python -B -m tools.ready_older_version ${known[@]+"${known[@]}"} || {
             [[ $? != 3 ]] || exit 1
-            echo 'WARNING: the saved projects could not be prepared. One with a chosen language or a part of a video may not open.' >&2
+            echo 'WARNING: the saved projects could not be prepared. One with a chosen language or a part of a video may not open, and a queued link to a stream can stop the posting queue.' >&2
         }
     fi
     swap_settings
