@@ -719,3 +719,19 @@ def test_a_release_does_not_take_returned_links_for_a_changed_queue(clipr, tmp_p
         db.execute(t.publishing_intake.update().values(reason="other"))
     with pytest.raises(SystemExit, match="changed during the release: intake"):
         compare("compare", copy, database=clipr.repo.database.path)
+
+
+def test_posts_paused_while_the_clips_are_made_wait_until_their_texts_were_read(clipr):
+    sequence = queue_written(clipr, [WRITTEN] * 3)["sequence"]
+    assert clipr.client.post(f"{PREFIX}/queue/{sequence}/reels", json=dict(action="pause")).status_code == 204
+    clipr.finish([(1, 11)], TITLES)
+    clipr.post(30)
+    reels = clipr.overview()[0]["reels"]
+    assert {reel["state"] for reel in reels} == {"paused"} and all(reel["editable"] for reel in reels) and not clipr.instagram.posts
+    for reel in reels:
+        changed = clipr.client.post(f"{PREFIX}/queue/{sequence}/reels/{reel['id']}", json=dict(version=reel["version"], metadata=typed("Read first"), confirmed=True))
+        assert changed.status_code == 204, changed.text
+    assert clipr.client.post(f"{PREFIX}/queue/{sequence}/reels", json=dict(action="resume")).status_code == 204
+    clipr.post(5)
+    entry, = clipr.overview()
+    assert set(texts(entry).values()) == {"Read first"} and {reel["state"] for reel in entry["reels"]} == {"published"}
