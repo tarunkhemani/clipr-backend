@@ -17,7 +17,7 @@ from app.domain.timeline import EditSnapshot, ProjectSettings, ScriptWord
 from app.domain.youtube import linked_part
 from app.media.versions import CAPTION_LOOK_VERSION
 from app.media.video_parts import clock
-from app.media.youtube import clip_link
+from app.media.youtube import clip_link, require_site
 from app.storage.asset_service import AssetService, sha256_file
 from app.storage.preview_service import PreviewService
 from app.storage.publishing_originals import conflict, declared_original, original_for, original_identity, verify_original, video_key
@@ -292,6 +292,8 @@ class JobService:
                 source_input = {"file_mode": "automatic", "source_asset_id": file_id}
             else:
                 source_input = {"url": clip_link({**chosen, "url": chosen["url"] or ""})}
+                if source is None:
+                    require_site(source_input["url"])
                 longest = self.settings.import_max_duration_seconds
                 if (part := linked_part(source_input["url"])) and longest and part[1] - part[0] > longest:
                     raise StoreError("import_too_long", f"Choose a part of at most {clock(longest)}. This one is {clock(part[1] - part[0])} long.", 413)

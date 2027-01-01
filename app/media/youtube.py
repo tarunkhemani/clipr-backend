@@ -121,6 +121,13 @@ def canonical_video_url(value):
             "Playlist-only and channel links are unsupported.", 400) from error
 
 
+def require_site(link):
+    """Refuse to ask a site that is switched off. Saved jobs and downloads of it do not come here."""
+    video = linked_video(link)
+    if video.site in get_settings().links_off:
+        raise StoreError("link_site_off", f"Links to {video.name} are switched off on this Clipr. Upload the video file instead.", 409, stage="import")
+
+
 def canonical_source_link(value):
     """The canonical link of what a job uses: the video, or `...#t=start-end` for only a part of it."""
     url, part = canonical_video_url(value), linked_part(value)
@@ -286,6 +293,7 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1, 
     from app.providers.retry import ProviderError, retry_timeout
     from app.providers.usage import current_recorder
     url = canonical_video_url(youtube_url)
+    require_site(url)
     video = linked_video(url)
     limits, settings = limits or ImportLimits.configured(youtube=True), get_settings()
     cookies = settings.cookie_file if video.site == "youtube" else None  # They are YouTube's and go nowhere else.
@@ -407,6 +415,7 @@ def download_into(attempt, youtube_url, *, limits=None, started=None, pieces=1, 
 
 def read_details(attempt, youtube_url, *, timeout=60, run=partial(run_process, resource="import")):
     """Ask the site about a video without downloading it."""
+    require_site(youtube_url)
     video, cookies = linked_video(youtube_url), get_settings().cookie_file
     if video.site != "youtube" or not (cookies and cookies.is_file()):
         cookies = None

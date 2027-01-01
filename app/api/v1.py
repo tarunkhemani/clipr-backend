@@ -1,7 +1,7 @@
 from dataclasses import replace
 import logging
 import time
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -79,6 +79,8 @@ class VersionedCapabilities(Versioned):
     instagram_queue: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     instagram_public_posting: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
     post_finished_clips: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
+    links_off: list[Literal["twitch", "kick"]] = Field(default=[], exclude_if=lambda sites: not sites,
+        description="Sites whose links are switched off on this server.")
     projects: bool
     project_drafts: bool = False
     style_clips: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
@@ -142,7 +144,7 @@ def capabilities(request: Request):
     instagram_queue = (ready and bool(getattr(request.app.state, "instagram_queue_access", None))
                        and request.app.state.repository.database.instagram_queue_controls_ready)
     return VersionedCapabilities(projects=ready, project_drafts=ready, asset_upload=ready, url_import=ready, analysis_proxies=ready, normalized_transcription=ready, chunked_transcription=ready, script_alignment=ready, preview_render=ready,
-        style_clips=ready and settings.style_clips_enabled,
+        style_clips=ready and settings.style_clips_enabled, links_off=list(settings.links_off),
         publishing_simulation=ready and getattr(request.app.state, "publishing_simulation", False),
         instagram_queue=instagram_queue, instagram_public_posting=instagram_queue and settings.instagram_public_posting,
         post_finished_clips=instagram_queue and settings.post_finished_clips and request.app.state.repository.database.clip_posts_ready,

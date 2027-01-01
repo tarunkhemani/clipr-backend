@@ -37,6 +37,9 @@ class Settings:
     clip_source_full_hd_only: bool = False
     reuse_saved_youtube_sources: bool = False
     youtube_commons_fallback: bool = False
+    # Links to recorded streams. False refuses new ones, and what is already here stays usable.
+    twitch_links: bool = True
+    kick_links: bool = True
     import_max_duration_seconds: int = 7200
     import_timeout_seconds: int = 600
     youtube_download_timeout_seconds: int = 2 * 60 * 60
@@ -142,6 +145,11 @@ class Settings:
     clip_evidence_youtube_replay: bool = False
     clip_evidence_youtube_comments: bool = False
     clip_evidence_youtube_chat: bool = False
+
+    @property
+    def links_off(self) -> tuple[str, ...]:
+        """The sites whose links this Clipr does not take."""
+        return tuple(site for site, on in (("twitch", self.twitch_links), ("kick", self.kick_links)) if not on)
 
     @property
     def style_clips_enabled(self) -> bool:
@@ -286,6 +294,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         clip_source_full_hd_only=boolean("CLIPR_CLIP_SOURCE_FULL_HD_ONLY", False),
         reuse_saved_youtube_sources=boolean("CLIPR_REUSE_SAVED_YOUTUBE_SOURCES", False),
         youtube_commons_fallback=boolean("CLIPR_YOUTUBE_COMMONS_FALLBACK", False),
+        twitch_links=boolean("CLIPR_TWITCH_LINKS", Settings.twitch_links),
+        kick_links=boolean("CLIPR_KICK_LINKS", Settings.kick_links),
         import_max_duration_seconds=nonnegative("CLIPR_IMPORT_MAX_DURATION_SECONDS", Settings.import_max_duration_seconds),
         import_timeout_seconds=import_timeout, youtube_download_timeout_seconds=download_timeout,
         youtube_download_idle_seconds=positive("CLIPR_YOUTUBE_DOWNLOAD_IDLE_SECONDS", Settings.youtube_download_idle_seconds),
