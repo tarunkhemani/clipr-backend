@@ -30,7 +30,9 @@ def make_copy(context):
         raise MediaError("asset_changed", "The clip changed after you approved it. Post it again from the results.", stage="render")
     media = probe_media(source, required=("video", "audio"))
     rate, sound = Fraction(media.video.frame_rate), media.audio
-    spec = ExportSpec(width=media.video.width, height=media.video.height, duration_us=media.video.duration_us or media.duration_us,
+    # The measured length is rounded to a microsecond. Rounded up, it would ask for one more picture than the clip has.
+    pictures = round(Fraction(media.video.duration_us or media.duration_us, 1_000_000) * rate)
+    spec = ExportSpec(width=media.video.width, height=media.video.height, duration_us=int(pictures * 1_000_000 / rate),
         frame_rate=Rational(numerator=rate.numerator, denominator=rate.denominator),
         sample_rate=44100 if sound.sample_rate == 44100 else 48000, channels=1 if sound.channels == 1 else 2, **NEW_CLIP_ENCODING)
     store, number = context.repository.store, post["clip_number"]
