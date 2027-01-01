@@ -664,3 +664,58 @@ def test_only_a_complete_choice_lets_clipr_write(clipr, wrong):
     body["consent"]["metadata"] = wrong
     assert clipr.client.post(f"{PREFIX}/projects/{project}/queue", json=body).status_code == 422
     assert not rows(clipr.repo, t.publishing_intake)
+
+
+def set_aside(clipr):
+    with clipr.repo.engine.connect() as db:
+        return [list(row.request) == ["newer"] for row in db.execute(t.publishing_intake.select().order_by(t.publishing_intake.c.sequence))]
+
+
+@pytest.mark.parametrize("url, part, metadata", [(TWITCH, None, None), (URL, PART, None), (URL, None, [WRITTEN] * 3), (URL, None, WRITTEN)])
+def test_going_back_waits_for_links_that_an_older_version_cannot_read(clipr, capsys, tmp_path, url, part, metadata):
+    """As for clips posted by hand: nothing is changed while such a link has something to do, and then the others stay as they are."""
+    from tools.ready_older_version import main
+    known = ["languages", "parts"]
+    clipr.queue(URL, key="old")
+    clipr.finish([(1, 11), (12, 22)])
+    assert main(known) == 0 and set_aside(clipr) == [False]
+    project, revision = clipr.draft(url, part=part, name="new")
+    body = clipr.body(revision, f"{url}#t={part[0]}-{part[1]}" if part else url, "both", key="new")
+    if metadata:
+        body["consent"]["metadata"] = metadata
+    sequence = enqueue(clipr.client, project, body)["sequence"]
+
+    def refused():
+        before = rows(clipr.repo, t.publishing_intake)
+        with pytest.raises(SystemExit) as error:
+            main(known)
+        assert error.value.code == 3 and "1 links to streams" in capsys.readouterr().err
+        assert rows(clipr.repo, t.publishing_intake) == before
+        return main([*known, "anywhere"]) == 0  # A version that can read them needs nothing.
+    assert refused()  # It waits for its turn.
+    clipr.finish([(30, 40), (50, 60)], TITLES)
+    assert refused()  # It is made, and its posts wait.
+    assert clipr.client.post(f"{PREFIX}/queue/{sequence}/reels", json=dict(action="cancel")).status_code == 204
+    shown, before = clipr.overview(), rows(clipr.repo, t.publishing_intake)
+    assert main(known) == 0 and set_aside(clipr) == [False, True]
+    assert [entry["receipt"]["sequence"] for entry in clipr.overview()] == [1]  # Nothing stumbles over it, here or there.
+    clipr.repo.database.upgrade()  # The newer version starts again.
+    assert clipr.overview() == shown and rows(clipr.repo, t.publishing_intake) == before
+
+
+def test_a_release_does_not_take_returned_links_for_a_changed_queue(clipr, tmp_path):
+    from test_server_tools import tool
+    from tools.ready_older_version import main
+    compare, copy = tool("release_state")["main"], str(tmp_path / "before.sqlite3")
+    entry = clipr.queue(KICK, key="äöü 🏁")
+    assert clipr.client.delete(f"{PREFIX}/queue/{entry['sequence']}").status_code == 200
+    main(["languages", "parts"])
+    assert set_aside(clipr) == [True]
+    compare("backup", copy, database=clipr.repo.database.path)
+    clipr.repo.database.upgrade()
+    assert set_aside(clipr) == [False]
+    compare("compare", copy, database=clipr.repo.database.path)
+    with clipr.repo.engine.begin() as db:
+        db.execute(t.publishing_intake.update().values(reason="other"))
+    with pytest.raises(SystemExit, match="changed during the release: intake"):
+        compare("compare", copy, database=clipr.repo.database.path)

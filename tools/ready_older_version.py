@@ -1,4 +1,4 @@
-"""Before going back to an older version:  python -B -m tools.ready_older_version [languages] [parts]
+"""Before going back to an older version:  python -B -m tools.ready_older_version [languages] [parts] [anywhere]
 
 Without a word it prepares for the version of 29 December 2026 or older. A word names what the older version already knows.
 
@@ -8,6 +8,9 @@ languages  Otherwise a draft that names the spoken language could not be opened 
 parts      Otherwise a draft with a chosen part of its video could not be opened there, so the part moves into its link
            (#t=7200-14400). The older version ignores that ending and would use the whole video. A newer one reads it.
            Downloads from Twitch and Kick are counted, because the older version never deletes them.
+anywhere   Otherwise one link to a stream, to a part of a video or with captions by Clipr would stop the whole queue there.
+           This ends with code 3 while such a link waits or has posts to come. Finished and cancelled ones are set aside:
+           the older version does not show them, and a newer one brings them back when it starts.
 
 Drafts are saved as ordinary edits, so the history keeps what was chosen. Finished jobs and clips are not touched.
 """
@@ -18,10 +21,11 @@ import sqlalchemy as sa
 
 from app.core.settings import get_settings
 from app.domain.drafts import DraftSave
-from app.domain.youtube import part_link
+from app.domain.youtube import part_link, whole_youtube
 from app.storage import tables as t
-from app.storage.database import Database
+from app.storage.database import SET_ASIDE, Database
 from app.storage.draft_service import DraftService
+from app.storage.publishing_staging import TERMINAL_DELIVERIES
 from app.storage.repository import Repository
 
 
@@ -32,6 +36,30 @@ def waiting_posts(connection):
         .join(t.publishing_batches, t.publishing_batches.c.job_id == t.clip_posts.c.job_id)
         .join(t.publishing_deliveries, t.publishing_deliveries.c.batch_id == t.publishing_batches.c.id))
         .where(t.publishing_deliveries.c.state.not_in(("published", "cancelled", "failed")))).scalar_one()
+
+
+def newer_link(request):
+    """Whether only this version can read a queued link."""
+    approval = request.get("approval")
+    if not approval:
+        return False
+    captions = approval["consent"]["metadata"]
+    return not whole_youtube(approval["source_url"]) or any(
+        "written_by" in caption for caption in (captions if isinstance(captions, list) else [captions]))
+
+
+def newer_links(connection):
+    """The queue numbers and contents of those links, and how many of them still have something to do."""
+    if not sa.inspect(connection).has_table("publishing_intake"):
+        return [], 0
+    i, q, b, d = t.publishing_intake.c, t.job_queue.c, t.publishing_batches, t.publishing_deliveries
+    links = [row for row in connection.execute(sa.select(i.sequence, i.state, i.job_id, i.request)).all() if newer_link(row.request)]
+    ended = [row.sequence for row in links if row.state in ("cancelled", "failed") or (row.job_id and connection.scalar(sa.select(
+        ~sa.exists().where(q.job_id == row.job_id, q.state.in_(("queued", "running")))
+        & ~sa.exists().where(b.c.job_id == row.job_id, b.c.expanded_us.is_(None))
+        & ~sa.exists(sa.select(d.c.id).select_from(d.join(b, b.c.id == d.c.batch_id)).where(
+            b.c.job_id == row.job_id, d.c.state.not_in(TERMINAL_DELIVERIES))))))]
+    return links, len(links) - len(ended)
 
 
 def for_older(draft, known):
@@ -65,6 +93,19 @@ def main(known=()):
             if "languages" not in known and (waiting := waiting_posts(connection)):
                 print(f"{waiting} clips posted by hand still wait. Let them go out, or cancel them on the queue page, then go back.", file=sys.stderr)
                 raise SystemExit(3)
+        if "anywhere" not in known:
+            with database.engine.begin() as connection:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                links, waiting = newer_links(connection)
+                if waiting:
+                    print(f"{waiting} links to streams, parts of videos or with captions by Clipr still wait or have posts to come. "
+                          "Let them go out, or cancel them on the queue page, then go back.", file=sys.stderr)
+                    raise SystemExit(3)
+                queue = t.publishing_intake
+                for row in links:
+                    connection.execute(queue.update().where(queue.c.sequence == row.sequence).values(request={SET_ASIDE: row.request}))
+            if links:
+                print(f"{len(links)} finished or cancelled links are hidden until this version runs again")
         service = DraftService(Repository(database))
         with database.engine.connect() as connection:
             projects = connection.execute(sa.select(t.project_drafts.c.project_id).distinct()).scalars().all()
