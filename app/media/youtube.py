@@ -34,7 +34,7 @@ LENGTH_CHECK_SECONDS = 25
 LENGTH_KEPT_SECONDS, LENGTHS_KEPT = 30 * 60, 50
 _length_check, _lengths = threading.Lock(), {}
 STREAM_LINKS = {"twitch": ("Twitch", "https://www.twitch.tv/videos/123456789"),
-                "kick": ("Kick", "https://kick.com/channel/videos/01a2b3c4-...")}
+                "kick": ("Kick", "https://kick.com/channel/videos/ID")}
 _early_files = ContextVar("clipr_early_files", default=None)
 
 
