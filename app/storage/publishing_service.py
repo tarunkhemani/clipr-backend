@@ -122,6 +122,12 @@ def clip_titles(connection, job_id):
             if isinstance(card, dict) and isinstance(card.get("asset_id"), str)}
 
 
+def refused_by(connection, job_id):
+    """The platform that does not take the copy of a finished clip, if the worker found one."""
+    return connection.scalar(sa.select(t.job_queue.c.results["render"]["data"]["clips"][0]["refused_by"].as_string())
+                             .where(t.job_queue.c.job_id == job_id))
+
+
 def valid_clip_number(value):
     return type(value) is int and 0 < value <= 2_147_483_647
 
@@ -289,7 +295,7 @@ class PublishingQueue:
         files = t.publishing_files
         batch_id = batch["id"]
         instruction = PublishingInstruction.model_validate(batch["instruction"])
-        control = None
+        control, refusals = None, []
         if instruction.instagram:
             binding = instruction.instagram
             if self.repository.database.instagram_queue_controls_ready:
@@ -303,10 +309,15 @@ class PublishingQueue:
                 instruction = instruction.model_copy(update={"destinations": tuple(
                     destination.model_copy(update={"authorized": connected(connection, binding.owner_id, destination.account)})
                     for destination in instruction.destinations)})
+                if refused := refused_by(connection, batch["job_id"]):
+                    refusals = [PublishingHold(reason="reel_not_accepted", account=destination.account)
+                                for destination in instruction.destinations if destination.account.platform == refused]
+                    instruction = instruction.model_copy(update={"destinations": tuple(
+                        destination for destination in instruction.destinations if destination.account.platform != refused)})
         accounts = authorized_accounts(instruction)
         rows = connection.execute(sa.select(files).where(files.c.batch_id == batch_id).order_by(files.c.position)).all()
         protected_checksums = {row.sha256 for row in rows if row.protected_until_us and row.protected_until_us > now_us}
-        clips, holds = [], [PublishingHold.model_validate(hold) for hold in batch["holds"]]
+        clips, holds = [], [*(PublishingHold.model_validate(hold) for hold in batch["holds"]), *refusals]
         for row in rows:
             if accounts and not row.is_draft and row.sha256 not in protected_checksums:
                 holds.append(PublishingHold(reason="staging_hold_expired", clip_number=row.clip_number))

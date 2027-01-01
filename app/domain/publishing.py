@@ -215,7 +215,7 @@ class PublishingHold(Contract):
         "publishing_disabled", "job_not_publishable", "no_final_clips", "source_ineligible",
         "batch_needs_review", "no_destinations", "destination_not_authorized", "render_failed",
         "draft_needs_review", "already_reserved", "duplicate_file", "invalid_final_clip", "staging_hold_expired",
-        "staging_storage_full", "staging_file_too_large", "staging_window_exceeded",
+        "staging_storage_full", "staging_file_too_large", "staging_window_exceeded", "reel_not_accepted",
     ]
     clip_number: PositiveInt | None = None
     account: PublishingAccount | None = None

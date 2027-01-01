@@ -137,14 +137,14 @@ class Everything:
         self.worker.publishing.expand_next()
         return claim.job.id, clips
 
-    def post(self, minutes):
+    def post(self, minutes, *, step=1):
         while self.publisher.prepare_next():
             pass
-        for _ in range(minutes):
+        for _ in range(0, minutes, step):
             for platform in self.publisher.providers:
                 while self.publisher.deliver_next(platform):
                     pass
-            self.clock.now += timedelta(minutes=1)
+            self.clock.now += timedelta(minutes=step)
 
     def overview(self):
         response = self.client.get(PREFIX + "/overview")
@@ -323,3 +323,219 @@ def test_an_entry_names_one_source_only(video_id, source_url):
     with pytest.raises(ValueError):
         InstagramBinding(owner_id="owner", sequence=1, approved_us=1, video_id=video_id, source_url=source_url, original=None,
                          consent={**request_for(1)["consent"], "download_confirmed": True})
+
+
+class ByHand:
+    """Finished clips of a job that the owner started, and the form "Post" on each of them."""
+
+    def __init__(self, clipr):
+        self.clipr = clipr
+
+    def job(self, spans, *, url=TWITCH, part=(7200, 7260), key="own"):
+        project, revision = self.clipr.draft(url, part=part, name=key)
+        made = self.clipr.client.post(f"/api/v1/projects/{project}/creations", json=dict(expected_revision=revision, idempotency_key=key))
+        assert made.status_code == 202, made.text
+        return self.clipr.finish(spans)
+
+    def check(self, job, clip):
+        response = self.clipr.client.get(f"{PREFIX}/clips/{job}/{clip}/accounts")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def body(self, seen, where="both", *, title="My title", key="hand", again=False, **consent):
+        body = dict(media_asset_id=seen["media_asset_id"], idempotency_key=key,
+                    consent={**self.clipr.body(1, URL, where, download=False)["consent"], **consent})
+        if where != "youtube":
+            body.update(similar_version=seen["similar_version"], repeat_confirmed=again is True or again == "instagram")
+        if where != "instagram":
+            body["youtube"] = dict(title=title, similar_version=seen["youtube"]["similar_version"],
+                                   repeat_confirmed=again is True or again == "youtube")
+        return body
+
+    def send(self, job, clip, body):
+        return self.clipr.client.post(f"{PREFIX}/clips/{job}/{clip}", json=body)
+
+    def post(self, job, clip, where="both", **options):
+        response = self.send(job, clip, self.body(self.check(job, clip), where, **options))
+        assert response.status_code == 202, response.text
+        self.work()
+        return response.json()
+
+    def work(self):
+        while self.clipr.worker.run_once():
+            pass
+        self.clipr.worker.publishing.expand_next()
+
+    def states(self, entry=0):
+        return {reel["platform"]: reel["state"] for reel in self.clipr.overview()[entry]["reels"]}
+
+
+@pytest.fixture
+def hand(clipr):
+    return ByHand(clipr)
+
+
+@pytest.mark.parametrize("where", PLACES)
+def test_one_finished_clip_reaches_the_chosen_accounts(clipr, hand, where):
+    job, (clip,) = hand.job([(1, 11)])
+    seen = hand.check(job, clip)
+    assert seen["youtube"]["similar"] == [] and "problem" not in {name for name, value in seen["youtube"].items() if value}
+    body = hand.body(seen, where, title="  Who won   the race? 🏁 ")
+    first = hand.send(job, clip, body)
+    assert first.status_code == 202, first.text
+    assert hand.send(job, clip, body).json() == first.json()  # The same press twice.
+    hand.work()
+    clipr.post(5)
+    places = {"instagram", "youtube"} if where == "both" else {where}
+    entry, = clipr.overview()
+    assert hand.states() == {place: "published" for place in places} and not entry["holds"]
+    assert entry["clip"] == dict(title="Clip 1", clip_number=1, source_job_id=job)  # The queue names the clip as the results do.
+    assert len(clipr.instagram.posts) == ("instagram" in places) and len(clipr.shorts.public) == ("youtube" in places)
+    caption = request_for(1)["consent"]["metadata"]["reel_caption"]
+    if "instagram" in places:
+        assert list(clipr.instagram.captions.values()) == [caption]
+    if "youtube" in places:
+        upload, = clipr.shorts.uploads.values()
+        assert upload["metadata"]["snippet"]["title"] == "Who won the race? 🏁" and upload["metadata"]["snippet"]["description"] == caption
+        assert upload["metadata"]["status"]["selfDeclaredMadeForKids"] is False
+
+
+def test_an_older_page_gets_the_answer_it_knows(clipr, hand):
+    job, (clip,) = hand.job([(1, 11)])
+    old = clipr.client.get(f"{PREFIX}/clips/{job}/{clip}").json()
+    assert "youtube" not in old and set(old) <= {"state", "problem", "media_asset_id", "similar", "similar_version", "next_slot"}
+
+
+def test_when_instagram_refuses_the_short_still_goes_out(clipr, hand):
+    job, (one, two) = hand.job([(1, 11), (20, 30)])
+    hand.post(job, one)
+    hand.post(job, two, key="next")
+    clipr.instagram.publish_works, clipr.instagram.lose = False, {"publish"}
+    clipr.post(30)
+    assert hand.states(1) == {"instagram": "needs_review", "youtube": "published"}
+    # The open question on Instagram holds up later Reels, and no Short.
+    clipr.post(90, step=5)
+    assert hand.states()["youtube"] == "published" and hand.states()["instagram"] != "published"
+    assert len(clipr.shorts.public) == 2 and not clipr.instagram.posts
+
+
+def test_when_youtube_refuses_the_reel_still_goes_out(clipr, hand, monkeypatch):
+    job, (clip,) = hand.job([(1, 11)])
+    monkeypatch.setattr(clipr.shorts, "status", lambda token, video: VideoStatus(video, "fake-channel", "rejected", "private"))
+    hand.post(job, clip)
+    clipr.post(30)
+    assert hand.states()["instagram"] == "published" and hand.states()["youtube"] in {"failed", "needs_review"}
+    assert len(clipr.instagram.posts) == 1 and not clipr.shorts.public
+
+
+def test_an_account_that_was_disconnected_does_not_stop_the_other(clipr, hand):
+    job, (clip,) = hand.job([(1, 11)])
+    assert hand.send(job, clip, hand.body(hand.check(job, clip))).status_code == 202
+    with clipr.repo.engine.begin() as db:
+        db.execute(t.publishing_accounts.delete().where(t.publishing_accounts.c.platform == "instagram"))
+    hand.work()
+    clipr.post(5)
+    assert hand.states() == {"youtube": "published"} and clipr.overview()[0]["holds"] == ["destination_not_authorized"]
+
+
+def test_a_file_that_only_instagram_refuses_still_becomes_a_short(clipr, hand, monkeypatch):
+    monkeypatch.setattr("app.worker.clip_post.suitable", lambda *args: None)
+    job, (one, two, three) = hand.job([(1, 11), (20, 30), (40, 50)])
+    hand.post(job, one)
+    hand.post(job, two, "youtube", key="short")
+    hand.post(job, three, "instagram", key="reel")
+    assert not hand.check(job, one)["similar"]  # It may still be posted to Instagram.
+    clipr.post(90, step=5)
+    reel, short, both = clipr.overview()
+    assert reel["processing_reason"] == "reel_not_accepted" and not reel["reels"]
+    assert hand.states(1) == hand.states(2) == {"youtube": "published"}
+    assert not short["holds"] and both["holds"] == ["reel_not_accepted"]
+
+
+def test_each_account_has_its_own_repeat_warning(clipr, hand):
+    job, (clip,) = hand.job([(1, 11)])
+    first = hand.post(job, clip, "instagram", key="first")
+    seen = hand.check(job, clip)
+    assert [post["sequence"] for post in seen["similar"]] == [first["sequence"]] and not seen["youtube"]["similar"]
+    second = hand.post(job, clip, "youtube", key="second")
+    seen = hand.check(job, clip)
+    assert [[post["sequence"] for post in part["similar"]] for part in (seen, seen["youtube"])] == [[first["sequence"]], [second["sequence"]]]
+    # For both, each repeat is confirmed by itself.
+    for again in (False, "instagram", "youtube"):
+        refused = hand.send(job, clip, hand.body(seen, key=f"no-{again}", again=again))
+        assert refused.status_code == 409 and refused.json()["error"]["code"] == "moment_already_posted"
+    assert hand.send(job, clip, hand.body(seen, key="yes", again=True)).status_code == 202
+    hand.work()
+    clipr.post(180, step=5)
+    assert len(clipr.instagram.posts) == len(clipr.shorts.public) == 2
+    with clipr.repo.engine.connect() as db:
+        from app.storage.clip_posts import similar_posts
+        reels, shorts = (similar_posts(db, "owner", "twitch:2967878539", None, (7197 * SECOND, 7207 * SECOND), platform=name)
+                         for name in ("instagram", "youtube"))
+    assert all(post.link.startswith("https://www.instagram.com/reel/") for post in reels) and len(reels) == 2
+    assert {post.link for post in shorts} == {f"https://www.youtube.com/shorts/{name}" for name in clipr.shorts.public}
+
+
+def test_a_short_posted_by_hand_warns_the_queue_for_shorts_only(clipr, hand):
+    job, (clip,) = hand.job([(10, 40)])
+    posted = hand.post(job, clip, "youtube")
+    clipr.queue(TWITCH, part=(7190, 7250), key="later", where="both")
+    clipr.finish([(21, 50)])
+    assert {reel["platform"]: [post["sequence"] for post in reel.get("repeats", [])] for reel in clipr.overview()[0]["reels"]} == {
+        "youtube": [posted["sequence"]], "instagram": []}
+
+
+def test_a_post_to_one_account_does_not_wait_for_the_other(clipr, hand):
+    job, clips = hand.job([(1, 11), (20, 30), (40, 50)])
+    hand.post(job, clips[0], "instagram", key="reel")
+    clipr.post(5)
+    seen = hand.check(job, clips[1])
+    assert seen["next_slot"] > seen["youtube"]["next_slot"]
+    hand.post(job, clips[1], "youtube", key="short")
+    clipr.post(5)
+    assert len(clipr.shorts.public) == 1
+    hand.post(job, clips[2], "both", key="both")
+    clipr.post(75, step=5)
+    assert len(clipr.instagram.posts) == len(clipr.shorts.public) == 2
+    for place in ("instagram", "youtube"):
+        first, second = sorted(row.published_us for row in rows(clipr.repo, t.publishing_reservations) if row.platform == place)
+        assert second - first >= 3600 * SECOND
+
+
+@pytest.mark.parametrize("change, problem, short_problem", [
+    (dict(duration_us=2 * SECOND), "too_short", None), (dict(duration_us=181 * SECOND), None, "too_long"),
+    (dict(width=1920, height=1080), None, "not_vertical"), (dict(width=1080, height=1080), None, None),
+    (dict(width=1920, height=1080, rotation=90), None, None), (dict(has_audio=False), "no_sound", "no_sound")])
+def test_a_clip_that_one_account_cannot_take_can_go_to_the_other(clipr, hand, monkeypatch, change, problem, short_problem):
+    from app.storage.clip_posts import ClipPosts
+    job, (clip,) = hand.job([(1, 11)])
+    real = ClipPosts._clip
+
+    def changed(self, *args):
+        found, output, asset = real(self, *args)[:3]
+        return found, output, asset.model_copy(update={"metadata": asset.metadata.model_copy(update=change)})
+    monkeypatch.setattr(ClipPosts, "_clip", changed)
+    seen = hand.check(job, clip)
+    assert (seen.get("problem"), seen["youtube"].get("problem")) == (problem, short_problem)
+    for where, wrong in (("both", problem or short_problem), ("instagram", problem), ("youtube", short_problem)):
+        response = hand.send(job, clip, hand.body(seen, where, key=where, again=True))
+        assert response.status_code == (409 if wrong else 202), response.text
+        if wrong:
+            assert response.json()["error"]["code"] == "clip_not_postable"
+        else:
+            sent = clipr.client.post(f"{PREFIX}/queue/{response.json()['sequence']}/reels", json=dict(action="cancel"))
+            assert sent.status_code == 204
+
+
+@pytest.mark.parametrize("change", [
+    dict(youtube=None), dict(youtube=dict(title=" ")), dict(youtube=dict(title="a < b")), dict(youtube=dict(title="two\nlines")),
+    dict(youtube=dict(title="x" * 101)), dict(youtube=dict(title="🏁" * 51)), dict(similar_version=None),
+    dict(consent=dict(youtube=None)), dict(consent=dict(confirmed=False)), dict(consent=dict(metadata=dict(
+        reel_caption="🌊" * 1500, without_caption=False, visibility="public")))])
+def test_nothing_is_posted_without_a_complete_approval(clipr, hand, change):
+    job, (clip,) = hand.job([(1, 11)])
+    body = hand.body(hand.check(job, clip))
+    for name, value in change.items():
+        body[name] = {**body[name], **value} if isinstance(value, dict) else value
+    assert hand.send(job, clip, body).status_code == 422
+    assert not rows(clipr.repo, t.clip_posts)

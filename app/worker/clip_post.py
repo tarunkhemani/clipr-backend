@@ -1,4 +1,4 @@
-"""Make the copy of a finished clip that Instagram accepts. The owner has seen the clip, so its picture and sound stay."""
+"""Make the copy of a finished clip that goes to Instagram, YouTube or both. The owner has seen the clip, so its picture and sound stay."""
 from fractions import Fraction
 
 from app.domain.base import Rational
@@ -41,10 +41,15 @@ def make_copy(context):
     try:
         with capture_renders(clip_validation=True):
             render_source(str(source), str(path), spec)
-            if suitable(path, path.read_bytes()) is None:
+            # Posts that an older version queued go to Instagram only and do not say so.
+            platforms = post.get("platforms", ["instagram"])
+            refused = "instagram" in platforms and suitable(path, path.read_bytes()) is None
+            if refused and platforms == ["instagram"]:
                 raise MediaError("reel_not_accepted", "Instagram does not accept a clip like this.", stage="render")
             card = {"clip_number": number, "title": post["title"], "selection_method": "owner_post",
                     "duration": spec.duration_us / 1_000_000, "download_url": f"/download/clip/{context.claim.job.id}/{number}"}
+            if refused:
+                card["refused_by"] = "instagram"  # The Short still goes out.
             copy = publish_creation(context, path, "clip", number, card)
     finally:
         reel_mark.reset(mark)
