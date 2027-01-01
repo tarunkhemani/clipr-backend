@@ -241,7 +241,13 @@ def start_at_zero(path, ffmpeg, limits):
 
     yt-dlp only does so for pieces in MPEG-TS. Otherwise the time before the first picture counts as part of the video.
     """
-    if (probe_media(path, required=()).start_us or 0) < LATE_START_US:
+    try:
+        late = (probe_media(path).start_us or 0) >= LATE_START_US
+    except MediaError as error:
+        if error.code not in {"invalid_media", "invalid_media_metadata"}:
+            raise
+        return  # The full check after the download names what is wrong with the file.
+    if not late:
         return
     limits.check_disk(path.parent, path.stat().st_size)
     draft = path.with_name("clock-" + path.name)
