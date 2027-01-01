@@ -121,11 +121,20 @@ class AcceptedInstagramLink(Contract):
     original: OriginalIdentity | None = None
 
 
+class QueuedSource(Contract):
+    site: Literal["youtube", "twitch", "kick"]
+    url: str
+    start_seconds: int | None = Field(default=None, exclude_if=unset)
+    end_seconds: int | None = Field(default=None, exclude_if=unset)
+
+
 class InstagramQueueReceipt(Versioned):
     sequence: PositiveInt
     project_id: Id
     revision: PositiveInt
     video_id: str
+    source: QueuedSource | None = Field(default=None, exclude_if=unset,
+        description="The site, link and chosen part. Without it the source is the whole YouTube video named by video_id.")
     consent: InstagramConsent
     accepted_at: AwareDatetime
     state: Literal["waiting", "waiting_storage", "waiting_capacity", "needs_original", "promoted", "cancelled", "failed"]

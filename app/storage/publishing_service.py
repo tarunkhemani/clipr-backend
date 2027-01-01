@@ -9,8 +9,9 @@ from app.domain.publishing import (AccountReservation, FinalClip, FinishedClips,
                                    PublishingAccount, PublishingHold, PublishingInstruction, plan_publication,
                                    reschedule_account)
 from app.domain.records import Asset
+from app.domain.youtube import linked_video
 from app.storage import tables as t
-from app.storage.publishing_originals import declared_original, original_identity
+from app.storage.publishing_originals import declared_original, original_identity, source_key
 from app.storage.publishing_staging import (DEFAULT_STAGING_BYTES, TERMINAL_DELIVERIES, protection_limit,
                                             reserved_bytes, slot_deadline)
 from app.storage.repository import StoreError
@@ -58,7 +59,7 @@ def instagram_source_approved(connection, job_id, binding):
         if posted is not None:
             return binding.original is not None and binding.original.sha256 == posted
     if binding.original is not None:
-        original = declared_original(connection, binding.owner_id, binding.video_id)
+        original = declared_original(connection, binding.owner_id, source_key(binding.link))
         return original is not None and original_identity(original) == binding.original
     queue = t.job_queue
     imported = connection.scalar(sa.select(queue.c.results["import"]).where(queue.c.job_id == job_id))
@@ -70,8 +71,8 @@ def instagram_source_approved(connection, job_id, binding):
     assets = t.assets
     provenance = assets.c.record["provenance"]
     return bool(connection.scalar(sa.select(assets.c.id).where(assets.c.id == asset_ids[0],
-        provenance["origin"].as_string() == "provider", provenance["provider"].as_string() == "youtube",
-        provenance["source_identity"].as_string() == f"https://www.youtube.com/watch?v={binding.video_id}")))
+        provenance["origin"].as_string() == "provider", provenance["provider"].as_string() == linked_video(binding.link).site,
+        provenance["source_identity"].as_string() == binding.link)))
 
 
 def authorization_error(connection, operation, *, instagram_owner=None):

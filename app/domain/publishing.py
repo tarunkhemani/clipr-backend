@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, ConfigDict, Field, StrictBool, StringConstra
 from app.domain.base import Contract, Digest, Id, PositiveInt, TimeUs, unique
 from app.domain.hashing import digest
 from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption, CaptionText, short_title
+from app.domain.youtube import linked_part, linked_video, part_link, whole_youtube
 
 
 class PublishingAccount(Contract):
@@ -133,9 +134,27 @@ class InstagramBinding(Contract):
     owner_id: str
     sequence: PositiveInt
     approved_us: TimeUs
-    video_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{11}$")]
+    video_id: Annotated[str, StringConstraints(pattern=r"^([A-Za-z0-9_-]{11}|twitch:[1-9][0-9]{0,19}|kick:[0-9a-f-]{36})$")]
+    source_url: str | None = Field(default=None, max_length=2048, exclude_if=lambda value: value is None,
+        description="The link with its chosen part. Without it the source is the whole YouTube video named by video_id.")
     original: OriginalIdentity | None
     consent: InstagramConsent
+
+    @property
+    def link(self):
+        return self.source_url or f"https://www.youtube.com/watch?v={self.video_id}"
+
+    @model_validator(mode="after")
+    def one_source(self):
+        if self.source_url is None:
+            if ":" in self.video_id:
+                raise ValueError("A stream needs its link")
+            return self
+        video = linked_video(self.source_url)
+        if (video.key != self.video_id or whole_youtube(self.source_url)
+                or self.source_url != part_link(video.url, linked_part(self.source_url))):
+            raise ValueError("The link must be the saved address of this video")
+        return self
 
     @model_validator(mode="after")
     def source_approval(self):

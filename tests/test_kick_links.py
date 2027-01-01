@@ -216,14 +216,15 @@ def test_the_length_of_a_stream_is_asked_at_its_own_address(lengths):
     assert lengths.length("https://kick.com/xqc").json()["error"]["code"] == "unsupported_kick_link"
 
 
-def test_automatic_posting_refuses_a_stream_before_anything_runs(intake, repo):
+def test_the_original_of_another_video_is_never_used_for_a_stream(intake, repo):
     bind(repo)
     project, request = simulate(repo, "stream", url=KICK)
     jobs = JobService(repo, publishing_owner="owner", publishing_simulation=True)
-    for start in (lambda: intake.enqueue("owner", project, request), lambda: jobs.submit_saved_creation(project, request)):
-        with pytest.raises(StoreError) as error:
-            start()
-        assert error.value.code == "publishing_link_invalid"
+    with pytest.raises(StoreError) as error:
+        jobs.submit_saved_creation(project, request)
+    assert error.value.code == "publishing_original_required"
+    entry = intake.enqueue("owner", project, request)
+    assert intake.promote_next() is None and intake.get("owner", entry.sequence).state == "needs_original"
 
 
 def test_the_public_page_still_takes_youtube_only(environment):

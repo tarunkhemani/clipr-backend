@@ -82,7 +82,7 @@ clip_posts = sa.Table("clip_posts_v1", metadata,
     sa.Column("clip_number", sa.Integer, nullable=False),
     sa.Column("title", sa.Text, nullable=False),
     # Which moment of which video it shows, to notice a repeat.
-    sa.Column("video_id", sa.String(11), index=True),
+    sa.Column("video_id", sa.String(80), index=True),
     sa.Column("source_sha256", sa.String(64), index=True),
     sa.Column("start_us", sa.BigInteger),
     sa.Column("end_us", sa.BigInteger))
@@ -364,7 +364,7 @@ publishing_accounts = sa.Table("publishing_accounts", metadata,
 publishing_originals = sa.Table("publishing_originals", metadata,
     sa.Column("asset_id", sa.ForeignKey("assets.id"), primary_key=True),
     sa.Column("owner_id", sa.String(64), nullable=False),
-    sa.Column("video_id", sa.String(11), unique=True),
+    sa.Column("video_id", sa.String(80), unique=True),
     sa.Column("sha256", sa.String(64), nullable=False),
     sa.Column("authorized_us", sa.BigInteger, nullable=False))
 

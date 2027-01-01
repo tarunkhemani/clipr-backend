@@ -5,12 +5,14 @@ from datetime import datetime, timezone
 import sqlalchemy as sa
 from pydantic import ValidationError
 
-from app.domain.drafts import AcceptedInstagramLink, ClipDraft, InstagramQueueReceipt, InstagramQueueRequest, ProjectCreationRequest
+from app.domain.drafts import AcceptedInstagramLink, ClipDraft, InstagramQueueReceipt, InstagramQueueRequest, ProjectCreationRequest, QueuedSource
 from app.domain.publishing import PublishingInstruction
+from app.domain.youtube import linked_part, linked_video, whole_youtube
+from app.media.youtube import require_part_length, require_site
 from app.storage import tables as t
 from app.storage.draft_service import DraftService
-from app.storage.publishing_originals import (conflict, declared_original, original_identity, require_whole_video, save_original,
-                                              validate_upload, video_key)
+from app.storage.publishing_originals import (conflict, declared_original, draft_link, original_identity, save_original, source_key,
+                                              source_link, validate_upload)
 from app.storage.publishing_service import connected
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
@@ -32,12 +34,20 @@ class IntakeReceipt:
     reason: str | None
 
 
+def queued_source(link):
+    if whole_youtube(link):
+        return None
+    video, part = linked_video(link), linked_part(link) or (None, None)
+    return QueuedSource(site=video.site, url=video.url, start_seconds=part[0], end_seconds=part[1])
+
+
 def receipt(row):
     accepted_at = datetime.fromtimestamp(row.accepted_us / 1_000_000, timezone.utc)
     if "approval" in row.request:
         link = AcceptedInstagramLink.model_validate(row.request)
+        source = link.approval.source_url
         return InstagramQueueReceipt(sequence=row.sequence, project_id=row.project_id, revision=row.revision,
-            video_id=video_key(link.approval.source_url), consent=link.approval.consent, accepted_at=accepted_at,
+            video_id=linked_video(source).key, source=queued_source(source), consent=link.approval.consent, accepted_at=accepted_at,
             state=row.state, job_id=row.job_id, reason=row.reason)
     return IntakeReceipt(row.sequence, row.state, accepted_at, row.job_id, row.reason)
 
@@ -148,12 +158,13 @@ class PublishingIntake:
         with self.repository.engine.connect() as connection:
             row = self._owned(connection, owner_id, sequence, instagram_only=True)
         link = AcceptedInstagramLink.model_validate(row.request)
-        video_id = video_key(link.approval.source_url)
-        if url is not None and video_key(url) != video_id:
+        source = link.approval.source_url
+        video_id = source_key(source)
+        if url is not None and source_key(source_link(url)) != video_id:
             raise conflict()
         if row.state != "needs_original":
             return self._attachment_replay(row, link, asset_id)
-        asset = validate_upload(self.repository, asset_id, video_id)
+        asset = validate_upload(self.repository, asset_id, source)
         with self.queue.transaction() as connection:
             row = self._owned(connection, owner_id, sequence, instagram_only=True)
             link = AcceptedInstagramLink.model_validate(row.request)
@@ -178,8 +189,7 @@ class PublishingIntake:
 
     def enqueue_instagram(self, owner_id, project_id, request):
         request = InstagramQueueRequest.model_validate(request.model_dump(mode="json"))
-        video_id = video_key(request.source_url)
-        request = request.model_copy(update={"source_url": f"https://www.youtube.com/watch?v={video_id}"})
+        request = request.model_copy(update={"source_url": source_link(request.source_url)})
         return self._enqueue(owner_id, project_id, request)
 
     @staticmethod
@@ -215,13 +225,13 @@ class PublishingIntake:
                                  current_revision=workspace.project.current_revision)
             draft = workspace.draft
             if not isinstance(draft, ClipDraft) or draft.source_asset_id:
-                raise StoreError("intake_requires_link", "Queue a saved YouTube link for automatic clip creation.", 409)
-            require_whole_video(draft)
-            video_id = video_key(draft.url)
+                raise StoreError("intake_requires_link", "Queue a saved link for automatic clip creation.", 409)
+            source = draft_link(draft)
             state, reason, saved = "waiting", None, request
             if instagram:
                 self._check_account(connection, owner_id, request)
-                if video_id != video_key(request.source_url):
+                # The owner confirms the part too: its clips are posted without anybody looking at them first.
+                if source != request.source_url:
                     raise StoreError("publishing_link_changed", "Confirm the link in the saved draft.", 409)
                 try:
                     options = draft.effective_options()
@@ -230,11 +240,15 @@ class PublishingIntake:
                 captions = request.consent.metadata
                 if isinstance(captions, tuple) and len(captions) != options.max_choices:
                     raise StoreError("caption_count_mismatch", "Approve one Reel caption for each requested clip.")
-                binding = declared_original(connection, owner_id, video_id)
-                saved = AcceptedInstagramLink(approval=request, draft=draft.model_copy(update={"url": request.source_url}),
+                binding = declared_original(connection, owner_id, source_key(source))
+                saved = AcceptedInstagramLink(approval=request, draft=draft.model_copy(update={
+                    "url": source, "part_start_seconds": None, "part_end_seconds": None}),
                     original=original_identity(binding) if binding else None)
                 if binding is None and not request.consent.download_confirmed:
                     state, reason = "needs_original", "publishing_original_required"
+                elif binding is None:
+                    require_site(source)
+                    require_part_length(source, self.queue.settings.import_max_duration_seconds)
             pending = connection.scalar(sa.select(sa.func.count()).select_from(queue).where(
                 queue.c.state.in_((*WAITING, "needs_original"))))
             if pending >= self.queue.settings.local_max_pending_jobs:

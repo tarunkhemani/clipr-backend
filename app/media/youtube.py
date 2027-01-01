@@ -21,6 +21,7 @@ from app.media.import_limits import ImportLimits
 from app.media.import_progress import IMPORT_CHECK_FROM, write_pieces
 from app.media.process import beside_import, process_scope, run_process, run_supervised
 from app.media.probe import binary
+from app.media.video_parts import clock
 from app.storage.repository import StoreError
 
 MAX_DOWNLOAD_RESULT_BYTES = 64 * 1024
@@ -126,6 +127,11 @@ def require_site(link):
     video = linked_video(link)
     if video.site in get_settings().links_off:
         raise StoreError("link_site_off", f"Links to {video.name} are switched off on this Clipr. Upload the video file instead.", 409, stage="import")
+
+
+def require_part_length(link, longest):
+    if (part := linked_part(link)) and longest and part[1] - part[0] > longest:
+        raise StoreError("import_too_long", f"Choose a part of at most {clock(longest)}. This one is {clock(part[1] - part[0])} long.", 413)
 
 
 def canonical_source_link(value):

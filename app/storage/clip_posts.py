@@ -11,7 +11,7 @@ from app.domain.hashing import digest
 from app.domain.publishing import (InstagramBinding, InstagramConsent, OriginalIdentity, PublishingAccount,
                                    PublishingDestination, PublishingInstruction)
 from app.domain.records import Asset, Job, JobRequest
-from app.domain.youtube import linked_part, youtube_video_id
+from app.domain.youtube import linked_part, linked_video
 from app.storage import tables as t
 from app.storage.publishing_intake import PublishingIntake, receipt
 from app.storage.publishing_service import save_intent
@@ -19,7 +19,8 @@ from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
 from app.storage.retention_service import from_us
 
-# The queue identifies every entry by a YouTube video. A clip from an uploaded file has none, and no video has this ID.
+# An older version reads entries of finished clips only if they name a YouTube video. Clips from elsewhere get this ID,
+# which no video has. Their real source is saved in clip_posts.
 NO_VIDEO = "-----------"
 SHORTEST_US, LONGEST_US = 3_000_000, 900_000_000
 HOUR_US = 3_600_000_000
@@ -54,9 +55,9 @@ class ClipPostRequest(Contract):
     repeat_confirmed: StrictBool = False
 
 
-def youtube_id(value):
+def video_key(value):
     try:
-        found = youtube_video_id(value or "")
+        found = linked_video(value or "").key
     except ValueError:
         return None
     return None if found == NO_VIDEO else found
@@ -73,7 +74,9 @@ def _part_start(db, job_id):
         q.payload["parameters"]["url"].as_string().label("url")).where(q.job_id == job_id)).one_or_none()
     if row is None or row.start_us is not None:
         return row.start_us if row else 0
-    part = linked_part(row.url)  # An uploaded part has only the times that were chosen.
+    # An uploaded part has only the times that were chosen. In the queue they are in the approved link.
+    part = linked_part(row.url or db.scalar(sa.select(t.publishing_intents.c.instruction["instagram"]["source_url"].as_string())
+                                            .where(t.publishing_intents.c.job_id == job_id)))
     return part[0] * 1_000_000 if part else 0
 
 
@@ -93,7 +96,7 @@ def _spans(db, job_id):
 
 
 def _source(db, job_id):
-    """The YouTube ID and the file of the video a job worked on."""
+    """The key and the file of the video a job worked on."""
     q, a = t.job_queue.c, t.assets.c
     row = db.execute(sa.select(q.payload["parameters"]["url"].as_string().label("url"),
         q.payload["parameters"]["source_asset_id"].as_string().label("given"),
@@ -102,7 +105,7 @@ def _source(db, job_id):
     asset = Asset.model_validate(record) if record else None
     approved = db.scalar(sa.select(t.publishing_intents.c.instruction["instagram"]["video_id"].as_string())
                          .where(t.publishing_intents.c.job_id == job_id))
-    video = youtube_id(row.url if row else None) or youtube_id(asset.provenance.source_identity if asset else None)
+    video = video_key(row.url if row else None) or video_key(asset.provenance.source_identity if asset else None)
     if video is None and approved and approved != NO_VIDEO:
         video = approved
     return video, asset.sha256 if asset else None
@@ -128,10 +131,14 @@ def similar_posts(db, owner, video_id, source_sha256, span, *, but_not=(), platf
     r, x, f, reel = t.publishing_reservations, t.publishing_dispatch, t.publishing_files, t.publishing_reels
     moments = {}  # job: (queue number, clip number: span)
     same = [column == value for column, value in ((posts.c.video_id, video_id), (posts.c.source_sha256, source_sha256)) if value]
+    if video_id and ":" in video_id:  # Posts from before the queue knew streams were saved without their video.
+        same.append(posts.c.video_id.is_(None))
     # Clips posted by hand go to Instagram only.
     for row in () if platform != "instagram" else db.execute(sa.select(posts, q.state).join(t.publishing_intake, t.publishing_intake.c.sequence == posts.c.sequence)
             .join(t.job_queue, q.job_id == posts.c.job_id)
-            .where(t.publishing_intake.c.owner_id == owner, posts.c.start_us.is_not(None), sa.or_(*same))):
+            .where(t.publishing_intake.c.owner_id == owner, posts.c.start_us.is_not(None), sa.or_(*same))).all():
+        if row.video_id is None and row.source_sha256 != source_sha256 and _source(db, row.source_job_id)[0] != video_id:
+            continue
         moments[row.job_id] = (row.sequence, {row.clip_number: (row.start_us, row.end_us)})
     binding = i.instruction["instagram"]
     consent = binding["consent"]
@@ -276,7 +283,8 @@ class ClipPosts:
             if similar_version(similar) != request.similar_version or (similar and not request.repeat_confirmed):
                 raise StoreError("moment_already_posted", "This moment was posted or queued before. Check the list and confirm.", 409)
             now_us, revision = time_us(self.queue.clock()), output.current_revision
-            url = f"https://www.youtube.com/watch?v={video or NO_VIDEO}"
+            named = video if video and ":" not in video else NO_VIDEO
+            url = f"https://www.youtube.com/watch?v={named}"
             approval = InstagramQueueRequest(expected_revision=revision, client_id=request.client_id,
                 idempotency_key=request.idempotency_key, source_url=url, consent=consent)
             clip = OriginalIdentity(asset_id=asset.id, sha256=asset.sha256, authorized_us=now_us)
@@ -294,7 +302,7 @@ class ClipPosts:
             save_intent(db, made.id, approval, PublishingInstruction(enabled=True, source_eligible=True,
                 destinations=(PublishingDestination(account=account, authorized=True),),
                 interval_minutes=consent.interval_minutes, instagram=InstagramBinding(owner_id=owner, sequence=sequence,
-                    approved_us=now_us, video_id=video or NO_VIDEO, original=clip, consent=consent)))
+                    approved_us=now_us, video_id=named, original=clip, consent=consent)))
             db.execute(queue.update().where(queue.c.sequence == sequence).values(state="promoted", job_id=made.id))
             return receipt(self.intake._owned(db, owner, sequence))
 
