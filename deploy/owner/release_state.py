@@ -41,8 +41,10 @@ def busy(db, now):
 
 def shown(value):
     """A link that was hidden from an older version, as the newer one brings it back."""
-    hidden = '{"newer": '
-    return json.dumps(json.loads(value)["newer"]) if isinstance(value, str) and value.startswith(hidden) else value
+    for name in ("newer", "newer_hashtags"):
+        if isinstance(value, str) and value.startswith(f'{{"{name}": '):
+            return json.dumps(json.loads(value)[name])
+    return value
 
 
 def queue(db):

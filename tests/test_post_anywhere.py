@@ -657,6 +657,70 @@ def test_a_clip_posted_by_hand_needs_its_own_text(clipr, hand):
     assert refused.status_code == 422 and not rows(clipr.repo, t.clip_posts)
 
 
+TAGGED = {**WRITTEN, "hashtags": "#gaming #valorant"}
+TAGS = "\n\n#gaming #valorant"
+
+
+def test_the_owners_hashtags_go_below_every_caption_that_clipr_writes(clipr):
+    metadata = [TAGGED, TAGGED, typed("My own words\n\n#gaming")]
+    assert queue_written(clipr, metadata)["consent"]["metadata"] == metadata
+    clipr.finish([(1, 11), (12, 22), (23, 33)], TITLES)
+    expected = {1: "Who won the race? 🏁" + TAGS, 2: "A b wild /b ending" + TAGS, 3: "My own words\n\n#gaming"}
+    assert texts(clipr.overview()[0]) == {(place, number): text for place in ("instagram", "youtube") for number, text in expected.items()}
+    clipr.post(150, step=5)
+    assert sorted(clipr.instagram.captions.values()) == sorted(expected.values())
+    sent = [upload["metadata"]["snippet"] for upload in clipr.shorts.uploads.values()]
+    assert sorted(snippet["description"] for snippet in sent) == sorted(expected.values())
+    assert {snippet["title"] for snippet in sent} == {"Who won the race? 🏁", "A b wild /b ending", "The last lap"}
+
+
+@pytest.mark.parametrize("where", ["instagram", "youtube"])
+def test_one_set_of_hashtags_reaches_every_clip_and_a_skipped_clip_shifts_nothing(clipr, where):
+    queue_written(clipr, TAGGED, where)
+    clipr.finish([(1, 11), (12, 22)], [dict(title="One"), dict(title=" <> ")])
+    clipr.post(70)
+    entry, = clipr.overview()
+    assert {reel["state"] for reel in entry["reels"]} == {"published"}
+    assert texts(entry) == {(where, 1): "One" + TAGS, (where, 2): TAGS.strip()}
+    if where == "youtube":
+        assert [upload["metadata"]["snippet"]["title"] for upload in clipr.shorts.uploads.values()] == ["One", "Clip 2"]
+
+
+FIVE = "#a #b #c #d #e"
+
+
+@pytest.mark.parametrize("title, hashtags, caption", [
+    ("Big #win today", "#gaming", "Big #win today\n\n#gaming"), ("Big #win today", FIVE, "Big win today\n\n" + FIVE),
+    ("#x #y #z end", "#a #b #c", "#x #y z end\n\n#a #b #c"), ("A #Gaming, night #gamings", "#gaming", "A Gaming, night #gamings\n\n#gaming"),
+    ("x" * 9000, "#gaming", "x" * 993 + "\n\n#gaming"), ("", "#हिन्दी", "#हिन्दी"), ("Untitled clip", "#gaming", "#gaming")])
+def test_the_owners_hashtags_win_over_those_in_a_title(title, hashtags, caption):
+    from app.domain.written_captions import written_caption
+    written = written_caption(title, hashtags=hashtags)
+    assert written.reel_caption == caption and not written.without_caption
+
+
+def test_the_longest_text_with_hashtags_still_fits_a_short():
+    from app.domain.publishing import InstagramConsent
+    hashtags = " ".join("#" + letter * 100 for letter in "𝐀𝐁𝐂𝐃𝐄")
+    consent = InstagramConsent(youtube=SHORT, rights_confirmed=True, confirmed=True, interval_minutes=60, metadata={**WRITTEN, "hashtags": hashtags})
+    record = consent.record_for("youtube", 1, "🏁" * 9000)
+    assert record.text.description.endswith("\n\n" + hashtags) and "#" not in record.text.title
+
+
+@pytest.mark.parametrize("hashtags", ["gaming", "#", "#a  #b", "#a,#b", "#a\n#b", "#a#b", "#a<b", " #a", FIVE + " #f", "#" + "x" * 101, None, ["#a"]])
+def test_hashtags_that_could_stop_a_post_are_refused(clipr, hashtags):
+    project, revision = clipr.draft(TWITCH)
+    body = clipr.body(revision, TWITCH)
+    body["consent"]["metadata"] = {**WRITTEN, "hashtags": hashtags}
+    assert clipr.client.post(f"{PREFIX}/projects/{project}/queue", json=body).status_code == 422
+    assert not rows(clipr.repo, t.publishing_intake)
+
+
+def test_without_hashtags_a_link_is_saved_as_the_version_before_reads_it(clipr):
+    queue_written(clipr, {**WRITTEN, "hashtags": ""})
+    assert rows(clipr.repo, t.publishing_intake)[0]["request"]["approval"]["consent"]["metadata"] == WRITTEN
+
+
 @pytest.mark.parametrize("wrong", [dict(written_by="me", visibility="public"), dict(written_by="clipr"), {**WRITTEN, "reel_caption": "x"}, [WRITTEN] * 2])
 def test_only_a_complete_choice_lets_clipr_write(clipr, wrong):
     project, revision = clipr.draft(TWITCH)
@@ -701,6 +765,36 @@ def test_going_back_waits_for_links_that_an_older_version_cannot_read(clipr, cap
     assert [entry["receipt"]["sequence"] for entry in clipr.overview()] == [1]  # Nothing stumbles over it, here or there.
     clipr.repo.database.upgrade()  # The newer version starts again.
     assert clipr.overview() == shown and rows(clipr.repo, t.publishing_intake) == before
+
+
+def hidden_as(clipr):
+    with clipr.repo.engine.connect() as db:
+        return [list(row.request)[0] if len(row.request) == 1 else "" for row in db.execute(t.publishing_intake.select().order_by(t.publishing_intake.c.sequence))]
+
+
+def test_going_back_to_a_version_without_hashtags_only_concerns_links_with_hashtags(clipr, capsys, tmp_path):
+    from test_server_tools import tool
+    from tools.ready_older_version import main
+    known = ["languages", "parts", "anywhere"]
+    written = queue_written(clipr, [WRITTEN] * 3, key="written")["sequence"]
+    assert main(known) == 0 and hidden_as(clipr) == [""]
+    assert clipr.client.delete(f"{PREFIX}/queue/{written}").status_code == 200
+    tagged = queue_written(clipr, [WRITTEN, TAGGED, typed("Mine")], key="tagged")["sequence"]
+    before = rows(clipr.repo, t.publishing_intake)
+    with pytest.raises(SystemExit) as error:
+        main(known)
+    assert error.value.code == 3 and "1 links with your hashtags" in capsys.readouterr().err
+    assert rows(clipr.repo, t.publishing_intake) == before and main([*known, "hashtags"]) == 0
+    assert clipr.client.delete(f"{PREFIX}/queue/{tagged}").status_code == 200
+    shown, before = clipr.overview(), rows(clipr.repo, t.publishing_intake)
+    # The version before looks for "newer" when it starts, so the link needs another name, also on the way to an even older one.
+    assert main(known) == 0 and hidden_as(clipr) == ["", "newer_hashtags"]
+    compare, copy = tool("release_state")["main"], str(tmp_path / "before.sqlite3")
+    compare("backup", copy, database=clipr.repo.database.path)
+    clipr.repo.database.upgrade()
+    compare("compare", copy, database=clipr.repo.database.path)
+    assert clipr.overview() == shown and rows(clipr.repo, t.publishing_intake) == before
+    assert main(known[:2]) == 0 and hidden_as(clipr) == ["newer", "newer_hashtags"]
 
 
 def test_a_release_does_not_take_returned_links_for_a_changed_queue(clipr, tmp_path):

@@ -34,6 +34,8 @@ A version from before parts of videos could not open a draft with a start and en
 
 The version of 1 January 2027 (`02e9759`) and older ones cannot read queued links to streams, to parts of videos or with captions by Clipr. One of them would stop its whole posting queue, also when it is finished. So going back is refused while such a link waits or has posts to come: let them go out or cancel them on the queue page. Finished and cancelled ones are hidden, and appear again when the newer version starts. Whole YouTube links with typed captions, and clips posted by hand, go on as before.
 
+The second version of 1 January 2027 (`4a4bb70`) reads all of these, but not a link whose captions by Clipr get your hashtags. The same rule holds for those links only: going back is refused while one waits or has posts to come, and finished ones are hidden until the newer version starts. Hashtags below captions that you typed, or below a clip posted by hand, are part of the text and change nothing.
+
 ## Twitch and Kick
 
 Each has its own switch. To turn one off, put `CLIPR_TWITCH_LINKS=false` or `CLIPR_KICK_LINKS=false` into `/etc/freeclip/workspace.env` and run the installer again with the same two commits. New links to that site are then refused, and the page no longer names it. Saved projects, clips and downloads stay usable.

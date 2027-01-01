@@ -13,6 +13,8 @@ from app.media.assets import AssetStore
 from app.storage.tables import clip_output_links, clip_output_windows, clip_posts, clip_rates, publishing_intake, render_transforms
 
 SET_ASIDE = "newer"  # Holds a queued link that an older version could not read.
+# The same for a link with hashtags. The version of 1 January 2027 (4a4bb70) brings back what is under "newer", and could not read it.
+SET_ASIDE_HASHTAGS = "newer_hashtags"
 
 # Alembic's EnvironmentContext is process-global. Serialize local startup migrations.
 _migration_lock = threading.Lock()
@@ -92,9 +94,10 @@ class Database:
                 clip_posts.create(connection, checkfirst=True)
             if sa.inspect(connection).has_table("publishing_intake"):
                 # Queued links that tools/ready_older_version.py hid from an older version.
-                for sequence, request in connection.execute(sa.select(publishing_intake.c.sequence, publishing_intake.c.request)
-                        .where(sa.func.json_type(publishing_intake.c.request, "$." + SET_ASIDE) == "object")).all():
-                    connection.execute(publishing_intake.update().where(publishing_intake.c.sequence == sequence).values(request=request[SET_ASIDE]))
+                for name in (SET_ASIDE, SET_ASIDE_HASHTAGS):
+                    for sequence, request in connection.execute(sa.select(publishing_intake.c.sequence, publishing_intake.c.request)
+                            .where(sa.func.json_type(publishing_intake.c.request, "$." + name) == "object")).all():
+                        connection.execute(publishing_intake.update().where(publishing_intake.c.sequence == sequence).values(request=request[name]))
             connection.commit()
             inspector = sa.inspect(connection)
             self.retention_ready = inspector.has_table("retention_objects")

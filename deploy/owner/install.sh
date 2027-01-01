@@ -99,16 +99,17 @@ if [[ $mode == back ]]; then
         { echo 'There is no previous release on this server.' >&2; exit 1; }
     idle check
     # The version of 29 December 2026 knows neither chosen languages nor clips posted by hand, the next ones no parts of videos,
-    # and those of 1 January 2027 no queued links to streams, to parts or with captions by Clipr.
+    # those of 1 January 2027 no queued links to streams, to parts or with captions by Clipr, and the last of that day no hashtags.
     previous_has() { docker run --rm --entrypoint test "freeclip-owner:$PREVIOUS_BACKEND" -f "$1" 2>/dev/null; }
     known=()
     ! previous_has tools/ready_older_version.py || known+=(languages)
     ! previous_has app/media/video_parts.py || known+=(parts)
     ! previous_has app/domain/written_captions.py || known+=(anywhere)
-    if ((${#known[@]} < 3)); then
+    ! previous_has app/domain/hashtags.py || known+=(hashtags)
+    if ((${#known[@]} < 4)); then
         docker exec freeclip-api-1 python -B -m tools.ready_older_version ${known[@]+"${known[@]}"} || {
             [[ $? != 3 ]] || exit 1
-            echo 'WARNING: the saved projects could not be prepared. One with a chosen language or a part of a video may not open, and a queued link to a stream can stop the posting queue.' >&2
+            echo 'WARNING: the saved projects could not be prepared. One with a chosen language or a part of a video may not open, and a queued link to a stream or with hashtags can stop the posting queue.' >&2
         }
     fi
     swap_settings

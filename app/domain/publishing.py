@@ -8,6 +8,7 @@ from pydantic import AwareDatetime, ConfigDict, Field, StrictBool, StringConstra
 
 from app.domain.base import Contract, Digest, Id, PositiveInt, TimeUs, unique
 from app.domain.hashing import digest
+from app.domain.hashtags import without_hashtags
 from app.domain.publishing_metadata import ApprovedMetadata, ApprovedReelCaption, CaptionText, short_title
 from app.domain.written_captions import WrittenCaption, written_caption
 from app.domain.youtube import linked_part, linked_video, part_link, whole_youtube
@@ -50,7 +51,7 @@ class InstagramConsent(Contract):
         """The text for one clip. `names` is what the finished clip offers for a caption by Clipr, the best first."""
         # Render failures leave gaps. Never shift captions to the next successful Reel.
         caption = self.metadata[number - 1] if isinstance(self.metadata, tuple) else self.metadata
-        return written_caption(*names) if isinstance(caption, WrittenCaption) else caption
+        return written_caption(*names, hashtags=caption.hashtags) if isinstance(caption, WrittenCaption) else caption
 
     @property
     def written(self) -> bool:
@@ -69,7 +70,7 @@ class InstagramConsent(Contract):
         post = self.youtube
         return ApprovedMetadata(visibility=post.visibility, made_for_kids=post.made_for_kids,
             contains_synthetic_media=post.contains_synthetic_media,
-            text=CaptionText(title=short_title(title, caption.reel_caption, f"Clip {number}"),
+            text=CaptionText(title=short_title(title, without_hashtags(caption.reel_caption), f"Clip {number}"),
                              description=caption.reel_caption, reel_caption="", language="en"))
 
     @model_validator(mode="after")
