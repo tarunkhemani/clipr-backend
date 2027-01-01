@@ -68,7 +68,7 @@ class Settings:
     job_max_provider_calls: int = 256
     worker_poll_ms: int = 500
     worker_heartbeat_seconds: int = 5
-    worker_lease_seconds: int = 30
+    worker_lease_seconds: int = 120
     worker_recovery_limit: int = 3
     retention_enabled: bool = True
     clip_output_retention_mode: str = "off"
@@ -233,7 +233,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     if "*" in origins:
         raise ValueError("CLIPR_CORS_ORIGINS must list explicit origins")
     worker_heartbeat = positive("CLIPR_WORKER_HEARTBEAT_SECONDS", 5)
-    worker_lease = positive("CLIPR_WORKER_LEASE_SECONDS", 30)
+    worker_lease = positive("CLIPR_WORKER_LEASE_SECONDS", 120)
     if worker_lease < 3 * worker_heartbeat:
         raise ValueError("CLIPR_WORKER_LEASE_SECONDS must be at least three heartbeat intervals")
     retry_base = bounded("CLIPR_PROVIDER_RETRY_BASE_MS", 1000, 1, 300_000)

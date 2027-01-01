@@ -37,6 +37,7 @@ from app.worker.workflows import creation_status
 def repo(tmp_path, monkeypatch):
     monkeypatch.setenv("CLIPR_ENV_FILE", "")
     monkeypatch.setenv("CLIPR_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CLIPR_WORKER_LEASE_SECONDS", "30")  # Tests here let 31 seconds pass and the lease is gone.
     for name in ("GEMINI_API_KEY", "GROQ_API_KEY", "PEXELS_API_KEY", "PIXABAY_API_KEY"):
         monkeypatch.setenv(name, "")
     get_settings.cache_clear()

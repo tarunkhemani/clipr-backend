@@ -40,6 +40,7 @@ from app.worker.workflows import creation_status
 def repo(tmp_path, monkeypatch):
     monkeypatch.setenv("CLIPR_ENV_FILE", "")
     monkeypatch.setenv("CLIPR_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CLIPR_WORKER_LEASE_SECONDS", "30")  # Tests here let 31 seconds pass and the lease is gone.
     for name in ("GEMINI_API_KEY", "GROQ_API_KEY", "PEXELS_API_KEY", "PIXABAY_API_KEY"):
         monkeypatch.setenv(name, "")
     get_settings.cache_clear()
@@ -763,3 +764,18 @@ def test_execution_migration_preserves_existing_job_hashes_and_does_not_invent_u
             assert connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
     finally:
         database.close()
+
+
+def test_a_job_survives_a_disk_that_stands_still_for_a_minute(repo, monkeypatch):
+    """Seen while FFmpeg copied a 3 GB download: no other write got through for up to 40 seconds."""
+    monkeypatch.delenv("CLIPR_WORKER_LEASE_SECONDS")
+    get_settings.cache_clear()
+    clock = Clock()
+    queue, _ = queued(repo, queue=JobQueue(repo, clock=clock))
+    claim = queue.claim(new_id())
+    with operation(repo, "analysis", job_id=claim.job.id, owner_id=claim.attempt_id, clock=clock) as context:
+        for _ in range(3):
+            clock.advance(60)
+            queue.heartbeat(claim)
+            context.service.heartbeat(context)
+        assert queue.claim(new_id()) is None
