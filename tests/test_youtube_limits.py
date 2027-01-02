@@ -1,6 +1,8 @@
 """YouTube's limits with a simulated clock: Instagram goes on, Shorts follow in order, and nothing is posted twice."""
 from datetime import datetime, timedelta, timezone
 from itertools import count
+from pathlib import Path
+import runpy
 
 import pytest
 
@@ -13,6 +15,7 @@ from app.publisher.youtube import QuotaExceeded
 from app.publisher.youtube_data import check_limits
 from app.storage import tables as t
 from app.storage.publishing_staging import RECOVERY_MARGIN, YOUTUBE_MAX_AGE
+from app.storage.resource_service import time_us
 from app.storage.retention_service import from_us
 from app.worker.runtime import Worker
 from test_publisher import slots
@@ -294,6 +297,25 @@ def test_a_learned_number_is_forgotten_after_a_week(site, repo):
     assert [from_us(row.scheduled_us) for row in slots(repo, "youtube")[-5:]] == [start + i * HOUR for i in range(5)]
     site.until(start + 5 * HOUR)
     assert len(site.tube.posts) == 8 and len(site.tube.refused) == before
+
+
+def test_a_release_may_start_while_a_short_waits_for_the_limit(site, repo):
+    release = runpy.run_path(str(Path(__file__).parents[1] / "deploy/owner/release_state.py"))
+    def soon(at):
+        with release["read_only"](repo.database.path) as db:
+            return release["busy"](db, time_us(at)).get("Reels due within 15 minutes", 0)
+    site.tube.cap = 1
+    site.add(2)
+    assert soon(site.clock.now + 30 * MINUTE) == 0 and soon(site.clock.now + 50 * MINUTE) == 2
+    site.until(site.clock.now + HOUR)
+    short = slots(repo, "youtube")[-1]
+    assert short.state == "retrying" and len(site.gram.posts) == 2
+    again = from_us(short.next_attempt_us)
+    assert soon(site.clock.now) == soon(again - 16 * MINUTE) == 0
+    assert soon(again - 15 * MINUTE) == soon(again + MINUTE) == 1
+    with repo.engine.begin() as db:  # Without a known next try it may go out at any moment.
+        db.execute(t.publishing_dispatch.update().where(t.publishing_dispatch.c.delivery_id == short.delivery_id).values(next_attempt_us=None))
+    assert soon(site.clock.now) == 1
 
 
 def test_shared_times_without_a_limit(site, repo):

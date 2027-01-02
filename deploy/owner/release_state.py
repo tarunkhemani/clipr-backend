@@ -30,11 +30,14 @@ def busy(db, now):
     for table, condition in conditions.items():
         if count := db.execute(f"SELECT count(*) FROM {table} WHERE {condition}").fetchone()[0]:
             found[table] = count
-    # A Reel that waits for the owner has no clock running. Every other open one must be due later.
+    # A Reel that waits for the owner has no clock running. Every other open one must be due later,
+    # also a refused one that waits for its next try, for example until YouTube's limit ends.
     if soon := db.execute("""SELECT count(*) FROM publishing_deliveries d JOIN publishing_reservations r ON r.delivery_id=d.id
             LEFT JOIN publishing_dispatch x ON x.delivery_id=d.id
             WHERE d.state NOT IN ('published','cancelled','failed','needs_review','paused')
-            AND (d.state<>'queued' OR x.operation_id IS NOT NULL OR r.scheduled_us<=?)""", (now + QUIET_US,)).fetchone()[0]:
+            AND (d.state NOT IN ('queued','retrying') OR x.operation_id IS NOT NULL
+                OR (d.state='queued' AND r.scheduled_us<=:soon)
+                OR (d.state='retrying' AND coalesce(x.next_attempt_us,0)<=:soon))""", {"soon": now + QUIET_US}).fetchone()[0]:
         found["Reels due within 15 minutes"] = soon
     return found
 
