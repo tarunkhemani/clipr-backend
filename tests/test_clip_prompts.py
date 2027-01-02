@@ -235,8 +235,14 @@ def test_discovery_keeps_supported_proposals_beside_a_faulty_one():
     assert style_proposals(wire([outside, good, {"setup": 2}, {**good, "quote": "translated words"}]), rows, (2, 3),
                            rejected=rejected) == [good]
     assert len(rejected) == 3 and "inside the focus" in rejected[0] and "exact quote" in rejected[2]
+    # A sound moment outside the focus says that the focus holds nothing. On January 2, 2027 that failed a whole part.
+    rejected = []
+    assert style_proposals(wire([outside]), rows, (2, 3), rejected=rejected) == []
+    assert rejected == ["Place the anchor inside the focus rows."]
+    with pytest.raises(ModelOutputRuleError, match="exact quote"):
+        style_proposals(wire([outside, {**good, "quote": "translated words"}]), rows, (2, 3))
     with pytest.raises(ModelOutputRuleError, match="inside the focus"):
-        style_proposals(wire([outside]), rows, (2, 3))
+        style_proposals(wire([{**outside, "quote": "translated words"}]), rows, (2, 3))
     for unusable in ("{}", "not json", '{"proposals": []}'):
         with pytest.raises(ValueError):
             style_proposals(unusable, rows, (2, 3))

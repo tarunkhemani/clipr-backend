@@ -852,7 +852,7 @@ class JobQueue:
         return details
 
     def reserve_model_repair(self, claim, *, selection_key=None, spare=0):
-        """`spare` keeps a repair for the one answer that decides the order, after other answers used up theirs."""
+        """`spare` keeps a repair for an answer that every clip depends on, after other answers used up theirs."""
         with self.transaction() as connection:
             job, stage, row = self._active(connection, claim)
             self._check_execution(connection, claim)

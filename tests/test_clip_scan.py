@@ -9,7 +9,6 @@ from app.domain.dialogue import DialogueOptions, dialogue_boundaries
 from app.domain.dialogue_discovery import wire
 from app.domain.speech import CoverageGap, SpeechCoverage
 from app.domain.timeline import Interval, Transcript
-from app.providers.model_output import ModelOutputRuleError
 from app.worker.clip_prompts import StylePrompts, style_proposals
 
 
@@ -99,8 +98,9 @@ def test_setup_and_reply_remain_visible_across_focus_boundary(prompts):
     reply = [{"setup": 2, "anchor": 3, "payoff": 3, "quote": texts[2],
               "reason": "The doorbell treats singing as a reason to avoid answering.", "needs_media": False}]
     assert style_proposals(wire(reply), scan.prompt_rows(after), after.focus_bounds) == reply
-    with pytest.raises(ModelOutputRuleError, match="inside the focus"):
-        style_proposals(wire(reply), scan.prompt_rows(before), before.focus_bounds)
+    rejected = []  # The part before it must not take the moment as well, and has still been read.
+    assert style_proposals(wire(reply), scan.prompt_rows(before), before.focus_bounds, rejected=rejected) == []
+    assert rejected == ["Place the anchor inside the focus rows."]
 
 
 def test_coverage_gap_overlap_repetitions_and_long_silence(prompts):

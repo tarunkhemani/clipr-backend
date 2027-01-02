@@ -124,8 +124,18 @@ def batch_reviews(kind, inputs, build_prompt, limits, request, report, failures,
     return results
 
 
+def plain_guess(guess):
+    """A guess as one text. The model sometimes sends an object such as {"item": ..., "reason": ...} instead."""
+    if isinstance(guess, dict) and guess and all(isinstance(value, str) for value in guess.values()):
+        return ": ".join(value.strip() for value in guess.values() if value.strip())
+    return guess
+
+
 def validate_viewer(item, cut):
-    account = viewer_account(wire({key: value for key, value in item.items() if key != "cut_id"}), cut["text"])
+    fields = {key: value for key, value in item.items() if key != "cut_id"}
+    if isinstance(fields.get("guesses"), list):
+        fields["guesses"] = [plain_guess(guess) for guess in fields["guesses"]]
+    account = viewer_account(wire(fields), cut["text"])
     return {"cut_id": cut["cut_id"], **account}
 
 

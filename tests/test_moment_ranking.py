@@ -155,6 +155,51 @@ def test_a_rejected_winner_is_replaced_by_the_next_best(talk_job):
     assert [candidate["recommendation"]["rank"] for candidate in data["candidates"]] == [1, 2, 3]
 
 
+def viewers(request, guesses):
+    return [{"cut_id": cut["cut_id"], "takeaway": cut["text"], "opening_promise": None, "payoff_quote": cut["text"],
+             "guesses": guesses} for cut in request["cuts"]]
+
+
+@pytest.mark.parametrize(("guesses", "shown"), [
+    ([{"item": "Khalil Drago", "reason": "The name is unclear."}], ["Khalil Drago: The name is unclear."]),
+    ([{"text": "zero points", "reason": "Not explained."}, "Who she is"], ["zero points: Not explained.", "Who she is"]),
+], ids=["item", "text-and-plain"])
+def test_guesses_in_another_layout_cost_no_clip(talk_job, guesses, shown):
+    # On January 2, 2027 seven of eight ranked clips were dropped because their guesses were objects.
+    kinds = []
+    _, job, data, _ = talk_job(reviewer(kinds, viewer=lambda request, _: wire(viewers(request, guesses))))
+    assert "repair" not in kinds and data["style_review"]["complete"] and len(data["candidates"]) == 3
+    assert all(candidate["recommendation"]["uncertainty"] == shown for candidate in data["candidates"])
+
+
+@pytest.mark.parametrize("guess", [{}, {"item": ""}, {"item": ["a"]}, 7, None, ["a"]])
+def test_a_guess_without_text_is_still_refused(talk_job, guess):
+    answer = lambda request, _: wire(viewers(request, [guess]))
+    _, job, data, _ = talk_job(reviewer(viewer=answer, repair=lambda request, _: request["invalid_output"]))
+    assert set(data["style_review"]["outcomes"]) == {"viewer_unverified"}
+
+
+@pytest.mark.parametrize(("broken", "outcome"), [
+    (("discovery", "viewer"), "faithful"), (("discovery", "rank", "viewer"), "viewer_unverified"),
+])
+def test_the_check_gets_the_spare_repair_unless_the_ranking_took_it(talk_job, broken, outcome):
+    """The first answer of each broken kind is unusable. Its repair, when there is one, is good."""
+    good, left = reviewer(), set(broken)
+
+    def respond(contents, manifest):
+        request = payload(contents)
+        if kind_of(request) == "repair":
+            return good(request["original_request"], manifest)
+        if kind_of(request) in left:
+            left.remove(kind_of(request))
+            return "nothing"
+        return good(contents, manifest)
+
+    _, job, data, _ = talk_job(respond)
+    assert job.stages[2].model_repair_count == 2 and not left
+    assert set(data["style_review"]["outcomes"]) == {outcome}
+
+
 def test_a_failed_comparison_falls_back_to_turns_and_says_so(talk_job):
     _, job, data, _ = talk_job(reviewer(shortlist=lambda *_: "[]", repair=lambda *_: "[]"))
     assert data["selection_warning"]["code"] == "style_review_incomplete"

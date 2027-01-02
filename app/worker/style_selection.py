@@ -297,7 +297,7 @@ def request_style_review(context, selection_hash, limits, planned_discovery, kin
                                  **({"images": images, "timeout_cap": LOOK_SECONDS} if images else {})),
         reserve_repair=lambda number: context.queue.reserve_model_repair(context.claim,
             selection_key=REVIEW_PREFIX + "repair:" + digest({"request": key, "number": number}),
-            spare=int(compared and kind == "rank")))
+            spare=int(compared and kind in {"rank", "viewer"})))
 
 
 def review_candidates(plan, construction, proposals):

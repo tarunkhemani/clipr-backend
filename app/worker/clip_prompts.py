@@ -427,11 +427,16 @@ PROPOSAL = TypeAdapter(StyleProposal)
 RANKED_CUTS = TypeAdapter(Annotated[list[RankedStyleCut], Field(max_length=5)])
 
 
+class OutsideFocus(ModelOutputRuleError):
+    """A proposal that is sound, but whose moment belongs to the lines of another request."""
+
+
 def style_proposals(raw, lines, focus, *, focus_rows=None, rejected=None):
     """Keep every proposal supported by the offered lines: row, section, perhaps the start second, and text.
 
     A proposal with an unusable reference or quote is dropped, and its problem is added to `rejected`.
-    The reply fails only when it is not a list or none of its proposals can be used.
+    The reply fails only when it is not a list or none of its proposals can be used. Proposals that are
+    sound but lie outside the focus mean that the focus holds nothing, which is a complete answer.
     """
     offered = {line[0]: (line[1], line[-1]) for line in lines}
     timed = len(lines[0]) == 4
@@ -444,8 +449,8 @@ def style_proposals(raw, lines, focus, *, focus_rows=None, rejected=None):
             accepted.append(_supported_proposal(with_exact_quote(item, offered) if timed else item, offered, focus, focus_rows))
         except ValueError as error:
             problems.append(error)
-    if problems and not accepted:
-        raise problems[0]
+    if not accepted and (faulty := [error for error in problems if not isinstance(error, OutsideFocus)]):
+        raise faulty[0]
     if rejected is not None:
         rejected.extend(str(error) if isinstance(error, ModelOutputRuleError) else "The proposal has missing or invalid fields."
                         for error in problems)
@@ -474,9 +479,10 @@ def _supported_proposal(item, offered, focus, focus_rows):
             or not all(ref in offered for ref in refs)
             or len({offered[ref][0] for ref in refs}) != 1):
         raise ModelOutputRuleError("Use offered references in setup <= anchor <= payoff order within one section.")
+    supported = choice.quote.strip() and choice.quote in offered[choice.anchor][1] and choice.reason.strip()
     if not focus[0] <= choice.anchor <= focus[1] or (focus_rows is not None and choice.anchor not in focus_rows):
-        raise ModelOutputRuleError("Place the anchor inside the focus rows.")
-    if not choice.quote.strip() or choice.quote not in offered[choice.anchor][1] or not choice.reason.strip():
+        raise (OutsideFocus if supported else ModelOutputRuleError)("Place the anchor inside the focus rows.")
+    if not supported:
         raise ModelOutputRuleError("Copy a short exact quote from the anchor and give a specific reason.")
     return choice.model_dump(mode="json")
 
