@@ -19,6 +19,8 @@ from app.storage.retention_service import from_us
 
 STAGED_RETENTION = timedelta(hours=24)
 STAGED_MAX_AGE = timedelta(hours=48)
+# A Short may wait for YouTube's limit. The bucket deletes copies after three days, and a last transfer can take an hour more.
+YOUTUBE_MAX_AGE = timedelta(hours=70)
 RECOVERY_MARGIN = timedelta(hours=4)
 DEFAULT_STAGING_BYTES = 2 * 1024**3
 COPY_LEASE = timedelta(minutes=5)
@@ -93,8 +95,10 @@ def reserved_bytes(connection, now_us):
                 files.c.protected_until_us > now_us, _has_consumer(files)))))
 
 
-def protection_limit(ready_us):
-    return ready_us + int(STAGED_MAX_AGE.total_seconds() * 1_000_000)
+def protection_limit(ready_us, platform="youtube"):
+    """How long a copy may be kept for a post on this platform. Both use one copy, so the longer time holds for the file."""
+    age = YOUTUBE_MAX_AGE if platform == "youtube" else STAGED_MAX_AGE
+    return ready_us + int(age.total_seconds() * 1_000_000)
 
 
 def slot_deadline(scheduled_us):

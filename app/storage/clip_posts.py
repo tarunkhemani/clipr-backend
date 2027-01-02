@@ -8,16 +8,18 @@ from pydantic import AwareDatetime, Field, StrictBool, field_validator, model_va
 from app.domain.base import ClientId, Contract, Digest, Id
 from app.domain.drafts import AcceptedInstagramLink, ClipDraft, InstagramQueueRequest
 from app.domain.hashing import digest
-from app.domain.publishing import InstagramBinding, InstagramConsent, OriginalIdentity, PublishingDestination, PublishingInstruction
+from app.domain.publishing import (InstagramBinding, InstagramConsent, OriginalIdentity, PublishingAccount, PublishingDestination,
+                                   PublishingInstruction)
 from app.domain.publishing_metadata import typed_title
 from app.domain.records import Asset, Job, JobRequest
 from app.domain.youtube import linked_part, linked_video
 from app.storage import tables as t
 from app.storage.publishing_intake import PublishingIntake, receipt
-from app.storage.publishing_service import save_intent
+from app.storage.publishing_service import CLOSED, save_intent
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
 from app.storage.retention_service import from_us
+from app.storage.youtube_limits import upload_room
 
 # An older version reads entries of finished clips only if they name a YouTube video. Clips from elsewhere get this ID,
 # which no video has. Their real source is saved in clip_posts.
@@ -296,12 +298,16 @@ class ClipPosts:
         return card, span, *_source(db, job.id)
 
     def _next_slot(self, db, owner, platform):
-        r, a = t.publishing_reservations.c, t.publishing_accounts.c
-        last = db.scalar(sa.select(sa.func.max(sa.func.coalesce(r.published_us, r.scheduled_us))).where(
-            r.platform == platform, r.account_id == sa.select(a.account_id).where(
-                a.owner_id == owner, a.platform == platform).scalar_subquery()))
+        r, d, a = t.publishing_reservations, t.publishing_deliveries, t.publishing_accounts.c
         now = self.queue.clock()
-        return max(now, from_us(last) + timedelta(hours=1)) if last else now
+        account = db.scalar(sa.select(a.account_id).where(a.owner_id == owner, a.platform == platform))
+        if account is None:
+            return now
+        last = db.scalar(sa.select(sa.func.max(sa.func.coalesce(r.c.published_us, r.c.scheduled_us))).select_from(r.join(d)).where(
+            r.c.platform == platform, r.c.account_id == account, d.c.state.not_in(CLOSED)))
+        due = max(now, from_us(last) + timedelta(hours=1)) if last else now
+        room = upload_room(db, PublishingAccount(platform=platform, account_id=account), now, planned=True)
+        return room.after(due) if room else due
 
     def check(self, owner, job_id, output_asset_id, *, youtube=False):
         job, output, asset = self._clip(job_id, output_asset_id)

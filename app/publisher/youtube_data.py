@@ -12,11 +12,12 @@ from app.publisher.youtube import QuotaExceeded, UploadResponse, VideoStatus
 API_HOST = "www.googleapis.com"
 TOKEN_HOSTS = {API_HOST, "oauth2.googleapis.com"}
 RESPONSE_LIMIT = 1024 * 1024
-# Google resets the daily quota at midnight Pacific time. The reply never says when.
+# The reply never says when a limit ends.
 DAILY_DELAY = 6 * 60 * 60
 RATE_DELAY = 5 * 60
-LIMITS = {"quotaExceeded": DAILY_DELAY, "dailyLimitExceeded": DAILY_DELAY, "uploadLimitExceeded": DAILY_DELAY,
-          "rateLimitExceeded": RATE_DELAY, "userRateLimitExceeded": RATE_DELAY}
+LIMITS = {"uploadLimitExceeded": ("channel", DAILY_DELAY),
+          "quotaExceeded": ("project", DAILY_DELAY), "dailyLimitExceeded": ("project", DAILY_DELAY),
+          "rateLimitExceeded": ("rate", RATE_DELAY), "userRateLimitExceeded": ("rate", RATE_DELAY)}
 PROCESSING = {"uploaded": "processing", "processed": "succeeded", "failed": "failed", "rejected": "rejected",
               "deleted": "rejected"}
 # videos.update drops any of these that a request leaves out.
@@ -72,7 +73,8 @@ def check_limits(status, payload):
     if status in (400, 403, 429):
         for reason in reasons:
             if reason in LIMITS:
-                raise QuotaExceeded(LIMITS[reason])
+                limit, delay = LIMITS[reason]
+                raise QuotaExceeded(delay, limit)
 
 
 class YouTubeData:

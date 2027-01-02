@@ -37,6 +37,8 @@ class ProviderReply(Contract):
     visibility: Literal["private", "unlisted", "public"] | None = None
     permalink: Annotated[str, StringConstraints(pattern=r"^https://www\.instagram\.com/reel/[A-Za-z0-9_-]{1,128}/$")] | None = None
     retry_after_seconds: Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)] = 0
+    # Which YouTube limit refused the request. Waiting for it is not a failure.
+    limit: Literal["channel", "project", "rate", "unknown"] | None = None
 
     @model_validator(mode="after")
     def confirmed_post(self):
@@ -93,13 +95,16 @@ def decide(reply: ProviderReply, *, checking: bool, retries: int, polls: int, sc
 
     # An outage during a status read gives no evidence about the original send.
     uncertain = checking or outcome == "unknown"
+    error = {"unknown": "unconfirmed_publication", "quota_exhausted": "quota_exhausted"}.get(outcome, "provider_unavailable")
+    if reply.limit:
+        return Decision("processing" if uncertain else "retrying", error, now + timedelta(seconds=reply.retry_after_seconds),
+                        retries, polls, keep_operation=uncertain)
     if retries + 1 >= MAX_FAILURES:
         if uncertain:
             return Decision("needs_review", "unconfirmed_publication")
         return Decision("failed", "retry_limit")
     delay = max(min(30 * 2**retries, 240), reply.retry_after_seconds)
-    error = {"unknown": "unconfirmed_publication", "quota_exhausted": "quota_exhausted"}.get(outcome)
-    return Decision("processing" if uncertain else "retrying", error or "provider_unavailable",
+    return Decision("processing" if uncertain else "retrying", error,
                     now + timedelta(seconds=delay), retries + 1, polls, keep_operation=uncertain)
 
 

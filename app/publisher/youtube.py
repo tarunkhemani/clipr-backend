@@ -17,9 +17,9 @@ CHUNK_BYTES = 256 * 1024
 
 
 class QuotaExceeded(Exception):
-    """A definite refusal. The service supplies the delay until the next allowed request."""
-    def __init__(self, delay_seconds):
-        self.delay_seconds = delay_seconds
+    """A definite refusal. The publisher works out the wait for a channel or project limit, otherwise the delay counts."""
+    def __init__(self, delay_seconds, limit="unknown"):
+        self.delay_seconds, self.limit = delay_seconds, limit
 
 
 @dataclass(frozen=True)
@@ -68,7 +68,7 @@ def private_metadata(approval):
 
 
 def retry_quota(error):
-    return ProviderReply(outcome="quota_exhausted", retry_after_seconds=error.delay_seconds)
+    return ProviderReply(outcome="quota_exhausted", retry_after_seconds=error.delay_seconds, limit=error.limit)
 
 
 class YouTubeAdapter:
@@ -187,7 +187,7 @@ class YouTubeAdapter:
         try:
             status = self.service.status(access_token, row.video_id)
         except QuotaExceeded as error:
-            return ProviderReply(outcome="unknown", retry_after_seconds=error.delay_seconds)
+            return ProviderReply(outcome="unknown", retry_after_seconds=error.delay_seconds, limit=error.limit)
         problem = self._verify(operation, row.video_id, status, approval.visibility)
         if problem:
             return problem

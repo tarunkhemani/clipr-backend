@@ -15,6 +15,7 @@ from app.storage.publishing_staging import TERMINAL_DELIVERIES
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
 from app.storage.retention_service import from_us
+from app.storage.youtube_limits import refusal, upload_room
 
 CLAIM_LEASE = timedelta(seconds=30)
 HEARTBEAT_SECONDS = 10
@@ -94,6 +95,15 @@ def _due(platform, now, prepare, instagram_owner, sending_enabled):
         .order_by(r.c.scheduled_us, r.c.delivery_id).limit(1))
 
 
+def _no_room(connection, row, now):
+    """YouTube would refuse a new upload. One that has begun may go on."""
+    if row is None or not row.preparing or row.platform != "youtube":
+        return False
+    room = upload_room(connection, PublishingAccount(platform=row.platform, account_id=row.account_id), now)
+    return bool(room and room.after(now) > now and not connection.scalar(sa.select(
+        sa.exists().where(t.publishing_uploads.c.delivery_id == row.delivery_id))))
+
+
 def _ensure_dispatch(connection, delivery_id):
     connection.execute(insert(dispatch).values(delivery_id=delivery_id).on_conflict_do_nothing())
 
@@ -122,13 +132,15 @@ class PublishingDispatch:
 
     def claim(self, platform, worker_id, *, prepare=False):
         with self.engine.connect() as connection:
-            if connection.scalar(_due(platform, self.clock(), prepare, self.instagram_owner, self.sending_enabled)) is None:
+            now = self.clock()
+            row = connection.execute(_due(platform, now, prepare, self.instagram_owner, self.sending_enabled)).one_or_none()
+            if row is None or _no_room(connection, row, now):
                 return None
         with self._transaction() as connection:
             now = self.clock()
             now_us = time_us(now)
             row = connection.execute(_due(platform, now, prepare, self.instagram_owner, self.sending_enabled)).one_or_none()
-            if row is None:
+            if row is None or _no_room(connection, row, now):
                 return None
             account = PublishingAccount(platform=platform, account_id=row.account_id)
             checking = row.operation_id is not None
@@ -197,7 +209,7 @@ class PublishingDispatch:
                 return False
             if not claim.preparing:
                 revised = move_pending_slots(connection, operation.account, now)
-                if connection.scalar(sa.select(deliveries.c.state).where(deliveries.c.id == operation.delivery_id)) == "needs_review":
+                if connection.scalar(sa.select(deliveries.c.state).where(deliveries.c.id == operation.delivery_id)) in {"needs_review", "failed"}:
                     return False
                 due = connection.scalar(sa.select(reservations.c.delivery_id).where(
                     reservations.c.delivery_id == operation.delivery_id, ~_blocked(reservations)))
@@ -231,6 +243,10 @@ class PublishingDispatch:
         with self._transaction() as connection:
             now = self.clock()
             row = self._owned(connection, claim, now)
+            limit = refusal(connection, claim.operation.account, reply, now) if reply.limit else {}
+            if limit:
+                wait = max(0, limit["wait_until_us"] - time_us(now))
+                reply = reply.model_copy(update={"retry_after_seconds": -(-wait // 1_000_000)})
             if claim.preparing:
                 if reply.outcome == "private_ready":
                     if claim.operation.account.platform == "instagram":
@@ -245,7 +261,7 @@ class PublishingDispatch:
                     if not connection.execute(target).rowcount:
                         reply = ProviderReply(outcome="upload_unconfirmed")
                 decision = preparation_result(reply, retries=row.retries, polls=row.polls, now=now)
-                self._save(connection, claim, now, decision, reply)
+                self._save(connection, claim, now, decision, reply, limit)
                 return
             if row.operation_id != claim.operation.id:
                 raise ClaimLost()
@@ -267,14 +283,14 @@ class PublishingDispatch:
                             reels.c.media_id.is_(None) | (reels.c.media_id == reply.post_id))
                         .values(media_id=reply.post_id, permalink=reply.permalink)).rowcount:
                     decision = Decision("needs_review", "reel_unconfirmed")
-            self._save(connection, claim, now, decision, reply)
+            self._save(connection, claim, now, decision, reply, limit)
 
-    def _save(self, connection, claim, now, decision, reply=None):
+    def _save(self, connection, claim, now, decision, reply=None, limit=None):
         operation = claim.operation
         published = decision.state == "published"
         provider_id = operation.provider_operation_id or (reply.provider_operation_id if reply else None)
         _close_attempt(connection, claim.id, time_us(now), outcome=decision.state,
-                       response=reply.outcome if reply else None, error_code=decision.error,
+                       response=reply.outcome if reply else None, error_code=decision.error, **(limit or {}),
                        **({"visibility": reply.visibility} if published and reply.visibility else {}))
         connection.execute(dispatch.update().where(dispatch.c.claim_id == claim.id).values(
             claim_id=None, worker_id=None, lease_expires_us=None, retries=decision.retries, polls=decision.polls,

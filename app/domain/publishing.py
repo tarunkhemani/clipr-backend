@@ -1,5 +1,6 @@
 """Plan clip deliveries from validated render results and an account queue snapshot."""
 
+from bisect import insort
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
@@ -215,6 +216,28 @@ class PlannedDelivery(Contract):
 class AccountReservation(Contract):
     delivery: PlannedDelivery
     published_at: AwareDatetime | None = None
+    # Cancelled or left out. It still names its file, but nobody waits for its slot.
+    closed: bool = False
+
+
+# A minute more than YouTube's 24 hours, because its clock is not ours.
+UPLOAD_WINDOW = timedelta(hours=24, minutes=1)
+
+
+class UploadRoom:
+    """How many more videos a channel takes: at most `limit` in any 24 hours, and none before `opens`."""
+    def __init__(self, times=(), *, limit=None, opens=None):
+        self.times, self.limit, self.opens = sorted(times), limit, opens
+
+    def after(self, due):
+        if self.opens:
+            due = max(due, self.opens)
+        if self.limit and len(self.times) >= self.limit:
+            due = max(due, self.times[-self.limit] + UPLOAD_WINDOW)
+        return due
+
+    def add(self, at):
+        insort(self.times, at)
 
 
 class PublishingHold(Contract):
@@ -223,6 +246,7 @@ class PublishingHold(Contract):
         "batch_needs_review", "no_destinations", "destination_not_authorized", "render_failed",
         "draft_needs_review", "already_reserved", "duplicate_file", "invalid_final_clip", "staging_hold_expired",
         "staging_storage_full", "staging_file_too_large", "staging_window_exceeded", "reel_not_accepted",
+        "youtube_limit",
     ]
     clip_number: PositiveInt | None = None
     account: PublishingAccount | None = None
@@ -252,8 +276,12 @@ def plan_publication(
     reservations: Sequence[AccountReservation],
     *,
     clock: Callable[[], datetime],
+    uploads: UploadRoom | None = None,
 ) -> PublishingPlan:
     """Propose new slots from the current queue, after applying any reschedule.
+
+    All accounts share one time per clip. Only while YouTube limits the channel (`uploads`) do
+    Shorts follow later in the same order, so that they never hold back the other account.
 
     The caller must read the snapshot and save the resulting slots atomically.
     """
@@ -284,12 +312,18 @@ def plan_publication(
     due_at = _clock_utc(clock)
     if instruction.start_at is not None:
         due_at = max(due_at, instruction.start_at.astimezone(timezone.utc))
-    reserved_files = set()
+    reserved_files, taken = set(), set()
+    free = dict.fromkeys(accounts, due_at)
     for reservation in reservations:
         delivery = reservation.delivery
         if delivery.account in accounts:
             reserved_files.add((delivery.account, delivery.clip.sha256))
-            due_at = max(due_at, _after_reservation(reservation, instruction.interval_minutes))
+            if reservation.closed:
+                taken.add(delivery.scheduled_at)
+            else:
+                free[delivery.account] = max(free[delivery.account], _after_reservation(reservation, instruction.interval_minutes))
+    later = {account for account in accounts if uploads and account.platform == "youtube"}
+    due_at = max((free[account] for account in accounts if account not in later), default=due_at)
 
     seen_files = set()
     deliveries = []
@@ -304,18 +338,32 @@ def plan_publication(
         seen_files.add(clip.sha256)
 
         slot = []
+        due_at = _unused(due_at, taken)
         for account in accounts:
             if (account, clip.sha256) in reserved_files:
                 holds.append(PublishingHold(reason="already_reserved", clip_number=clip.clip_number, account=account))
                 continue
             # A saved retry can copy identical bytes into a new asset record.
             delivery_id = digest(["publishing-delivery-v1", account.platform, account.account_id, clip.sha256])
-            slot.append(PlannedDelivery(id=delivery_id, account=account, clip=clip, scheduled_at=due_at,
+            at = due_at
+            if account in later:
+                at = _unused(uploads.after(max(due_at, free[account])), taken)
+                uploads.add(at)
+                free[account] = at + interval
+            slot.append(PlannedDelivery(id=delivery_id, account=account, clip=clip, scheduled_at=at,
                                         interval_minutes=instruction.interval_minutes))
         if slot:
             deliveries.extend(slot)
             due_at += interval
     return PublishingPlan(deliveries=tuple(deliveries), holds=tuple(holds))
+
+
+def _unused(at, taken):
+    # Closed slots still identify their original files in the journal.
+    # Use the next free instant without adding another full gap.
+    while at in taken:
+        at += timedelta(microseconds=1)
+    return at
 
 
 def reschedule_account(
@@ -326,6 +374,8 @@ def reschedule_account(
     occupied: frozenset[datetime] = frozenset(),
     fixed: frozenset[str] = frozenset(),
     requested: tuple[str, datetime] | None = None,
+    uploads: UploadRoom | None = None,
+    uploaded: frozenset[str] = frozenset(),
 ) -> tuple[PlannedDelivery, ...]:
     """Space one account's pending deliveries after downtime or a late publication."""
     now = _clock_utc(clock)
@@ -344,16 +394,18 @@ def reschedule_account(
     for delivery in sorted(pending, key=lambda item: item.scheduled_at.astimezone(timezone.utc)):
         if delivery.id in fixed or (before_target and delivery.id != requested[0]):
             previous = AccountReservation(delivery=delivery)
+            if uploads and delivery.id not in uploaded:
+                uploads.add(delivery.scheduled_at)
             continue
         before_target = False
         target = requested[1] if requested and requested[0] == delivery.id else delivery.scheduled_at
         due_at = max(now, target.astimezone(timezone.utc))
         if previous is not None:
             due_at = max(due_at, _after_reservation(previous, delivery.interval_minutes))
-        # Cancelled and failed slots still identify their original files in the
-        # journal. Use the next free instant without adding another full gap.
-        while due_at in occupied:
-            due_at += timedelta(microseconds=1)
+        new_upload = uploads and delivery.id not in uploaded
+        due_at = _unused(uploads.after(due_at) if new_upload else due_at, occupied)
+        if new_upload:
+            uploads.add(due_at)
         delivery = delivery.model_copy(update={"scheduled_at": due_at})
         rescheduled.append(delivery)
         previous = AccountReservation(delivery=delivery)

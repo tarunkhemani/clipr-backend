@@ -1,4 +1,5 @@
 """Journal validated render outputs and reserve hourly slots without provider calls."""
+from copy import deepcopy
 from datetime import timedelta
 
 import sqlalchemy as sa
@@ -17,10 +18,12 @@ from app.storage.publishing_staging import (DEFAULT_STAGING_BYTES, TERMINAL_DELI
 from app.storage.repository import StoreError
 from app.storage.resource_service import time_us
 from app.storage.retention_service import from_us
+from app.storage.youtube_limits import upload_room
 
 # Give the local queue time to recover while bounding temporary disk protection.
 STAGING_HOLD = timedelta(hours=1)
 MINUTE_US = 60_000_000
+CLOSED = ("cancelled", "failed")
 
 
 def connected(connection, owner, account):
@@ -198,7 +201,7 @@ def _reservations(connection, accounts, files, interval_minutes, now):
         return ()
     r, d, f = t.publishing_reservations, t.publishing_deliveries, t.publishing_files
     after_slot = sa.func.coalesce(r.c.published_us, r.c.scheduled_us) + sa.func.max(r.c.interval_minutes, interval_minutes) * MINUTE_US
-    rows = connection.execute(sa.select(r, f.c.asset_id, f.c.clip_number).join(d, d.c.id == r.c.delivery_id)
+    rows = connection.execute(sa.select(r, d.c.state, f.c.asset_id, f.c.clip_number).join(d, d.c.id == r.c.delivery_id)
         .join(f, sa.and_(f.c.batch_id == d.c.batch_id, f.c.asset_id == d.c.asset_id)).where(
             sa.tuple_(r.c.platform, r.c.account_id).in_([(account.platform, account.account_id) for account in accounts]),
             sa.or_(r.c.sha256.in_({file.sha256 for file in files}), after_slot > now))).all()
@@ -210,56 +213,76 @@ def _reservation(row):
         account=PublishingAccount(platform=row.platform, account_id=row.account_id),
         clip=FinalClip(asset_id=row.asset_id, clip_number=row.clip_number, sha256=row.sha256),
         scheduled_at=from_us(row.scheduled_us), interval_minutes=row.interval_minutes),
-        published_at=from_us(row.published_us))
+        published_at=from_us(row.published_us), closed=row.published_us is None and row.state in CLOSED)
+
+
+def _close(connection, row, state, error, now_us):
+    d, x, attempts = t.publishing_deliveries, t.publishing_dispatch, t.publishing_attempts
+    if row.claim_id:
+        record = connection.scalar(sa.select(attempts.c.record).where(attempts.c.id == row.claim_id))
+        connection.execute(attempts.update().where(attempts.c.id == row.claim_id).values(
+            finished_us=now_us, record={**record, "outcome": state, "error_code": error}))
+    connection.execute(insert(x).values(delivery_id=row.delivery_id, error_code=error)
+        .on_conflict_do_update(index_elements=[x.c.delivery_id], set_=dict(
+            error_code=error, claim_id=None, worker_id=None, lease_expires_us=None)))
+    connection.execute(d.update().where(d.c.id == row.delivery_id).values(state=state))
 
 
 def move_pending_slots(connection, account, now, *, earliest=None, requested=None):
     """Move only this account's backlog, inside the same writer as claim/confirmation."""
     r, d, f = t.publishing_reservations, t.publishing_deliveries, t.publishing_files
-    b, m, x = t.publishing_batches, t.publishing_media, t.publishing_dispatch
+    b, m, x, u = t.publishing_batches, t.publishing_media, t.publishing_dispatch, t.publishing_uploads
     target = sa.and_(r.c.platform == account.platform, r.c.account_id == account.account_id)
     last = sa.select(sa.func.max(r.c.published_us)).where(target).scalar_subquery()
     rows = connection.execute(sa.select(r, d.c.state, f.c.asset_id, f.c.clip_number, b.c.ready_us,
         m.c.id.label("media_id"), m.c.state.label("media_state"), m.c.retain_until_us,
-        x.c.operation_id, x.c.error_code, x.c.claim_id)
+        x.c.operation_id, x.c.error_code, x.c.claim_id, u.c.video_id)
         .join(d, d.c.id == r.c.delivery_id)
         .join(f, sa.and_(f.c.batch_id == d.c.batch_id, f.c.asset_id == d.c.asset_id))
         .join(b, b.c.id == d.c.batch_id)
         .outerjoin(m, sa.and_(m.c.batch_id == d.c.batch_id, m.c.asset_id == d.c.asset_id))
-        .outerjoin(x, x.c.delivery_id == d.c.id)
+        .outerjoin(x, x.c.delivery_id == d.c.id).outerjoin(u, u.c.delivery_id == d.c.id)
         .where(target, sa.or_(r.c.published_us.is_(None), r.c.published_us == last))).all()
-    occupied = frozenset(from_us(row.scheduled_us) for row in rows if row.state in {"cancelled", "failed"})
-    active = [_reservation(row) for row in rows if row.state not in {"cancelled", "failed"}]
+    occupied = frozenset(from_us(row.scheduled_us) for row in rows if row.state in CLOSED)
+    active = [_reservation(row) for row in rows if row.state not in CLOSED]
     # A late provider receipt must still be checked against the slot that armed its operation.
     fixed = frozenset(row.delivery_id for row in rows if row.published_us is None
         and (row.operation_id or row.state in {"sending", "processing"} or row.error_code == "missing_operation"))
-    revised = reschedule_account(account, active, clock=lambda: earliest or now, occupied=occupied,
-                                 requested=requested, fixed=fixed)
     old = {row.delivery_id: row for row in rows}
     now_us = time_us(now)
+    uploaded = frozenset(row.delivery_id for row in rows if row.video_id)
+    limited = upload_room(connection, account, now)
+
+    def lost(delivery):
+        """Why the private copy cannot serve this slot, or None."""
+        row = old[delivery.id]
+        if slot_deadline(time_us(delivery.scheduled_at)) > protection_limit(row.ready_us, account.platform):
+            return "staging_window_exceeded"
+        if row.media_state in {"deleting", "deleted"} or (row.media_state == "ready" and not (
+                row.retain_until_us and row.retain_until_us > now_us)):
+            return "staged_media_expired"
+
+    while True:
+        revised = reschedule_account(account, active, clock=lambda: earliest or now, occupied=occupied, requested=requested,
+                                     fixed=fixed, uploads=limited and deepcopy(limited), uploaded=uploaded)
+        # A Short that YouTube cannot take in time is left out, and the ones behind it move up.
+        out = None if requested or account.platform != "youtube" else next(
+            (item for item in revised if old[item.id].state != "needs_review" and lost(item) == "staging_window_exceeded"), None)
+        if out is None:
+            break
+        _close(connection, old[out.id], "failed", "youtube_limit" if limited else "staging_window_exceeded", now_us)
+        active = [item for item in active if item.delivery.id != out.id]
+        occupied |= {from_us(old[out.id].scheduled_us)}
     # Moving backwards through the queue vacates later unique slots first.
     for delivery in reversed(revised):
         due = time_us(delivery.scheduled_at)
         row = old[delivery.id]
         deadline = slot_deadline(due)
-        error = None
-        if deadline > protection_limit(row.ready_us):
-            error = "staging_window_exceeded"
-        elif row.media_state in {"deleting", "deleted"} or (row.media_state == "ready" and not (
-                row.retain_until_us and row.retain_until_us > now_us)):
-            error = "staged_media_expired"
+        error = lost(delivery)
         if error and requested:
             raise StoreError("publishing_window", "The private copy cannot cover this schedule and its recovery window.", 409)
         if error and row.state != "needs_review":
-            if row.claim_id:
-                attempts = t.publishing_attempts
-                record = connection.scalar(sa.select(attempts.c.record).where(attempts.c.id == row.claim_id))
-                connection.execute(attempts.update().where(attempts.c.id == row.claim_id).values(
-                    finished_us=now_us, record={**record, "outcome": "needs_review", "error_code": error}))
-            connection.execute(insert(x).values(delivery_id=delivery.id, error_code=error)
-                .on_conflict_do_update(index_elements=[x.c.delivery_id], set_=dict(
-                    error_code=error, claim_id=None, worker_id=None, lease_expires_us=None)))
-            connection.execute(d.update().where(d.c.id == delivery.id).values(state="needs_review"))
+            _close(connection, row, "needs_review", error, now_us)
         elif not error and row.media_state == "ready" and row.retain_until_us < deadline:
             connection.execute(m.update().where(m.c.id == row.media_id).values(retain_until_us=deadline))
         if due != row.scheduled_us:
@@ -328,11 +351,14 @@ class PublishingQueue:
         if clips and self.repository.database.publishing_dispatch_ready:
             for account in accounts:
                 move_pending_slots(connection, account, now)
+        rooms = [upload_room(connection, account, now, planned=True) for account in accounts
+                 ] if self.repository.database.publishing_dispatch_ready else []
+        uploads = next(filter(None, rooms), None)
         plan = plan_publication(instruction, outputs, _reservations(connection, accounts, clips,
-            instruction.interval_minutes, now_us), clock=lambda: now)
+            instruction.interval_minutes, now_us), clock=lambda: now, uploads=uploads)
         planned = plan.deliveries
         if planned and self.repository.database.publishing_media_ready:
-            planned, limits = self._admit(connection, batch, rows, planned, now_us)
+            planned, limits = self._admit(connection, batch, rows, planned, now_us, limited=uploads is not None)
             holds.extend(limits)
         selected = {delivery.clip.asset_id for delivery in planned}
         if planned:
@@ -363,17 +389,17 @@ class PublishingQueue:
             holds=[hold.model_dump(mode="json") for hold in (*holds, *plan.holds)]))
         return batch_id
 
-    def _admit(self, connection, batch, files, planned, now_us):
+    def _admit(self, connection, batch, files, planned, now_us, *, limited):
         remaining = self.max_bytes - reserved_bytes(connection, now_us)
-        limit = protection_limit(batch["ready_us"])
         sizes = {row.asset_id: row.size_bytes for row in files}
         accepted, holds, reserved = [], [], set()
         for delivery in planned:
             asset_id = delivery.clip.asset_id
             size = sizes[asset_id]
             reason = None
-            if slot_deadline(time_us(delivery.scheduled_at)) > limit:
-                reason = "staging_window_exceeded"
+            platform = delivery.account.platform
+            if slot_deadline(time_us(delivery.scheduled_at)) > protection_limit(batch["ready_us"], platform):
+                reason = "youtube_limit" if limited and platform == "youtube" else "staging_window_exceeded"
             elif size > self.max_bytes:
                 reason = "staging_file_too_large"
             elif asset_id not in reserved and size > remaining:
