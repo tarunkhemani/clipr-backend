@@ -370,7 +370,8 @@ def render_sequence(sequence: Sequence, paths: dict[str, str], output_path: str,
         if reel:
             # No B-frame reordering or negative AAC priming packet. Both tracks must
             # still pass the exact frame and sample checks without MP4 edit lists.
-            options += ["-bf", "0", "-flags:v", "+cgop", "-maxrate:v", "16M", "-bufsize:v", "8M", "-use_editlist", "0"]
+            # A cut soon after another one must also start with an IDR picture, or our own check holds the file back from Instagram.
+            options += ["-bf", "0", "-flags:v", "+cgop", "-keyint_min:v", "1", "-maxrate:v", "16M", "-bufsize:v", "8M", "-use_editlist", "0"]
         if audio_labels:
             options += ["-map", "[audio]", "-c:a", "aac", "-ar", str(spec.sample_rate), "-ac", str(spec.channels),
                         "-b:a", "124k" if reel else "128k"]

@@ -12,12 +12,12 @@ import numpy as np
 import pytest
 import sqlalchemy as sa
 
-from app.domain.export import ExportSpec
+from app.domain.export import NEW_CLIP_ENCODING, ExportSpec
 from app.media.export import render_source
 from app.media.probe import binary, probe_media
 from app.media.process import run_process
 from app.publisher.instagram import Container, InstagramAdapter, RateLimited, Reel, Usage
-from app.publisher.reel_media import eligible_reel, fast_start
+from app.publisher.reel_media import _idr, eligible_reel, fast_start, suitable
 from app.storage import tables as t
 from app.storage.database import Database
 from app.storage.publishing_accounts import ConnectedProvider
@@ -290,6 +290,73 @@ def test_authorized_render_preserves_timing_and_delivers_identical_bytes(repo, m
         sha256=sha256(target.read_bytes()).hexdigest(), video_us=media.video.duration_us, audio_us=media.audio.duration_us,
         video_start_us=media.video.start_us, audio_start_us=media.audio.start_us, correlation=correlation,
         edit_lists=False, both_received_identical_bytes=True), indent=2) + "\n", encoding="utf8")
+
+
+def scenes(path, cuts, frames=150):
+    """Detailed pictures that have nothing in common and change at the given frames, with sound."""
+    edges = [0, *cuts, frames]
+    args, chain = [], ""
+    for n, (start, end) in enumerate(zip(edges, edges[1:])):
+        args += ["-f", "lavfi", "-i", f"color=gray:s=45x80:r=30,noise=alls=90:all_seed={n * 977 + 5},scale=360:640:flags=bicubic"]
+        chain += f"[{n}:v]trim=end_frame={end - start},setpts=PTS-STARTPTS,format=yuv420p,setsar=1[v{n}];"
+    count = len(edges) - 1
+    chain += "".join(f"[v{n}]" for n in range(count)) + f"concat=n={count}:v=1:a=0[v]"
+    run_process([binary("ffmpeg"), "-v", "error", *args, "-f", "lavfi", "-i", "sine=sample_rate=48000",
+        "-filter_complex", chain, "-map", "[v]", "-map", f"{count}:a", "-t", str(frames / 30),
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-c:a", "aac", "-b:a", "128k", str(path)])
+
+
+def key_pictures(path):
+    """The number of each key picture, and whether a player can start there."""
+    data = memoryview(path.read_bytes())
+    lines = run_process([binary("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "packet=size,pos,flags", "-of", "csv=p=0", str(path)]).stdout.split()
+    found = {}
+    for number, line in enumerate(lines):
+        size, offset, flags = line.split(",")
+        if "K" in flags:
+            found[number] = _idr(data[int(offset):int(offset) + int(size)], "h264", 4)
+    return found
+
+
+def as_exported_before(source, path):
+    """The encoder settings of the Reels export until 2 January 2027."""
+    run_process([binary("ffmpeg"), "-v", "error", "-i", str(source), "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+        "-pix_fmt", "yuv420p", "-bf", "0", "-flags:v", "+cgop", "-maxrate:v", "16M", "-bufsize:v", "8M", "-use_editlist", "0",
+        "-c:a", "aac", "-b:a", "124k", "-bsf:a", "noise=drop='lt(pts,0)'", "-movflags", "+faststart", str(path)])
+
+
+def reel_export(repo, source, name="reel"):
+    from app.media.versions import reel_export_enabled
+
+    target = repo.store.root / "clips" / f"{name}.mp4"
+    token = reel_export_enabled.set(True)
+    try:
+        render_source(str(source), str(target), ExportSpec(width=360, height=640, duration_us=5_000_000, **NEW_CLIP_ENCODING))
+    finally:
+        reel_export_enabled.reset(token)
+    return target
+
+
+@pytest.mark.parametrize("cuts", [(40, 64, 89), (60, 76), (60, 61, 62, 90), (75,), ()])
+def test_quick_cuts_make_a_file_that_instagram_takes(repo, tmp_path, cuts):
+    source = tmp_path / "source.mp4"
+    scenes(source, cuts)
+    target = reel_export(repo, source)
+    keys = key_pictures(target)
+    assert all(keys.values()), keys
+    assert set(cuts[:2]) <= set(keys)  # The second cut, less than 25 pictures later, is what link #22 failed on.
+    assert suitable(target, target.read_bytes()) is not None
+
+
+def test_the_check_still_refuses_the_old_file_and_a_new_copy_of_it_passes(repo, tmp_path):
+    source, old = tmp_path / "source.mp4", tmp_path / "old.mp4"
+    scenes(source, (40, 64, 89))
+    as_exported_before(source, old)
+    assert key_pictures(old)[64] is False and fast_start(old.read_bytes())
+    assert suitable(old, old.read_bytes()) is None
+    copy = reel_export(repo, old)
+    assert suitable(copy, copy.read_bytes()) is not None
 
 
 def test_media_limits(mp4):

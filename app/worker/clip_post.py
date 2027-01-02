@@ -47,7 +47,7 @@ def make_copy(context):
             platforms = post.get("platforms", ["instagram"])
             refused = "instagram" in platforms and suitable(path, path.read_bytes()) is None
             if refused and platforms == ["instagram"]:
-                raise MediaError("reel_not_accepted", "Instagram does not accept a clip like this.", stage="render")
+                raise MediaError("reel_not_accepted", "Clipr held this clip back from Instagram.", stage="render")
             card = {"clip_number": number, "title": post["title"], "selection_method": "owner_post",
                     "duration": spec.duration_us / 1_000_000, "download_url": f"/download/clip/{context.claim.job.id}/{number}"}
             if refused:
